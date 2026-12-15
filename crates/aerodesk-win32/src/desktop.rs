@@ -1,0 +1,719 @@
+use crate::input;
+use crate::session::{Active, Control, Handoff, Pictures};
+use crate::target::Target;
+use aerodesk_protocol::{
+    BeforeCondition, DesktopBackend, DetailLevel, DisconnectSignal, ElementRef, ErrorCode,
+    ExpectCondition, GlowVisualState, NextHint, ObserveRequest, ObserveResult, ObserveView,
+    OperationTarget, TypeTextExecutionOutcome as Outcome, UiElementSummary, WindowSummary,
+};
+use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
+use std::hash::BuildHasher;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+pub trait Accessibility: Send {
+    fn inspect(
+        &mut self,
+        snapshot: &str,
+        limit: usize,
+        timeout: Duration,
+    ) -> Result<(WindowSummary, Vec<UiElementSummary>, bool), String>;
+    fn read(
+        &mut self,
+        target: &ElementRef,
+        require_focus: bool,
+        timeout: Duration,
+    ) -> Result<String, String>;
+    fn reset(&mut self);
+}
+
+struct Snapshot {
+    epoch: u64,
+    id: String,
+    target: Target,
+    editable: Vec<ElementRef>,
+}
+
+struct Work<Reader> {
+    reader: Reader,
+    snapshot: Option<Snapshot>,
+    cooling_down: HashMap<u32, Instant>,
+}
+
+pub struct WindowsDesktop<Reader> {
+    control: OnceLock<Control>,
+    work: Mutex<Work<Reader>>,
+    active: Mutex<Option<Active>>,
+    light: AtomicU8,
+    hotkey: String,
+    snapshots: AtomicU64,
+    pictures: Pictures,
+}
+
+fn crop(bounds: [i32; 4], region: Option<[i32; 4]>) -> Option<[i32; 4]> {
+    let [left, top, width, height] = region.unwrap_or([0, 0, bounds[2], bounds[3]]);
+    if left < 0
+        || top < 0
+        || width <= 0
+        || height <= 0
+        || left.checked_add(width)? > bounds[2]
+        || top.checked_add(height)? > bounds[3]
+    {
+        return None;
+    }
+    Some([
+        bounds[0].checked_add(left)?,
+        bounds[1].checked_add(top)?,
+        width,
+        height,
+    ])
+}
+
+fn failure(epoch: u64, code: ErrorCode, note: impl Into<String>) -> ObserveResult {
+    let next = match code {
+        ErrorCode::HardForbidden => NextHint::HandoffToUser,
+        ErrorCode::UserControl => NextHint::ObserveAfterResume,
+        ErrorCode::InvalidParams => NextHint::FixRequest,
+        _ => NextHint::Reobserve,
+    };
+    ObserveResult {
+        ok: false,
+        snapshot_id: None,
+        control_epoch: Some(epoch),
+        window: None,
+        elements: Vec::new(),
+        image: None,
+        truncated: false,
+        code: Some(code),
+        message: Some(note.into()),
+        next: Some(next),
+        owner: None,
+    }
+}
+
+fn validate_write(
+    initial: &str,
+    text: &str,
+    before: Option<&BeforeCondition>,
+    expect: Option<&ExpectCondition>,
+) -> Result<String, Outcome> {
+    if text.is_empty()
+        || text
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+    {
+        return Err(Outcome::FailedNoEffect {
+            reason: "当前只支持不含控制符的单行文字".into(),
+        });
+    }
+    if before
+        .and_then(|value| value.value_equals.as_deref())
+        .is_some_and(|expected| expected != initial)
+    {
+        return Err(Outcome::PreconditionFailed {
+            actual_preview: "编辑框内容已改变".into(),
+        });
+    }
+    let desired = expect.and_then(|value| value.value_equals.as_deref());
+    let expected = match desired {
+        Some(value) if value == initial => {
+            return Err(Outcome::PreconditionFailed {
+                actual_preview: "原内容已经满足预期，不重复输入".into(),
+            })
+        }
+        Some(value) if !value.contains(text) => {
+            return Err(Outcome::FailedNoEffect {
+                reason: "预期全文不包含要输入的文字".into(),
+            })
+        }
+        Some(value) => value.to_string(),
+        None if initial.is_empty() => text.to_string(),
+        None => {
+            return Err(Outcome::FailedNoEffect {
+                reason: "已有文字，请指定输入后的预期全文".into(),
+            })
+        }
+    };
+    Ok(expected)
+}
+
+impl<Reader: Accessibility> WindowsDesktop<Reader> {
+    pub fn new(reader: Reader, hotkey: String) -> Self {
+        Self {
+            control: OnceLock::new(),
+            work: Mutex::new(Work {
+                reader,
+                snapshot: None,
+                cooling_down: HashMap::new(),
+            }),
+            active: Mutex::new(None),
+            light: AtomicU8::new(0),
+            hotkey,
+            snapshots: AtomicU64::new(RandomState::new().hash_one(std::process::id())),
+            pictures: Pictures::default(),
+        }
+    }
+
+    pub fn bind_control(
+        &self,
+        epoch: Arc<AtomicU64>,
+        signal: impl Fn(u64) + Send + Sync + 'static,
+        flush: impl Fn() + Send + Sync + 'static,
+        interrupt: impl Fn() + Send + Sync + 'static,
+    ) -> Result<(), String> {
+        self.control
+            .set(Control {
+                epoch,
+                signal: Arc::new(signal),
+                flush: Arc::new(flush),
+                interrupt: Arc::new(interrupt),
+            })
+            .map_err(|_| "桌面控制已经绑定".into())
+    }
+
+    fn current(&self, epoch: u64) -> bool {
+        self.control
+            .get()
+            .is_some_and(|control| control.epoch.load(Ordering::Acquire) == epoch)
+    }
+
+    fn activate(&self, epoch: u64) -> Result<(Arc<AtomicBool>, Arc<Handoff>), String> {
+        let mut active = self.active.lock().map_err(|_| "接管监视不可用")?;
+        let control = self.control.get().ok_or("桌面控制未连接")?;
+        if !self.current(epoch) {
+            return Err("控制已交还".into());
+        }
+        if let Some(session) = active
+            .as_ref()
+            .filter(|session| session.epoch == epoch && !session.handoff.failed())
+        {
+            return Ok((session.cancel.clone(), session.handoff.clone()));
+        }
+        active.take();
+        let state = match self.light.load(Ordering::Acquire) {
+            1 => GlowVisualState::ActiveMonochrome,
+            2 => GlowVisualState::ActiveFlowing,
+            _ => GlowVisualState::Hidden,
+        };
+        let session = Active::start(control, epoch, &self.hotkey, state)?;
+        if !self.current(epoch) {
+            return Err("控制已交还".into());
+        }
+        let signals = (session.cancel.clone(), session.handoff.clone());
+        *active = Some(session);
+        Ok(signals)
+    }
+}
+
+impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
+    fn ocr_available(&self) -> bool {
+        false
+    }
+
+    fn observe(&self, request: &ObserveRequest, epoch: u64) -> ObserveResult {
+        let stale = |message: &str| failure(epoch, ErrorCode::StaleRef, message);
+        if request.root.is_some() {
+            return failure(epoch, ErrorCode::InvalidParams, "暂不支持指定子树");
+        }
+        let Ok(mut work) = self.work.try_lock() else {
+            return failure(epoch, ErrorCode::Busy, "另一项桌面操作正在执行");
+        };
+        work.snapshot = None;
+        let target = match Target::foreground() {
+            Ok(target) => target,
+            Err(error) if error.starts_with("hard_forbidden:") => {
+                return failure(epoch, ErrorCode::HardForbidden, error)
+            }
+            Err(error) => return stale(&error),
+        };
+        if request
+            .window_id
+            .as_ref()
+            .is_some_and(|name| name != &target.window.window_id)
+        {
+            return stale("指定的窗口不在前台");
+        }
+        let Some(bounds) = crop(target.window.bounds, request.region) else {
+            return failure(epoch, ErrorCode::InvalidParams, "裁切范围超出当前窗口");
+        };
+        let (cancel, handoff) = match self.activate(epoch) {
+            Ok(signals) => signals,
+            Err(error) if error.starts_with("user_control:") || !self.current(epoch) => {
+                return failure(epoch, ErrorCode::UserControl, "已停止操控")
+            }
+            Err(error) => return failure(epoch, ErrorCode::InternalError, error),
+        };
+        let stopped = || cancel.load(Ordering::Acquire) || !self.current(epoch);
+        let user_control = || {
+            if handoff.failed() {
+                failure(epoch, ErrorCode::InternalError, "键鼠监听退出，请重新观察")
+            } else {
+                failure(epoch, ErrorCode::UserControl, "已停止操控")
+            }
+        };
+        if stopped() {
+            return user_control();
+        }
+        if !target.current(false) {
+            return stale("窗口已改变");
+        }
+        let snapshot = format!("s{}", self.snapshots.fetch_add(1, Ordering::Relaxed));
+        let limit = match request.detail {
+            DetailLevel::Brief => 16,
+            DetailLevel::Normal => 64,
+            DetailLevel::Full => 192,
+        };
+        let mut note = None;
+        let (elements, truncated) =
+            if request.view != ObserveView::Image && request.region.is_none() {
+                let pid = target.window.pid;
+                let now = Instant::now();
+                work.cooling_down.retain(|_, until| *until > now);
+                let inspection = if work.cooling_down.contains_key(&pid) {
+                    Err("刚才这个窗口的控件读取超时".into())
+                } else {
+                    let budget = Duration::from_millis(1400);
+                    let attempt = work.reader.inspect(&snapshot, limit, budget);
+                    if attempt.is_err() && now.elapsed() >= budget && !stopped() {
+                        work.cooling_down
+                            .insert(pid, Instant::now() + Duration::from_secs(5));
+                    }
+                    attempt
+                };
+                match inspection {
+                    Ok((window, elements, truncated))
+                        if window.hwnd == target.window.hwnd && window.pid == target.window.pid =>
+                    {
+                        (elements, truncated)
+                    }
+                    Ok(_) => return stale("控件和前台窗口不一致"),
+                    Err(error) if error.starts_with("hard_forbidden:") => {
+                        return failure(epoch, ErrorCode::HardForbidden, error)
+                    }
+                    Err(error) if error.starts_with("stale_ref:") => return stale(&error),
+                    Err(_) => {
+                        note = Some("控件读取不可用，仅返回图片".to_string());
+                        (Vec::new(), true)
+                    }
+                }
+            } else {
+                (Vec::new(), false)
+            };
+        if stopped() {
+            return user_control();
+        }
+        if !target.current(false) {
+            return stale("窗口已改变");
+        }
+        let image = if elements.is_empty()
+            || (elements.len() <= 2 && !elements.iter().any(|item| item.editable))
+        {
+            match self.pictures.get(epoch, &snapshot, bounds) {
+                Ok(picture) => Some(picture),
+                Err(error) if elements.is_empty() => {
+                    return failure(epoch, ErrorCode::InternalError, error)
+                }
+                Err(error) => {
+                    note = Some(error);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if stopped() {
+            return user_control();
+        }
+        let needs_focus = elements.iter().any(|item| item.editable && item.focused);
+        if !target.current(needs_focus) {
+            return stale("获取结果时前台或输入焦点已改变");
+        }
+        let window = target.window.clone();
+        work.snapshot = Some(Snapshot {
+            epoch,
+            target,
+            id: snapshot.clone(),
+            editable: elements
+                .iter()
+                .filter(|item| item.editable && item.focused)
+                .map(|item| item.element_ref.clone())
+                .collect(),
+        });
+        ObserveResult {
+            ok: true,
+            snapshot_id: Some(snapshot),
+            control_epoch: Some(epoch),
+            window: Some(window),
+            elements,
+            image,
+            truncated,
+            code: None,
+            message: note,
+            next: None,
+            owner: None,
+        }
+    }
+
+    fn inspect_target_context(
+        &self,
+        target: &OperationTarget,
+    ) -> Option<aerodesk_protocol::TargetContext> {
+        let OperationTarget::Element { element_ref } = target else {
+            return None;
+        };
+        let work = self.work.try_lock().ok()?;
+        let snapshot = work.snapshot.as_ref()?;
+        if snapshot.id != element_ref.snapshot_id || !self.current(snapshot.epoch) {
+            return None;
+        }
+        let window = &snapshot.target.window;
+        Some(aerodesk_protocol::TargetContext {
+            process_name: Some(window.app.clone()),
+            pid: Some(window.pid),
+            ..Default::default()
+        })
+    }
+
+    fn check_hard_forbidden(&self, target: &OperationTarget) -> Option<String> {
+        self.inspect_target_context(target)?;
+        Target::foreground()
+            .err()
+            .filter(|reason| reason.starts_with("hard_forbidden:"))
+    }
+
+    fn execute_type_text(
+        &self,
+        reference: &ElementRef,
+        text: &str,
+        before: Option<&BeforeCondition>,
+        expect: Option<&ExpectCondition>,
+        epoch: u64,
+        disconnect: &DisconnectSignal,
+    ) -> Outcome {
+        let failed = |reason: &str| Outcome::FailedNoEffect {
+            reason: reason.into(),
+        };
+        let stale = || Outcome::StaleRef {
+            reason: "需要重新观察已聚焦的编辑框".into(),
+        };
+        let mut work = match self.work.try_lock() {
+            Ok(work) => work,
+            Err(_) => return failed("已有操作在执行"),
+        };
+        let Work {
+            reader,
+            snapshot,
+            cooling_down,
+        } = &mut *work;
+        let Some(known) = snapshot.as_ref() else {
+            return stale();
+        };
+        if known.epoch != epoch
+            || known.id != reference.snapshot_id
+            || !known.editable.contains(reference)
+        {
+            return stale();
+        }
+        let (cancel, handoff) = match self.active.lock().ok().and_then(|active| {
+            active
+                .as_ref()
+                .filter(|state| state.epoch == epoch)
+                .map(|state| (state.cancel.clone(), state.handoff.clone()))
+        }) {
+            Some(signals) => signals,
+            None => return stale(),
+        };
+        let interrupted = || interrupted_write(handoff.detected(), disconnect.is_triggered());
+        let current =
+            || self.current(epoch) && !disconnect.is_triggered() && !cancel.load(Ordering::Acquire);
+        if handoff.detected() {
+            return interrupted();
+        }
+        if !current() || !known.target.current(true) {
+            return stale();
+        }
+        let read_started = Instant::now();
+        let read_budget = Duration::from_millis(650);
+        let read = reader.read(reference, true, read_budget);
+        if read.is_err() && read_started.elapsed() >= read_budget && current() {
+            cooling_down.insert(
+                known.target.window.pid,
+                Instant::now() + Duration::from_secs(5),
+            );
+        }
+        if handoff.detected() {
+            return interrupted();
+        }
+        let initial = match read {
+            Ok(initial) => initial,
+            Err(reason) if reason.starts_with("hard_forbidden:") => {
+                return Outcome::HardForbidden { reason }
+            }
+            Err(reason) if reason.starts_with("stale_ref:") => return Outcome::StaleRef { reason },
+            Err(reason) => return failed(&reason),
+        };
+        let expected = match validate_write(&initial, text, before, expect) {
+            Ok(expected) => expected,
+            Err(outcome) => return outcome,
+        };
+        if !current() || !known.target.current(true) {
+            return stale();
+        }
+        let completed = type_with_feedback(
+            &initial,
+            text,
+            &expected,
+            || current() && known.target.current(true),
+            |unit| input::type_text(&cancel, unit, || known.target.current(true), current),
+            |remaining| {
+                let started = Instant::now();
+                let value = reader.read(reference, true, remaining);
+                if value.is_err() && started.elapsed() >= remaining && current() {
+                    cooling_down.insert(
+                        known.target.window.pid,
+                        Instant::now() + Duration::from_secs(5),
+                    );
+                }
+                value
+            },
+        );
+        if completed && current() && known.target.current(true) {
+            Outcome::Confirmed {
+                matched_text_len: expected.chars().count(),
+            }
+        } else {
+            interrupted()
+        }
+    }
+
+    fn emergency_stop_and_release_keys(&self, new_epoch: u64) {
+        self.pictures.forget_before(new_epoch);
+        if let Ok(mut active) = self.active.lock() {
+            if active.as_ref().is_some_and(|state| state.epoch < new_epoch) {
+                if let Some(control) = self.control.get() {
+                    (control.interrupt)();
+                }
+                active.take();
+            }
+        }
+        if let Ok(mut work) = self.work.try_lock() {
+            if work
+                .snapshot
+                .as_ref()
+                .is_none_or(|item| item.epoch < new_epoch)
+            {
+                work.snapshot = None;
+                work.reader.reset();
+            }
+        }
+    }
+
+    fn set_glow_state(&self, state: GlowVisualState) {
+        self.light.store(
+            match state {
+                GlowVisualState::Hidden => 0,
+                GlowVisualState::ActiveMonochrome => 1,
+                GlowVisualState::ActiveFlowing => 2,
+            },
+            Ordering::Release,
+        );
+        if state == GlowVisualState::Hidden {
+            if let Ok(active) = self.active.lock() {
+                if let Some(active) = active.as_ref() {
+                    active.hide();
+                }
+            }
+        }
+    }
+}
+
+fn type_with_feedback(
+    initial: &str,
+    text: &str,
+    expected: &str,
+    mut active: impl FnMut() -> bool,
+    mut send: impl FnMut(&str) -> Result<(), String>,
+    mut read: impl FnMut(Duration) -> Result<String, String>,
+) -> bool {
+    let mut previous = initial.to_owned();
+    let mut insertions: Vec<usize> = expected
+        .char_indices()
+        .map(|(start, _)| start)
+        .filter(|start| {
+            expected[*start..].starts_with(text)
+                && initial.starts_with(&expected[..*start])
+                && initial[*start..].ends_with(&expected[*start + text.len()..])
+        })
+        .collect();
+    if text.is_empty() || insertions.is_empty() {
+        return false;
+    }
+    for (offset, scalar) in text.char_indices() {
+        let end = offset + scalar.len_utf8();
+        if !active() || send(&text[offset..end]).is_err() {
+            return false;
+        }
+        let started = Instant::now();
+        let budget = Duration::from_millis(850);
+        loop {
+            let remaining = budget.saturating_sub(started.elapsed());
+            if remaining.is_zero() || !active() {
+                return false;
+            }
+            let Ok(actual) = read(remaining) else {
+                return false;
+            };
+            if !active() {
+                return false;
+            }
+            if actual != previous {
+                insertions.retain(|start| {
+                    actual.strip_prefix(&expected[..*start + end])
+                        == Some(&expected[*start + text.len()..])
+                });
+                if insertions.is_empty() {
+                    return false;
+                }
+                previous = actual;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+    }
+    previous == expected
+}
+
+fn interrupted_write(handed_off: bool, disconnected: bool) -> Outcome {
+    if handed_off && !disconnected {
+        Outcome::UserTakeover {
+            verified_prefix_chars: None,
+        }
+    } else {
+        Outcome::UnknownInFlight {
+            reason: "已停发，写入内容未核实，请查原操作号".into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slow_editor_can_never_have_two_unconfirmed_characters() {
+        use std::cell::Cell;
+        let pending = Cell::new(false);
+        let mut sent = Vec::new();
+        let mut reads = ["", "", "春", "春", "春天", "春天🌸"].into_iter();
+        let completed = type_with_feedback(
+            "",
+            "春天🌸",
+            "春天🌸",
+            || true,
+            |piece| {
+                assert!(!pending.replace(true));
+                sent.push(piece.to_owned());
+                Ok(())
+            },
+            |_| {
+                let value = reads.next().unwrap();
+                if matches!(value, "春" | "春天" | "春天🌸") {
+                    pending.set(false);
+                }
+                Ok(value.into())
+            },
+        );
+        assert!(completed);
+        assert_eq!(sent, ["春", "天", "🌸"]);
+    }
+
+    #[test]
+    fn interruption_before_ack_never_queues_the_tail() {
+        use std::cell::Cell;
+        let active = Cell::new(true);
+        let mut writes = String::new();
+        let completed = type_with_feedback(
+            "",
+            "春天来了",
+            "春天来了",
+            || active.get(),
+            |piece| {
+                writes.push_str(piece);
+                Ok(())
+            },
+            |_| {
+                active.set(false);
+                Ok("春".into())
+            },
+        );
+        assert!(!completed);
+        assert_eq!(writes, "春");
+    }
+
+    #[test]
+    fn feedback_checks_selection_replacements_and_unrelated_edits() {
+        for (first, success) in [("前春后", true), ("前错后", false)] {
+            let mut reads = [first, "前春天后"].into_iter();
+            let mut sent = 0;
+            let completed = type_with_feedback(
+                "前冬后",
+                "春天",
+                "前春天后",
+                || true,
+                |_| {
+                    sent += 1;
+                    Ok(())
+                },
+                |_| Ok(reads.next().unwrap().into()),
+            );
+            assert_eq!(success, completed);
+            assert_eq!(sent, if success { 2 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn takeover_during_readback_is_distinct_from_losing_the_reply() {
+        assert!(matches!(
+            interrupted_write(true, false),
+            Outcome::UserTakeover {
+                verified_prefix_chars: None
+            }
+        ));
+        for handoff in [true, false] {
+            assert!(matches!(
+                interrupted_write(handoff, true),
+                Outcome::UnknownInFlight { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn precondition_and_already_matching_editor_prevent_new_input() {
+        let empty = BeforeCondition {
+            value_equals: Some(String::new()),
+        };
+        let expected = ExpectCondition {
+            value_equals: Some("春天来了".into()),
+        };
+        assert_eq!(
+            validate_write("", "春天来了", Some(&empty), Some(&expected)).unwrap(),
+            "春天来了"
+        );
+        assert!(validate_write("春天", "春天来了", Some(&empty), Some(&expected)).is_err());
+        assert!(validate_write("春天来了", "春天来了", None, Some(&expected)).is_err());
+        assert!(validate_write("", "春天来了\r", None, None).is_err());
+    }
+
+    #[test]
+    fn crop_coordinates_are_local_checked_and_preserve_negative_monitor_offsets() {
+        let bounds = [-150, 60, 500, 320];
+        assert_eq!(
+            crop(bounds, Some([30, 10, 80, 32])),
+            Some([-120, 70, 80, 32])
+        );
+        assert_eq!(crop(bounds, Some([1, 0, i32::MAX, 1])), None);
+        assert_eq!(crop(bounds, Some([-1, 0, 12, 33])), None);
+    }
+}

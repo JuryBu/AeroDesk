@@ -1,0 +1,40 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/aerodesk-protocol",
+    "crates/aerodesk-state",
+    "crates/aerodesk-mcp",
+    "crates/aerodesk-win32",
+    "crates/aerodesk-uia",
+    "crates/aerodesk-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+aerodesk-protocol = { path = "crates/aerodesk-protocol" }
+aerodesk-state = { path = "crates/aerodesk-state" }
+aerodesk-mcp = { path = "crates/aerodesk-mcp" }
+aerodesk-win32 = { path = "crates/aerodesk-win32" }
+aerodesk-uia = { path = "crates/aerodesk-uia" }
+
+base64 = "0.22.1"
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std", "serde"] }
+hex = "0.4.3"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.10.9"
+thiserror = "2.0.21"
+uuid = { version = "1.29.3", features = ["v4"] }
+windows = "=0.62.2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

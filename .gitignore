@@ -24,6 +24,10 @@
 .env
 .env.*
 
+# Local agent plans & working notes (never push private logs/IDs)
+/plans/
+/plans_agy/
+
 # IDE / host temp folders
 .claude/
 .vscode/

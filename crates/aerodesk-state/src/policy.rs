@@ -1,0 +1,268 @@
+use aerodesk_protocol::{
+    is_hard_forbidden_process_name, normalize_process_basename, AuthorizationScope, ErrorCode,
+    NextHint, TargetContext,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyDecision {
+    /// Proceed immediately with zero extra confirmation popups.
+    Allow,
+    /// Denied due to narrowed scope or hard-forbidden safety baseline.
+    Deny {
+        code: ErrorCode,
+        next: NextHint,
+        reason: String,
+    },
+}
+
+/// Minimal common-sense safety gate (strictly blacklist-based, never a whitelist or title-substring blocker).
+#[derive(Debug, Clone, Default)]
+pub struct MinimalPolicy {
+    /// Host IDE or self PIDs protected against accidental self-destruction on writes.
+    protected_pids: Vec<u32>,
+}
+
+impl MinimalPolicy {
+    pub fn new(protected_pids: Vec<u32>) -> Self {
+        Self { protected_pids }
+    }
+
+    /// Evaluates scope-only write permission before touching desktop ownership.
+    pub fn evaluate_scope_write(&self, scope: &AuthorizationScope) -> PolicyDecision {
+        match scope {
+            AuthorizationScope::ReadOnly => PolicyDecision::Deny {
+                code: ErrorCode::ScopeDenied,
+                next: NextHint::FixRequest,
+                reason: "Current task scope is read-only; write actions are not permitted.".into(),
+            },
+            AuthorizationScope::Restricted {
+                allow_write: false, ..
+            } => PolicyDecision::Deny {
+                code: ErrorCode::ScopeDenied,
+                next: NextHint::FixRequest,
+                reason: "Current restricted scope does not permit write actions.".into(),
+            },
+            AuthorizationScope::FullDesktopBlacklist { .. }
+            | AuthorizationScope::Restricted {
+                allow_write: true, ..
+            } => PolicyDecision::Allow,
+        }
+    }
+
+    /// Evaluates whether a write step is allowed for a specific caller host under the task scope,
+    /// minimal hard-ban list, and self-host write protection (blocks writing into the caller's own IDE
+    /// executable while permitting observing/interacting with other agents).
+    pub fn evaluate_write_for_caller(
+        &self,
+        scope: &AuthorizationScope,
+        caller_host: &str,
+        target: &TargetContext,
+    ) -> PolicyDecision {
+        if let deny @ PolicyDecision::Deny { .. } = self.evaluate_write(scope, target) {
+            return deny;
+        }
+
+        if let Some(proc_name) = target.process_name.as_deref() {
+            let basename = normalize_process_basename(proc_name);
+            let self_host_exe = match caller_host.trim().to_ascii_lowercase().as_str() {
+                "antigravity" => Some("antigravity.exe"),
+                "codex" => Some("codex.exe"),
+                "claude" | "claude-code" | "cc" => Some("claude.exe"),
+                _ => None,
+            };
+            if self_host_exe == Some(basename.as_str()) {
+                return PolicyDecision::Deny {
+                    code: ErrorCode::HardForbidden,
+                    next: NextHint::HandoffToUser,
+                    reason: format!(
+                        "Refusing write into caller's own host window ('{basename}') to prevent self-termination; read-only observation remains allowed."
+                    ),
+                };
+            }
+        }
+
+        PolicyDecision::Allow
+    }
+
+    /// Evaluates whether a write step is allowed under the task scope and minimal hard-ban list.
+    ///
+    /// Core guarantees:
+    /// - Never blocks ordinary documents or unknown applications (no app whitelist, no title substring ban).
+    /// - Never injects secondary confirmation popups when scope already authorizes writing.
+    /// - Respects narrowed `ReadOnly` scopes using distinct `ScopeDenied` code.
+    pub fn evaluate_write(
+        &self,
+        scope: &AuthorizationScope,
+        target: &TargetContext,
+    ) -> PolicyDecision {
+        if let deny @ PolicyDecision::Deny { .. } = self.evaluate_scope_write(scope) {
+            return deny;
+        }
+
+        if target.is_elevated {
+            return PolicyDecision::Deny {
+                code: ErrorCode::HardForbidden,
+                next: NextHint::HandoffToUser,
+                reason: "Target window is elevated (UAC/higher integrity); please handle directly."
+                    .into(),
+            };
+        }
+
+        if target.is_live_payment_action {
+            return PolicyDecision::Deny {
+                code: ErrorCode::HardForbidden,
+                next: NextHint::HandoffToUser,
+                reason: "Live payment or fund transfer must be completed directly by the user."
+                    .into(),
+            };
+        }
+
+        if let Some(pid) = target.pid {
+            if self.protected_pids.contains(&pid) {
+                return PolicyDecision::Deny {
+                    code: ErrorCode::HardForbidden,
+                    next: NextHint::HandoffToUser,
+                    reason: "Target belongs to a protected host process; skipping to avoid self-termination.".into(),
+                };
+            }
+        }
+
+        if let Some(proc_name) = target.process_name.as_deref() {
+            if is_hard_forbidden_process_name(proc_name) {
+                let basename = normalize_process_basename(proc_name);
+                return PolicyDecision::Deny {
+                    code: ErrorCode::HardForbidden,
+                    next: NextHint::HandoffToUser,
+                    reason: format!(
+                        "Process '{basename}' is on the minimal hard-forbidden list; please operate it directly."
+                    ),
+                };
+            }
+        }
+
+        PolicyDecision::Allow
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn never_blocks_payment_documentation_by_window_title() {
+        let policy = MinimalPolicy::default();
+        let ctx = TargetContext {
+            process_name: Some(r"C:\Windows\System32\notepad.exe".into()),
+            window_title: Some("支付功能说明.md - 记事本".into()),
+            is_elevated: false,
+            is_live_payment_action: false,
+            pid: Some(1234),
+        };
+        assert_eq!(
+            policy.evaluate_write(&AuthorizationScope::default(), &ctx),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn allows_unseen_third_party_apps_without_whitelist() {
+        let policy = MinimalPolicy::default();
+        let ctx = TargetContext {
+            process_name: Some("unknown_campus_portal_client.exe".into()),
+            window_title: Some("课程系统草稿".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            policy.evaluate_write(&AuthorizationScope::default(), &ctx),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn blocks_full_path_hard_bans_and_distinguishes_scope_denied() {
+        let policy = MinimalPolicy::new(vec![9999]);
+        let scope = AuthorizationScope::default();
+
+        // Full path password manager is normalized to basename and caught
+        let pm = TargetContext {
+            process_name: Some(r"C:\Program Files\KeePassXC\KeePassXC.exe".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            policy.evaluate_write(&scope, &pm),
+            PolicyDecision::Deny {
+                code: ErrorCode::HardForbidden,
+                next: NextHint::HandoffToUser,
+                ..
+            }
+        ));
+
+        // Protected PID
+        let self_pid = TargetContext {
+            process_name: Some("custom_ide.exe".into()),
+            pid: Some(9999),
+            ..Default::default()
+        };
+        assert!(matches!(
+            policy.evaluate_write(&scope, &self_pid),
+            PolicyDecision::Deny {
+                code: ErrorCode::HardForbidden,
+                ..
+            }
+        ));
+
+        // Live payment action
+        let pay = TargetContext {
+            process_name: Some("chrome.exe".into()),
+            is_live_payment_action: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            policy.evaluate_write(&scope, &pay),
+            PolicyDecision::Deny {
+                code: ErrorCode::HardForbidden,
+                ..
+            }
+        ));
+
+        // Other agent windows are NOT blanket-banned by process name (only self-host writes & protected_pids guard self-destruction)
+        let agy_win = TargetContext {
+            process_name: Some("antigravity.exe".into()),
+            pid: Some(4321),
+            ..Default::default()
+        };
+        assert_eq!(policy.evaluate_write(&scope, &agy_win), PolicyDecision::Allow);
+        // Caller writing into its OWN host window is blocked to prevent self-destruction
+        assert!(matches!(
+            policy.evaluate_write_for_caller(&scope, "antigravity", &agy_win),
+            PolicyDecision::Deny {
+                code: ErrorCode::HardForbidden,
+                next: NextHint::HandoffToUser,
+                ..
+            }
+        ));
+        // Another caller (e.g. Winter or Codex) operating on Antigravity is allowed
+        assert_eq!(
+            policy.evaluate_write_for_caller(&scope, "winter", &agy_win),
+            PolicyDecision::Allow
+        );
+        assert_eq!(
+            policy.evaluate_write_for_caller(&scope, "codex", &agy_win),
+            PolicyDecision::Allow
+        );
+
+        // ReadOnly scope returns distinct ScopeDenied (not HardForbidden)
+        let notepad = TargetContext {
+            process_name: Some("notepad.exe".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            policy.evaluate_write(&AuthorizationScope::ReadOnly, &notepad),
+            PolicyDecision::Deny {
+                code: ErrorCode::ScopeDenied,
+                next: NextHint::FixRequest,
+                ..
+            }
+        ));
+    }
+}
