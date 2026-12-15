@@ -1,0 +1,307 @@
+use super::*;
+use crate::target;
+use aerodesk_protocol::TargetInspection;
+use aerodesk_protocol::{
+    normalize_hotkey_chord, CriticalActionIntent, CriticalActionKind as Kind, MouseButton,
+    TargetContext,
+};
+
+#[cfg(test)]
+mod tests;
+
+#[derive(PartialEq, Eq)]
+pub(super) struct Inspection {
+    source: String,
+    action: &'static str,
+    target: Option<ResolvedTarget>,
+    identity: Option<(String, String, [i32; 4])>,
+    pub(super) info: StepTargetInfo,
+}
+
+impl Inspection {
+    pub(super) fn has_control(&self) -> bool {
+        self.identity.is_some()
+    }
+
+    pub(super) fn permits_text(&self, reference: &ElementRef) -> bool {
+        self.source == reference.snapshot_id
+            && self.action == "type_text"
+            && matches!(&self.target, Some(ResolvedTarget::Element(item)) if item == reference)
+            && !self.info.context.is_live_payment_action
+            && self.info.critical_action.is_none()
+    }
+
+    pub(super) fn same_control(&self, live: &UiElementSummary) -> bool {
+        self.identity.as_ref().is_some_and(|(role, name, bounds)| {
+            live.role == *role
+                && live.bounds == *bounds
+                && (live.name == *name || (live.editable && live.name.is_empty()))
+        })
+    }
+}
+
+fn context(window: &WindowSummary) -> TargetContext {
+    TargetContext {
+        process_name: Some(window.app.clone()),
+        pid: Some(window.pid),
+        window_title: Some(window.title.clone()),
+        is_elevated: false,
+        ..Default::default()
+    }
+}
+
+fn point_probe(
+    result: Result<UiElementSummary, String>,
+) -> Result<Option<UiElementSummary>, String> {
+    match result {
+        Ok(item) => Ok(Some(item)),
+        Err(reason)
+            if reason.starts_with("hard_forbidden:") || reason.starts_with("stale_ref:") =>
+        {
+            Err(reason)
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+fn conversation_partner(title: &str) -> Option<String> {
+    let title = title.trim();
+    [
+        "聊天对象：",
+        "聊天对象:",
+        "会话：",
+        "收件人：",
+        "收件人:",
+        "Chat with ",
+        "Recipient: ",
+    ]
+    .into_iter()
+    .find_map(|prefix| title.strip_prefix(prefix))
+    .map(str::trim)
+    .filter(|name| !name.is_empty() && !name.ends_with('…') && name.len() < 240)
+    .map(str::to_owned)
+}
+
+fn explicit_recipient(label: &str) -> Option<&str> {
+    ["发送给：", "发送给:", "发送给 ", "send to "]
+        .iter()
+        .find_map(|prefix| label.strip_prefix(prefix))
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && !name.ends_with('…'))
+}
+
+fn action_info(
+    step: &Step,
+    window: &WindowSummary,
+    element: Option<&UiElementSummary>,
+) -> StepTargetInfo {
+    let mut info = StepTargetInfo {
+        context: context(window),
+        critical_action: None,
+    };
+    let Some(element) = element else { return info };
+    let label = element.name.trim();
+    let normalized = label.to_ascii_lowercase();
+    let mut recipient = None;
+    let mut kind = None;
+    let button = matches!(
+        element.role.as_str(),
+        "Button" | "SplitButton" | "MenuItem" | "Hyperlink"
+    );
+    let mut activate = matches!(
+        step,
+        Step::Invoke { .. }
+            | Step::Click {
+                button: MouseButton::Left,
+                ..
+            }
+    );
+    if let Step::Hotkey { keys, .. } = step {
+        let chord = normalize_hotkey_chord(keys);
+        let sequence: Vec<&str> = chord.iter().map(String::as_str).collect();
+        activate = matches!(sequence.as_slice(), ["enter"] | ["space"] | ["spacebar"]);
+        if matches!(sequence.as_slice(), ["delete", "shift"])
+            && matches!(element.role.as_str(), "ListItem" | "TreeItem" | "DataItem")
+        {
+            kind = Some(Kind::PermanentDelete);
+            recipient = Some(label.to_string());
+        }
+        if element.editable
+            && matches!(sequence.as_slice(), ["enter"] | ["ctrl", "enter"])
+            && matches!(
+                normalized.as_str(),
+                "消息输入框" | "聊天输入框" | "输入消息" | "message input" | "type a message"
+            )
+        {
+            kind = Some(Kind::SendMessage);
+        }
+    }
+    if button && activate {
+        kind = match normalized.as_str() {
+            "确认付款" | "立即付款" | "确认支付" | "立即支付" | "确认转账" | "转账汇款"
+            | "转账" | "付款" | "提交付款" | "立即转账" | "pay" | "transfer money" | "pay now"
+            | "confirm payment" | "confirm transfer" | "send money" => {
+                info.context.is_live_payment_action = true;
+                None
+            }
+            "发送" | "发送消息" | "发送邮件" | "send" | "send message" | "send email" => {
+                Some(Kind::SendMessage)
+            }
+            "永久删除" | "彻底删除" | "delete permanently" | "permanently delete" => {
+                Some(Kind::PermanentDelete)
+            }
+            "上传文件" | "确认上传" | "upload file" | "upload files" => {
+                Some(Kind::ExternalUpload)
+            }
+            "确认提交" | "最终提交" | "final submit" | "submit final" => {
+                Some(Kind::IrreversibleSubmit)
+            }
+            _ => explicit_recipient(&normalized).map(|name| {
+                recipient = Some(name.to_string());
+                Kind::SendMessage
+            }),
+        };
+    }
+    if kind == Some(Kind::SendMessage) && recipient.is_none() {
+        recipient = conversation_partner(&window.title);
+    }
+    info.critical_action = kind.map(|kind| CriticalActionIntent {
+        kind,
+        recipient_or_target: recipient,
+        action_label: label.into(),
+        summary: format!("{}：{}", window.app, label),
+        binding_payload: None,
+    });
+    info
+}
+
+impl<Reader: Accessibility> WindowsDesktop<Reader> {
+    pub(super) fn inspect_action(&self, step: &Step) -> TargetInspection {
+        let Ok(mut work) = self.work.try_lock() else {
+            return TargetInspection::Unavailable {
+                code: ErrorCode::Busy,
+                next: NextHint::WaitOwner,
+                reason: "桌面正忙，尚未核对目标".into(),
+            };
+        };
+        work.inspected = None;
+        let inspection = match self.facts(&mut work, step) {
+            Ok(inspection) => inspection,
+            Err(reason) => {
+                let (code, next) = if reason.starts_with("hard_forbidden:") {
+                    (ErrorCode::HardForbidden, NextHint::HandoffToUser)
+                } else {
+                    (ErrorCode::StaleRef, NextHint::Reobserve)
+                };
+                return TargetInspection::Unavailable { code, next, reason };
+            }
+        };
+        let info = inspection.info.clone();
+        work.inspected = Some(inspection);
+        TargetInspection::Target(info)
+    }
+
+    pub(super) fn facts(&self, work: &mut Work<Reader>, step: &Step) -> Result<Inspection, String> {
+        let target = step.primary_target();
+        let action = step.action_name();
+        if let Step::Focus { window_id, .. } = step {
+            let window = target::lookup(window_id)?.window;
+            return Ok(Inspection {
+                source: window.window_id.clone(),
+                action,
+                target,
+                identity: None,
+                info: action_info(step, &window, None),
+            });
+        }
+        let known = work.snapshot.as_ref().ok_or("stale_ref:需要先观察目标")?;
+        let window = Target::foreground()?.window;
+        if !self.current(known.epoch)
+            || !known.target.current(false)
+            || window.window_id != known.target.window.window_id
+        {
+            return Err("stale_ref:前台窗口或会话已改变".into());
+        }
+        let inspect_at =
+            |reader: &mut Reader, point| reader.probe(point, Duration::from_millis(450));
+        let mut live;
+        let pointed;
+        let element = match target.as_ref() {
+            _ if matches!(step, Step::Hotkey { .. }) => {
+                live = inspect_at(&mut work.reader, None)?;
+                if live.editable && live.name.is_empty() {
+                    if let Some(original) = known.elements.iter().find(|saved| {
+                        saved.editable && saved.bounds == live.bounds && saved.role == live.role
+                    }) {
+                        live.name.clone_from(&original.name);
+                    }
+                }
+                Some(&live)
+            }
+            Some(ResolvedTarget::ScreenPoint(point)) => {
+                if !known.has_image(&point.snapshot_id, known.epoch)
+                    || !known.target.hit([point.x, point.y])
+                {
+                    return Err("stale_ref:原图或坐标所指窗口已改变".into());
+                }
+                if matches!(step, Step::Click { .. }) {
+                    let now = Instant::now();
+                    let pid = window.pid;
+                    if work.cooling_down.get(&pid).is_some_and(|end| *end > now) {
+                        None
+                    } else {
+                        pointed =
+                            point_probe(inspect_at(&mut work.reader, Some([point.x, point.y])))?;
+                        if pointed.is_none() && now.elapsed() >= Duration::from_millis(450) {
+                            work.cooling_down
+                                .insert(pid, Instant::now() + Duration::from_secs(5));
+                        }
+                        pointed.as_ref()
+                    }
+                } else {
+                    None
+                }
+            }
+            Some(ResolvedTarget::Element(reference)) => Some(
+                known
+                    .elements
+                    .iter()
+                    .find(|item| item.element_ref == *reference)
+                    .ok_or("stale_ref:旧控件引用")?,
+            ),
+            Some(ResolvedTarget::Window { window_id })
+                if window_id != &known.target.window.window_id =>
+            {
+                return Err("stale_ref:目标不是观察时的窗口".into())
+            }
+            _ => None,
+        };
+        let mut info = action_info(step, &window, element);
+        if let Some(critical) = info.critical_action.as_mut() {
+            if critical.kind == Kind::SendMessage {
+                let mut drafts = known
+                    .elements
+                    .iter()
+                    .filter(|item| item.editable && item.focused);
+                if let (Some(draft), None) = (drafts.next(), drafts.next()) {
+                    if let Ok(value) =
+                        work.reader
+                            .read(&draft.element_ref, true, Duration::from_millis(450))
+                    {
+                        critical
+                            .summary
+                            .push_str(&format!("，草稿 {} 字", value.chars().count()));
+                        critical.binding_payload = Some(value);
+                    }
+                }
+            }
+        }
+        Ok(Inspection {
+            source: known.id.clone(),
+            action,
+            target,
+            identity: element.map(|item| (item.role.clone(), item.name.clone(), item.bounds)),
+            info,
+        })
+    }
+}

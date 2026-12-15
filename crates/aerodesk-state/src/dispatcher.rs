@@ -1,15 +1,19 @@
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aerodesk_protocol::{
-    constants::PHASE1A_BASE_CAPABILITIES, ActBatchRequest, ActBatchResult, ActionEffect,
-    ActionPhase, ActStep, CallerCard, ControlAction, ControlRequest, ControlResult,
-    DesktopBackend, DisconnectSignal, ErrorCode, Evidence, GlowVisualState, HelloParams,
-    HelloResult, IpcChannelKind, IpcRequest, IpcResponse, NextHint, ObserveRequest, ObserveResult,
-    OperationTarget, StatusRequest, StatusResult, TypeTextExecutionOutcome, PROTOCOL_VERSION,
+    ActBatchRequest, ActBatchResult, ActStep, ActionEffect, ActionPhase, AuthorizationScope,
+    CallerCard, ConfirmationPrompt, ControlAction, ControlRequest, ControlResult, DesktopBackend,
+    DisconnectSignal, ErrorCode, Evidence, GlowVisualState, HelloParams, HelloResult,
+    IpcChannelKind, IpcRequest, IpcResponse, LaunchAppRequest, LaunchAppResult, NextHint,
+    ObserveRequest, ObserveResult, OperationTarget, ResolvedActStep, ResolvedTarget, StatusRequest,
+    StatusResult, StepExecutionOutcome, TargetInspection, WindowsRequest, WindowsResult,
+    ZoomRequest, ZoomResult, PROTOCOL_VERSION,
 };
 use serde_json::{json, Value};
 
+use crate::coords::ImageRegistry;
 use crate::ledger::{BeginOperationOutcome, OperationLedger};
 use crate::policy::{MinimalPolicy, PolicyDecision};
 use crate::session::{GlobalMutexProvider, SessionManager, SessionState};
@@ -36,6 +40,18 @@ struct DaemonInner {
     ledger: OperationLedger,
     /// Tracks active snapshot_id -> epoch so stale references after takeover/release are rejected.
     last_snapshot_epoch: Option<(String, u64)>,
+    /// Epoch-bound image coordinate mappings for `desktop_observe` and `desktop_zoom`.
+    images: ImageRegistry,
+    /// Window IDs surfaced in the current active control epoch.
+    known_window_ids: HashSet<String>,
+}
+
+impl DaemonInner {
+    fn clear_ephemeral_refs(&mut self) {
+        self.last_snapshot_epoch = None;
+        self.images.clear();
+        self.known_window_ids.clear();
+    }
 }
 
 /// Core daemon RPC dispatcher decoupling state/policy/ledger from OS IPC transport.
@@ -71,6 +87,8 @@ impl DaemonDispatcher {
                 session,
                 ledger,
                 last_snapshot_epoch: None,
+                images: ImageRegistry::new(),
+                known_window_ids: HashSet::new(),
             }),
         }
     }
@@ -85,10 +103,13 @@ impl DaemonDispatcher {
         }
     }
 
+    /// Advertises strictly the capabilities implemented by the active backend.
+    /// `desktop_skill` is never advertised until Phase 3 implementation exists.
     pub fn capabilities(&self) -> Vec<String> {
-        PHASE1A_BASE_CAPABILITIES
-            .iter()
-            .map(|s| (*s).to_string())
+        self.backend
+            .capabilities()
+            .into_iter()
+            .filter(|c| c != "desktop_skill")
             .collect()
     }
 
@@ -126,7 +147,6 @@ impl DaemonDispatcher {
                 .compare_exchange(cur_pending, epoch, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
-                // Post-check against concurrent locked epoch advance: if superseded, clean ONLY our own `epoch`.
                 if self.epoch_atomic.load(Ordering::SeqCst) != epoch {
                     let _ = self.pending_takeover_epoch.compare_exchange(
                         epoch,
@@ -148,15 +168,13 @@ impl DaemonDispatcher {
         self.sync_pending_takeover_locked(&mut guard)
     }
 
-    /// Convenience lock-free fast path signaling the current live epoch (delegates to `signal_physical_takeover_if_current`).
+    /// Convenience lock-free fast path signaling the current live epoch.
     pub fn signal_physical_takeover_fast(&self) -> u64 {
         let current = self.epoch_atomic.load(Ordering::SeqCst);
         let _ = self.signal_physical_takeover_if_current(current);
         current
     }
 
-    /// Synchronizes any pending lock-free takeover epoch into `inner` while holding the lock,
-    /// BEFORE any state read or epoch bump. Never clobbers a newer pending epoch marker.
     fn sync_pending_takeover_locked(&self, guard: &mut DaemonInner) -> bool {
         let pending = self.pending_takeover_epoch.load(Ordering::SeqCst);
         if pending == 0 {
@@ -173,7 +191,7 @@ impl DaemonDispatcher {
             return false;
         }
         if pending == current {
-            guard.last_snapshot_epoch = None;
+            guard.clear_ephemeral_refs();
             let new_epoch = guard.session.mark_user_takeover();
             let _ = self.pending_takeover_epoch.compare_exchange(
                 pending,
@@ -189,13 +207,13 @@ impl DaemonDispatcher {
     }
 
     /// Invoked on a non-hook worker/cleanup thread (or direct test) to finalize physical user takeover,
-    /// release pressed keys, clear stale snapshot, and extinguish edge glow immediately.
+    /// release pressed keys, clear stale refs/images, and extinguish edge glow immediately.
     pub fn on_physical_user_takeover(&self) -> u64 {
         let mut guard = self.inner.lock().expect("daemon state poisoned");
         if self.sync_pending_takeover_locked(&mut guard) {
             return guard.session.current_epoch();
         }
-        guard.last_snapshot_epoch = None;
+        guard.clear_ephemeral_refs();
         let new_epoch = guard.session.mark_user_takeover();
         self.backend.emergency_stop_and_release_keys(new_epoch);
         self.backend.set_glow_state(GlowVisualState::Hidden);
@@ -203,10 +221,10 @@ impl DaemonDispatcher {
     }
 
     /// Explicit daemon shutdown / Ctrl-C cleanup entry point so the daemon always releases
-    /// the global active mutex, stops active input guards, and extinguishes edge glow before exiting.
+    /// the global active mutex, stops active input guards, clears cached refs, and extinguishes glow.
     pub fn force_shutdown_cleanup(&self) -> u64 {
         let mut guard = self.inner.lock().expect("daemon state poisoned");
-        guard.last_snapshot_epoch = None;
+        guard.clear_ephemeral_refs();
         let new_epoch = guard.session.force_release_for_shutdown();
         self.pending_takeover_epoch.store(0, Ordering::SeqCst);
         self.backend.emergency_stop_and_release_keys(new_epoch);
@@ -214,11 +232,11 @@ impl DaemonDispatcher {
         new_epoch
     }
 
-    /// Explicit user-approved resume after `UserTakeover` (e.g., from local control bar or Winter confirmation).
+    /// Explicit user-approved resume after `UserTakeover`.
     pub fn approve_user_resume(&self, caller: &CallerCard) -> Result<u64, ErrorCode> {
         let mut guard = self.inner.lock().expect("daemon state poisoned");
         self.sync_pending_takeover_locked(&mut guard);
-        guard.last_snapshot_epoch = None;
+        guard.clear_ephemeral_refs();
         guard
             .session
             .approve_user_resume(caller)
@@ -239,23 +257,18 @@ impl DaemonDispatcher {
             guard
                 .session
                 .on_owner_disconnected(caller, connection_id, process_still_alive)?;
-        guard.last_snapshot_epoch = None;
+        guard.clear_ephemeral_refs();
         self.backend.emergency_stop_and_release_keys(affected_epoch);
         self.backend.set_glow_state(GlowVisualState::Hidden);
         Some(affected_epoch)
     }
 
     /// Handles a single JSONL IPC request synchronously without connection id binding.
-    pub fn handle_request(
-        &self,
-        req: IpcRequest,
-        disconnect: &DisconnectSignal,
-    ) -> IpcResponse {
+    pub fn handle_request(&self, req: IpcRequest, disconnect: &DisconnectSignal) -> IpcResponse {
         self.handle_request_on_connection(req, None, disconnect)
     }
 
-    /// Handles a single JSONL IPC request bound to an optional connection id so late disconnects from older
-    /// connections never interrupt a newer active connection of the same caller.
+    /// Handles a single JSONL IPC request bound to an optional connection id.
     pub fn handle_request_on_connection(
         &self,
         req: IpcRequest,
@@ -265,7 +278,12 @@ impl DaemonDispatcher {
         match req.method.as_str() {
             "hello" => self.handle_hello(req.id, req.params),
             "desktop_status" => self.handle_status(req.id, req.params, req.caller),
+            "desktop_windows" => self.handle_windows(req.id, req.params, req.caller, connection_id),
             "desktop_observe" => self.handle_observe(req.id, req.params, req.caller, connection_id),
+            "desktop_zoom" => self.handle_zoom(req.id, req.params, req.caller, connection_id),
+            "desktop_launch_app" => {
+                self.handle_launch_app(req.id, req.params, req.caller, connection_id, disconnect)
+            }
             "desktop_act_batch" => {
                 self.handle_act_batch(req.id, req.params, req.caller, connection_id, disconnect)
             }
@@ -283,7 +301,7 @@ impl DaemonDispatcher {
             other => IpcResponse::err(
                 req.id,
                 ErrorCode::ProtocolError,
-                format!("Unsupported Phase 1A method '{other}'."),
+                format!("Unsupported method '{other}'."),
             ),
         }
     }
@@ -366,6 +384,83 @@ impl DaemonDispatcher {
         IpcResponse::ok(id, serde_json::to_value(res).unwrap())
     }
 
+    fn handle_windows(
+        &self,
+        id: u64,
+        params: Value,
+        caller: Option<CallerCard>,
+        connection_id: Option<u64>,
+    ) -> IpcResponse {
+        let caller = match caller {
+            Some(c) => c,
+            None => {
+                return IpcResponse::err(
+                    id,
+                    ErrorCode::InvalidParams,
+                    "Caller identity card is required for desktop_windows.",
+                )
+            }
+        };
+        let parsed: WindowsRequest = match serde_json::from_value(if params.is_null() {
+            json!({})
+        } else {
+            params
+        }) {
+            Ok(p) => p,
+            Err(e) => {
+                return IpcResponse::err(
+                    id,
+                    ErrorCode::InvalidParams,
+                    format!("Invalid desktop_windows params: {e}"),
+                )
+            }
+        };
+
+        let (control_epoch, acquired_from_idle) = {
+            let mut guard = self.inner.lock().expect("daemon state poisoned");
+            self.sync_pending_takeover_locked(&mut guard);
+            let was_idle = guard.session.state() == SessionState::Idle;
+            match guard.session.ensure_active_for_caller(&caller, connection_id) {
+                Ok(epoch) => {
+                    self.backend.set_glow_state(self.active_glow_state());
+                    (epoch, was_idle)
+                }
+                Err(err) => {
+                    let res = WindowsResult {
+                        ok: false,
+                        windows: Vec::new(),
+                        control_epoch: Some(guard.session.current_epoch()),
+                        code: Some(err.code),
+                        message: Some(err.message),
+                        next: Some(err.next),
+                        owner: err.owner,
+                    };
+                    return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
+                }
+            }
+        };
+
+        let listed = self.backend.list_windows(&parsed, control_epoch);
+        {
+            let mut guard = self.inner.lock().expect("daemon state poisoned");
+            self.sync_pending_takeover_locked(&mut guard);
+            if listed.ok {
+                if guard.session.current_epoch() == control_epoch
+                    && guard.session.state() == SessionState::Active
+                {
+                    for w in &listed.windows {
+                        guard.known_window_ids.insert(w.window_id.clone());
+                    }
+                }
+            } else if listed.code == Some(ErrorCode::UserControl) {
+                self.mark_takeover_if_same_session(&mut guard, &caller, control_epoch);
+            } else if acquired_from_idle {
+                self.rollback_idle_session_if_same(&mut guard, &caller, control_epoch);
+            }
+        }
+        IpcResponse::ok(id, serde_json::to_value(listed).unwrap())
+    }
+
     fn handle_observe(
         &self,
         id: u64,
@@ -404,7 +499,6 @@ impl DaemonDispatcher {
             let was_idle = guard.session.state() == SessionState::Idle;
             match guard.session.ensure_active_for_caller(&caller, connection_id) {
                 Ok(epoch) => {
-                    // Activate glow under lock so a concurrent takeover/stop cannot be overwritten after unlock.
                     self.backend.set_glow_state(self.active_glow_state());
                     (epoch, was_idle)
                 }
@@ -429,44 +523,384 @@ impl DaemonDispatcher {
 
         let observed = self.backend.observe(&parsed, control_epoch);
         if observed.ok {
-            if let Some(snap_id) = observed.snapshot_id.clone() {
-                let mut guard = self.inner.lock().expect("daemon state poisoned");
-                self.sync_pending_takeover_locked(&mut guard);
-                // Only record snapshot if session stayed active at the exact same epoch during capture.
-                if guard.session.current_epoch() == control_epoch
-                    && guard.session.state() == SessionState::Active
-                {
-                    guard.last_snapshot_epoch = Some((snap_id, control_epoch));
+            let mut guard = self.inner.lock().expect("daemon state poisoned");
+            self.sync_pending_takeover_locked(&mut guard);
+            if guard.session.current_epoch() == control_epoch
+                && guard.session.state() == SessionState::Active
+            {
+                if let Some(snap_id) = observed.snapshot_id.as_ref() {
+                    guard.last_snapshot_epoch = Some((snap_id.clone(), control_epoch));
+                    guard.images.retain_only_snapshot(snap_id);
+                    if let Some(img) = observed.image.as_ref() {
+                        guard.images.register(snap_id, control_epoch, img);
+                    }
+                }
+                if let Some(win) = observed.window.as_ref() {
+                    guard.known_window_ids.insert(win.window_id.clone());
                 }
             }
         } else {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
             if observed.code == Some(ErrorCode::UserControl) {
-                if guard.session.is_owner(&caller)
-                    && guard.session.current_epoch() == control_epoch
-                    && guard.session.state() != SessionState::UserTakeover
-                {
-                    guard.last_snapshot_epoch = None;
-                    let new_epoch = guard.session.mark_user_takeover();
-                    self.backend.emergency_stop_and_release_keys(new_epoch);
-                    self.backend.set_glow_state(GlowVisualState::Hidden);
-                }
-            } else if acquired_from_idle
-                && guard.session.is_owner(&caller)
-                && guard.session.current_epoch() == control_epoch
-                && guard.session.state() == SessionState::Active
-            {
-                // Roll back a freshly acquired idle session if initial observe failed,
-                // tearing down any started input guard / monitors AND extinguishing glow.
-                guard.last_snapshot_epoch = None;
-                if let Ok(new_epoch) = guard.session.release(&caller) {
-                    self.backend.emergency_stop_and_release_keys(new_epoch);
-                }
-                self.backend.set_glow_state(GlowVisualState::Hidden);
+                self.mark_takeover_if_same_session(&mut guard, &caller, control_epoch);
+            } else if acquired_from_idle {
+                self.rollback_idle_session_if_same(&mut guard, &caller, control_epoch);
             }
         }
         IpcResponse::ok(id, serde_json::to_value(observed).unwrap())
+    }
+
+    fn handle_zoom(
+        &self,
+        id: u64,
+        params: Value,
+        caller: Option<CallerCard>,
+        connection_id: Option<u64>,
+    ) -> IpcResponse {
+        let caller = match caller {
+            Some(c) => c,
+            None => {
+                return IpcResponse::err(
+                    id,
+                    ErrorCode::InvalidParams,
+                    "Caller identity card is required for desktop_zoom.",
+                )
+            }
+        };
+        let parsed: ZoomRequest = match serde_json::from_value(params) {
+            Ok(p) => p,
+            Err(e) => {
+                return IpcResponse::err(
+                    id,
+                    ErrorCode::InvalidParams,
+                    format!("Invalid desktop_zoom params: {e}"),
+                )
+            }
+        };
+        if parsed.snapshot_id.trim().is_empty() || parsed.region[2] <= 0 || parsed.region[3] <= 0 {
+            let res = ZoomResult {
+                ok: false,
+                snapshot_id: None,
+                control_epoch: None,
+                image: None,
+                ocr_text: None,
+                code: Some(ErrorCode::InvalidParams),
+                message: Some(
+                    "desktop_zoom requires a non-empty snapshot_id and positive region [left, top, width, height]."
+                        .into(),
+                ),
+                next: Some(NextHint::FixRequest),
+                owner: None,
+            };
+            return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
+        }
+
+        let control_epoch = {
+            let mut guard = self.inner.lock().expect("daemon state poisoned");
+            self.sync_pending_takeover_locked(&mut guard);
+
+            // Never claim an idle desktop just to return `stale_ref`: an idle session has no live snapshot!
+            if guard.session.state() == SessionState::Idle {
+                let res = ZoomResult {
+                    ok: false,
+                    snapshot_id: None,
+                    control_epoch: Some(guard.session.current_epoch()),
+                    image: None,
+                    ocr_text: None,
+                    code: Some(ErrorCode::StaleRef),
+                    message: Some(format!(
+                        "No active session holds snapshot '{}'; call desktop_observe first.",
+                        parsed.snapshot_id
+                    )),
+                    next: Some(NextHint::Reobserve),
+                    owner: None,
+                };
+                return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
+            }
+
+            let epoch = match guard.session.ensure_active_for_caller(&caller, connection_id) {
+                Ok(ep) => ep,
+                Err(err) => {
+                    let res = ZoomResult {
+                        ok: false,
+                        snapshot_id: None,
+                        control_epoch: Some(guard.session.current_epoch()),
+                        image: None,
+                        ocr_text: None,
+                        code: Some(err.code),
+                        message: Some(err.message),
+                        next: Some(err.next),
+                        owner: err.owner,
+                    };
+                    return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
+                }
+            };
+            // Strict epoch+snapshot binding: never silently swap in a newer frame when original snapshot expired.
+            let snapshot_valid = matches!(
+                &guard.last_snapshot_epoch,
+                Some((snap_id, snap_epoch)) if snap_id == &parsed.snapshot_id && *snap_epoch == epoch
+            );
+            if !snapshot_valid {
+                let res = ZoomResult {
+                    ok: false,
+                    snapshot_id: None,
+                    control_epoch: Some(epoch),
+                    image: None,
+                    ocr_text: None,
+                    code: Some(ErrorCode::StaleRef),
+                    message: Some(format!(
+                        "Snapshot '{}' is stale or not bound to the current control epoch; call desktop_observe first.",
+                        parsed.snapshot_id
+                    )),
+                    next: Some(NextHint::Reobserve),
+                    owner: None,
+                };
+                return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
+            }
+            epoch
+        };
+
+        let zoomed = self.backend.zoom(&parsed, control_epoch);
+        {
+            let mut guard = self.inner.lock().expect("daemon state poisoned");
+            self.sync_pending_takeover_locked(&mut guard);
+            if zoomed.ok {
+                if guard.session.current_epoch() == control_epoch
+                    && guard.session.state() == SessionState::Active
+                {
+                    if let Some(img) = zoomed.image.as_ref() {
+                        guard.images.register(&parsed.snapshot_id, control_epoch, img);
+                    }
+                }
+            } else if zoomed.code == Some(ErrorCode::UserControl) {
+                self.mark_takeover_if_same_session(&mut guard, &caller, control_epoch);
+            }
+        }
+        IpcResponse::ok(id, serde_json::to_value(zoomed).unwrap())
+    }
+
+    fn handle_launch_app(
+        &self,
+        id: u64,
+        params: Value,
+        caller: Option<CallerCard>,
+        connection_id: Option<u64>,
+        disconnect: &DisconnectSignal,
+    ) -> IpcResponse {
+        let caller = match caller {
+            Some(c) => c,
+            None => {
+                return IpcResponse::err(
+                    id,
+                    ErrorCode::InvalidParams,
+                    "Caller identity card is required for desktop_launch_app.",
+                )
+            }
+        };
+        let parsed: LaunchAppRequest = match serde_json::from_value(params) {
+            Ok(p) => p,
+            Err(e) => {
+                return IpcResponse::err(
+                    id,
+                    ErrorCode::InvalidParams,
+                    format!("Invalid desktop_launch_app params: {e}"),
+                )
+            }
+        };
+        let oid = parsed.operation_id.trim().to_string();
+        if oid.is_empty() || parsed.app.trim().is_empty() {
+            let res = LaunchAppResult {
+                ok: false,
+                phase: ActionPhase::Failed,
+                effect: ActionEffect::None,
+                window: None,
+                reused: false,
+                control_epoch: None,
+                code: Some(ErrorCode::InvalidParams),
+                message: Some(
+                    "desktop_launch_app requires non-empty operation_id and app name or path."
+                        .into(),
+                ),
+                next: Some(NextHint::FixRequest),
+                owner: None,
+            };
+            return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
+        }
+        if let Some(doc) = parsed.document.as_deref() {
+            if let Err(msg) = validate_document_path_only(doc) {
+                let res = LaunchAppResult {
+                    ok: false,
+                    phase: ActionPhase::Failed,
+                    effect: ActionEffect::None,
+                    window: None,
+                    reused: false,
+                    control_epoch: None,
+                    code: Some(ErrorCode::InvalidParams),
+                    message: Some(msg),
+                    next: Some(NextHint::FixRequest),
+                    owner: None,
+                };
+                return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
+            }
+        }
+
+        let launch_fp = parsed.request_fingerprint();
+
+        // 1. Mandatory idempotency check BEFORE acquiring desktop control.
+        {
+            let mut guard = self.inner.lock().expect("daemon state poisoned");
+            self.sync_pending_takeover_locked(&mut guard);
+            if let Some(existing) = guard.ledger.peek_existing(&caller, &oid, &launch_fp) {
+                let replay = launch_result_from_ledger_outcome(existing);
+                return IpcResponse::ok(id, serde_json::to_value(replay).unwrap());
+            }
+        }
+
+        let scope = parsed.scope.clone().unwrap_or_default();
+        if let PolicyDecision::Deny { code, next, reason } =
+            self.policy
+                .evaluate_launch_for_caller(&scope, &caller.host, &parsed.app)
+        {
+            let res = LaunchAppResult {
+                ok: false,
+                phase: ActionPhase::Failed,
+                effect: ActionEffect::None,
+                window: None,
+                reused: false,
+                control_epoch: None,
+                code: Some(code),
+                message: Some(reason),
+                next: Some(next),
+                owner: None,
+            };
+            return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
+        }
+
+        let (control_epoch, acquired_from_idle) = {
+            let mut guard = self.inner.lock().expect("daemon state poisoned");
+            self.sync_pending_takeover_locked(&mut guard);
+
+            if let Some(existing) = guard.ledger.peek_existing(&caller, &oid, &launch_fp) {
+                let replay = launch_result_from_ledger_outcome(existing);
+                return IpcResponse::ok(id, serde_json::to_value(replay).unwrap());
+            }
+
+            let was_idle = guard.session.state() == SessionState::Idle;
+            let epoch = match guard.session.ensure_active_for_caller(&caller, connection_id) {
+                Ok(epoch) => epoch,
+                Err(err) => {
+                    let res = LaunchAppResult {
+                        ok: false,
+                        phase: ActionPhase::Failed,
+                        effect: ActionEffect::None,
+                        window: None,
+                        reused: false,
+                        control_epoch: Some(guard.session.current_epoch()),
+                        code: Some(err.code),
+                        message: Some(err.message),
+                        next: Some(err.next),
+                        owner: err.owner,
+                    };
+                    return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
+                }
+            };
+
+            if let Err(err) = guard.session.try_begin_write(&oid) {
+                if was_idle {
+                    self.rollback_idle_session_if_same(&mut guard, &caller, epoch);
+                }
+                let res = LaunchAppResult {
+                    ok: false,
+                    phase: ActionPhase::Failed,
+                    effect: ActionEffect::None,
+                    window: None,
+                    reused: false,
+                    control_epoch: Some(epoch),
+                    code: Some(err.code),
+                    message: Some(err.message),
+                    next: Some(err.next),
+                    owner: err.owner,
+                };
+                return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
+            }
+            match guard.ledger.begin_operation(
+                &caller,
+                &oid,
+                &launch_fp,
+                Some(format!("launch:{}", parsed.app.trim())),
+            ) {
+                Ok(BeginOperationOutcome::ProceedNew) => {}
+                Ok(other) => {
+                    guard.session.finish_write(&oid);
+                    if was_idle {
+                        self.rollback_idle_session_if_same(&mut guard, &caller, epoch);
+                    }
+                    let replay = launch_result_from_ledger_outcome(other);
+                    return IpcResponse::ok(id, serde_json::to_value(replay).unwrap());
+                }
+                Err(e) => {
+                    guard.session.finish_write(&oid);
+                    if was_idle {
+                        self.rollback_idle_session_if_same(&mut guard, &caller, epoch);
+                    }
+                    return IpcResponse::err(
+                        id,
+                        ErrorCode::InternalError,
+                        format!("Failed to persist launch operation intent: {e}"),
+                    );
+                }
+            }
+
+            self.backend.set_glow_state(self.active_glow_state());
+            (epoch, was_idle)
+        };
+
+        let launched = self.backend.launch_app(&parsed, control_epoch, disconnect);
+        {
+            let mut guard = self.inner.lock().expect("daemon state poisoned");
+            self.sync_pending_takeover_locked(&mut guard);
+            guard.session.finish_write(&oid);
+            let ledger_res = ActBatchResult {
+                ok: launched.ok,
+                operation_id: oid.clone(),
+                phase: launched.phase,
+                effect: launched.effect,
+                completed: usize::from(launched.ok),
+                stopped_at: if launched.ok { None } else { Some(1) },
+                code: launched.code,
+                evidence: launched.window.as_ref().map(|w| Evidence {
+                    check: Some("window_ready".into()),
+                    matched: Some(true),
+                    verified_prefix_chars: None,
+                    note: Some(format!("{}|{}|{}", w.window_id, w.app, w.title)),
+                }),
+                next: launched.next,
+                message: launched.message.clone(),
+                owner: None,
+                execution_attempts: Some(1),
+                confirmation: None,
+            };
+            if let Err(err) = guard.ledger.record_outcome(&caller, &ledger_res) {
+                eprintln!(
+                    "[aerodesk daemon] error: failed to persist launch outcome for '{oid}': {err}"
+                );
+            }
+            if launched.ok {
+                if guard.session.current_epoch() == control_epoch
+                    && guard.session.state() == SessionState::Active
+                {
+                    if let Some(win) = launched.window.as_ref() {
+                        guard.known_window_ids.insert(win.window_id.clone());
+                    }
+                }
+            } else if launched.code == Some(ErrorCode::UserControl) {
+                self.mark_takeover_if_same_session(&mut guard, &caller, control_epoch);
+            } else if acquired_from_idle && launched.effect == ActionEffect::None {
+                self.rollback_idle_session_if_same(&mut guard, &caller, control_epoch);
+            }
+        }
+        IpcResponse::ok(id, serde_json::to_value(launched).unwrap())
     }
 
     fn handle_act_batch(
@@ -499,20 +933,17 @@ impl DaemonDispatcher {
         };
 
         if req.operation_id.trim().is_empty() || req.steps.is_empty() {
-            let res = ActBatchResult {
-                ok: false,
-                operation_id: req.operation_id,
-                phase: ActionPhase::Failed,
-                effect: ActionEffect::None,
-                completed: 0,
-                stopped_at: Some(1),
-                code: Some(ErrorCode::InvalidParams),
-                evidence: None,
-                next: Some(NextHint::FixRequest),
-                message: Some("operation_id and non-empty steps are required.".into()),
-                owner: None,
-                execution_attempts: Some(0),
-            };
+            let res = batch_error(
+                req.operation_id,
+                ActionPhase::Failed,
+                ActionEffect::None,
+                0,
+                1,
+                ErrorCode::InvalidParams,
+                NextHint::FixRequest,
+                "operation_id and non-empty steps are required.",
+                Some(0),
+            );
             return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
         }
 
@@ -543,108 +974,43 @@ impl DaemonDispatcher {
         if let PolicyDecision::Deny { code, next, reason } =
             self.policy.evaluate_scope_write(&scope)
         {
-            let res = ActBatchResult {
-                ok: false,
-                operation_id: req.operation_id,
-                phase: ActionPhase::Failed,
-                effect: ActionEffect::None,
-                completed: 0,
-                stopped_at: Some(1),
-                code: Some(code),
-                evidence: None,
-                next: Some(next),
-                message: Some(reason),
-                owner: None,
-                execution_attempts: Some(0),
-            };
+            let res = batch_error(
+                req.operation_id,
+                ActionPhase::Failed,
+                ActionEffect::None,
+                0,
+                1,
+                code,
+                next,
+                reason,
+                Some(0),
+            );
             return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
         }
 
-        // 3. Static validation of all steps (Phase 1A requires element refs) before consuming an attempt.
-        let mut first_target_hint: Option<String> = None;
+        // 3. Static parameter validation for every step before consuming ownership or attempts.
         for (idx, step) in req.steps.iter().enumerate() {
-            match step {
-                ActStep::TypeText { target, .. } => match target {
-                    OperationTarget::Element { element_ref } => {
-                        if first_target_hint.is_none() {
-                            first_target_hint = Some(element_ref.format_ref());
-                        }
-                    }
-                    OperationTarget::ImagePoint(_) => {
-                        let res = ActBatchResult {
-                            ok: false,
-                            operation_id: req.operation_id,
-                            phase: ActionPhase::Failed,
-                            effect: ActionEffect::None,
-                            completed: 0,
-                            stopped_at: Some(idx + 1),
-                            code: Some(ErrorCode::InvalidParams),
-                            evidence: None,
-                            next: Some(NextHint::FixRequest),
-                            message: Some(
-                                "Phase 1A type_text requires a verified element ref (e.g. @s8:e2)."
-                                    .into(),
-                            ),
-                            owner: None,
-                            execution_attempts: Some(0),
-                        };
-                        return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
-                    }
-                },
-            }
-        }
-
-        // 4. Verify target policy (unified MinimalPolicy truth source + backend check) BEFORE registering write attempt.
-        for (idx, step) in req.steps.iter().enumerate() {
-            let ActStep::TypeText { target, .. } = step;
-            if let Some(ctx) = self.backend.inspect_target_context(target) {
-                if let PolicyDecision::Deny { code, next, reason } =
-                    self.policy
-                        .evaluate_write_for_caller(&scope, &caller.host, &ctx)
-                {
-                    let res = ActBatchResult {
-                        ok: false,
-                        operation_id: req.operation_id,
-                        phase: ActionPhase::Failed,
-                        effect: ActionEffect::None,
-                        completed: 0,
-                        stopped_at: Some(idx + 1),
-                        code: Some(code),
-                        evidence: None,
-                        next: Some(next),
-                        message: Some(reason),
-                        owner: None,
-                        execution_attempts: Some(0),
-                    };
-                    return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
-                }
-            }
-            if let Some(reason) = self.backend.check_hard_forbidden(target) {
-                let res = ActBatchResult {
-                    ok: false,
-                    operation_id: req.operation_id,
-                    phase: ActionPhase::Failed,
-                    effect: ActionEffect::None,
-                    completed: 0,
-                    stopped_at: Some(idx + 1),
-                    code: Some(ErrorCode::HardForbidden),
-                    evidence: None,
-                    next: Some(NextHint::HandoffToUser),
-                    message: Some(reason),
-                    owner: None,
-                    execution_attempts: Some(0),
-                };
+            if let Err(msg) = validate_step_static(step) {
+                let res = batch_error(
+                    req.operation_id,
+                    ActionPhase::Failed,
+                    ActionEffect::None,
+                    0,
+                    idx + 1,
+                    ErrorCode::InvalidParams,
+                    NextHint::FixRequest,
+                    msg,
+                    Some(0),
+                );
                 return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
             }
         }
 
-        // 5. Acquire/verify active ownership, enforce fresh snapshot match (blocks blind refs & post-resume skip),
-        //    prevent concurrent same-caller write interleaving, and atomically register intent in ledger.
-        let control_epoch = {
+        // 4. Verify/acquire active ownership & resolve epoch-bound refs/image points BEFORE write registration.
+        let (control_epoch, resolved_steps, first_target_hint) = {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
 
-            // Re-check ledger under lock against concurrent duplicate submissions.
             if let Some(existing) = guard
                 .ledger
                 .peek_existing(&caller, &req.operation_id, &fingerprint)
@@ -662,72 +1028,158 @@ impl DaemonDispatcher {
             let epoch = match guard.session.ensure_active_for_caller(&caller, connection_id) {
                 Ok(ep) => ep,
                 Err(err) => {
-                    let res = ActBatchResult {
-                        ok: false,
-                        operation_id: req.operation_id,
-                        phase: ActionPhase::Failed,
-                        effect: ActionEffect::None,
-                        completed: 0,
-                        stopped_at: Some(1),
-                        code: Some(err.code),
-                        evidence: None,
-                        next: Some(err.next),
-                        message: Some(err.message),
-                        owner: err.owner,
-                        execution_attempts: Some(0),
-                    };
+                    let mut res = batch_error(
+                        req.operation_id,
+                        ActionPhase::Failed,
+                        ActionEffect::None,
+                        0,
+                        1,
+                        err.code,
+                        err.next,
+                        err.message,
+                        Some(0),
+                    );
+                    res.owner = err.owner;
                     return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
                 }
             };
 
-            // Enforce fresh snapshot matching the current active epoch for step 1 (blocks blind refs & stale post-resume refs).
-            let ActStep::TypeText {
-                target: OperationTarget::Element { element_ref },
-                ..
-            } = &req.steps[0]
-            else {
-                unreachable!("validated above");
-            };
-            let snapshot_valid = matches!(
-                &guard.last_snapshot_epoch,
-                Some((snap_id, snap_epoch)) if snap_id == &element_ref.snapshot_id && *snap_epoch == epoch
-            );
-            if !snapshot_valid {
-                let res = ActBatchResult {
-                    ok: false,
-                    operation_id: req.operation_id,
-                    phase: ActionPhase::Failed,
-                    effect: ActionEffect::None,
-                    completed: 0,
-                    stopped_at: Some(1),
-                    code: Some(ErrorCode::StaleRef),
-                    evidence: None,
-                    next: Some(NextHint::Reobserve),
-                    message: Some(
-                        "No valid current-epoch snapshot matches the target reference; call desktop_observe first."
-                            .into(),
-                    ),
-                    owner: None,
-                    execution_attempts: Some(0),
-                };
+            let mut resolved = Vec::with_capacity(req.steps.len());
+            for (idx, step) in req.steps.iter().enumerate() {
+                match resolve_step_against_epoch(step, &guard, epoch) {
+                    Ok(r) => resolved.push(r),
+                    Err((code, next, msg)) => {
+                        let res = batch_error(
+                            req.operation_id,
+                            ActionPhase::Failed,
+                            ActionEffect::None,
+                            0,
+                            idx + 1,
+                            code,
+                            next,
+                            msg,
+                            Some(0),
+                        );
+                        return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
+                    }
+                }
+            }
+            let hint = resolved
+                .first()
+                .and_then(|s| s.primary_target())
+                .map(|t| t.hint_label());
+            (epoch, resolved, hint)
+        };
+
+        // 5. Pre-execution policy check:
+        //    - Static forbidden-hotkey check across ALL steps before consuming an execution attempt;
+        //    - Live target policy check ONLY for Step 1 before execution (Steps N>1 are checked live
+        //      right before executing Step N so an earlier step like `focus` can switch windows first
+        //      without being falsely rejected against the old foreground window).
+        for (idx, step) in resolved_steps.iter().enumerate() {
+            let step_num = idx + 1;
+            if let ResolvedActStep::Hotkey { keys, .. } = step {
+                if aerodesk_protocol::is_hard_forbidden_hotkey(keys) {
+                    let res = batch_error(
+                        req.operation_id,
+                        ActionPhase::Failed,
+                        ActionEffect::None,
+                        0,
+                        step_num,
+                        ErrorCode::HardForbidden,
+                        NextHint::HandoffToUser,
+                        format!(
+                            "Hotkey chord '{}' is hard-forbidden to protect system security and emergency stop.",
+                            keys.join("+")
+                        ),
+                        Some(0),
+                    );
+                    return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
+                }
+            }
+        }
+
+        if let Some(step1) = resolved_steps.first() {
+            match self.evaluate_step_policy(&req.operation_id, 1, &scope, &caller, step1) {
+                PolicyDecision::Allow => {}
+                PolicyDecision::Deny { code, next, reason } => {
+                    let res = batch_error(
+                        req.operation_id,
+                        ActionPhase::Failed,
+                        ActionEffect::None,
+                        0,
+                        1,
+                        code,
+                        next,
+                        reason,
+                        Some(0),
+                    );
+                    return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
+                }
+                PolicyDecision::RequireConfirmation { prompt, reason } => {
+                    let res = confirmation_stop_result(
+                        req.operation_id.clone(),
+                        0,
+                        1,
+                        prompt,
+                        reason,
+                        0,
+                    );
+                    let mut guard = self.inner.lock().expect("daemon state poisoned");
+                    self.sync_pending_takeover_locked(&mut guard);
+                    if let Err(err) = guard.ledger.record_confirmation_stop(
+                        &caller,
+                        &req.operation_id,
+                        &fingerprint,
+                        first_target_hint,
+                        &res,
+                    ) {
+                        return IpcResponse::err(
+                            id,
+                            ErrorCode::InternalError,
+                            format!("Failed to persist confirmation prompt: {err}"),
+                        );
+                    }
+                    return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
+                }
+            }
+        }
+
+        // 6. Lock write slot & atomically register operation intent before first step executes.
+        {
+            let mut guard = self.inner.lock().expect("daemon state poisoned");
+            self.sync_pending_takeover_locked(&mut guard);
+
+            if guard.session.current_epoch() != control_epoch
+                || guard.session.state() != SessionState::Active
+            {
+                let res = batch_error(
+                    req.operation_id,
+                    ActionPhase::Cancelled,
+                    ActionEffect::None,
+                    0,
+                    1,
+                    ErrorCode::UserControl,
+                    NextHint::ObserveAfterResume,
+                    "Session epoch changed before write started.",
+                    Some(0),
+                );
                 return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
             }
 
             if let Err(err) = guard.session.try_begin_write(&req.operation_id) {
-                let res = ActBatchResult {
-                    ok: false,
-                    operation_id: req.operation_id,
-                    phase: ActionPhase::Failed,
-                    effect: ActionEffect::None,
-                    completed: 0,
-                    stopped_at: Some(1),
-                    code: Some(err.code),
-                    evidence: None,
-                    next: Some(err.next),
-                    message: Some(err.message),
-                    owner: err.owner,
-                    execution_attempts: Some(0),
-                };
+                let mut res = batch_error(
+                    req.operation_id,
+                    ActionPhase::Failed,
+                    ActionEffect::None,
+                    0,
+                    1,
+                    err.code,
+                    err.next,
+                    err.message,
+                    Some(0),
+                );
+                res.owner = err.owner;
                 return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
             }
 
@@ -739,7 +1191,6 @@ impl DaemonDispatcher {
             ) {
                 Ok(BeginOperationOutcome::ProceedNew) => {
                     self.backend.set_glow_state(self.active_glow_state());
-                    epoch
                 }
                 Ok(BeginOperationOutcome::ReplayTerminal(existing))
                 | Ok(BeginOperationOutcome::InFlightOrUnknown(existing))
@@ -756,326 +1207,279 @@ impl DaemonDispatcher {
                     );
                 }
             }
-        };
+        }
 
-        // 6. Execute steps sequentially, validating epoch/takeover under lock before every single step.
+        // 7. Execute steps sequentially, re-validating epoch/refs and live target policy before every step.
         let mut completed = 0usize;
         let mut last_evidence: Option<Evidence> = None;
         let mut final_result: Option<ActBatchResult> = None;
 
-        for (idx, step) in req.steps.iter().enumerate() {
+        for (idx, step) in resolved_steps.iter().enumerate() {
             let step_num = idx + 1;
-            let ActStep::TypeText {
-                target: OperationTarget::Element { element_ref },
-                text,
-                before,
-                expect,
-            } = step
-            else {
-                unreachable!("validated above");
-            };
 
-            // Pre-step gate under lock: detect concurrent takeover, pause, stop, or epoch bump immediately.
+            // Pre-step lock gate: catch takeover, pause, stop, or epoch bump immediately.
             {
                 let mut guard = self.inner.lock().expect("daemon state poisoned");
                 self.sync_pending_takeover_locked(&mut guard);
                 if guard.session.current_epoch() != control_epoch
                     || guard.session.state() != SessionState::Active
                 {
-                    let (phase, code, next, msg) =
-                        if guard.session.state() == SessionState::UserTakeover {
-                            (
-                                ActionPhase::Cancelled,
-                                ErrorCode::UserControl,
-                                NextHint::ObserveAfterResume,
-                                "Yielded immediately to user input before step started.",
-                            )
-                        } else {
-                            (
-                                ActionPhase::Cancelled,
-                                ErrorCode::UserControl,
-                                NextHint::ObserveAfterResume,
-                                "Session epoch changed before step started; stopping remaining steps.",
-                            )
-                        };
-                    final_result = Some(ActBatchResult {
-                        ok: false,
-                        operation_id: req.operation_id.clone(),
-                        phase,
-                        effect: if completed > 0 {
-                            ActionEffect::Partial
-                        } else {
-                            ActionEffect::None
-                        },
+                    let msg = if guard.session.state() == SessionState::UserTakeover {
+                        "Yielded immediately to user input before step started."
+                    } else {
+                        "Session epoch changed before step started; stopping remaining steps."
+                    };
+                    final_result = Some(batch_error(
+                        req.operation_id.clone(),
+                        ActionPhase::Cancelled,
+                        partial_or_none(completed),
                         completed,
-                        stopped_at: Some(step_num),
-                        code: Some(code),
-                        evidence: None,
-                        next: Some(next),
-                        message: Some(msg.into()),
-                        owner: None,
-                        execution_attempts: Some(1),
-                    });
+                        step_num,
+                        ErrorCode::UserControl,
+                        NextHint::ObserveAfterResume,
+                        msg,
+                        Some(1),
+                    ));
                     break;
                 }
 
-                let snap_ok = matches!(
-                    &guard.last_snapshot_epoch,
-                    Some((snap_id, snap_epoch)) if snap_id == &element_ref.snapshot_id && *snap_epoch == control_epoch
-                );
-                if !snap_ok {
-                    final_result = Some(ActBatchResult {
-                        ok: false,
-                        operation_id: req.operation_id.clone(),
-                        phase: ActionPhase::Failed,
-                        effect: if completed > 0 {
-                            ActionEffect::Partial
-                        } else {
-                            ActionEffect::None
-                        },
+                if let Err((code, next, msg)) = validate_resolved_step_epoch(step, &guard, control_epoch) {
+                    final_result = Some(batch_error(
+                        req.operation_id.clone(),
+                        ActionPhase::Failed,
+                        partial_or_none(completed),
                         completed,
-                        stopped_at: Some(step_num),
-                        code: Some(ErrorCode::StaleRef),
-                        evidence: None,
-                        next: Some(NextHint::Reobserve),
-                        message: Some(
-                            "Target snapshot reference is no longer valid for current epoch.".into(),
-                        ),
-                        owner: None,
-                        execution_attempts: Some(1),
-                    });
+                        step_num,
+                        code,
+                        next,
+                        msg,
+                        Some(1),
+                    ));
                     break;
                 }
             }
 
-            let outcome = self.backend.execute_type_text(
-                element_ref,
-                text,
-                before.as_ref(),
-                expect.as_ref(),
-                control_epoch,
-                disconnect,
-            );
+            // Re-check live target policy right before each step (catches dynamic recipient / live payment).
+            match self.evaluate_step_policy(&req.operation_id, step_num, &scope, &caller, step) {
+                PolicyDecision::Allow => {}
+                PolicyDecision::Deny { code, next, reason } => {
+                    final_result = Some(batch_error(
+                        req.operation_id.clone(),
+                        ActionPhase::Failed,
+                        partial_or_none(completed),
+                        completed,
+                        step_num,
+                        code,
+                        next,
+                        reason,
+                        Some(1),
+                    ));
+                    break;
+                }
+                PolicyDecision::RequireConfirmation { prompt, reason } => {
+                    final_result = Some(confirmation_stop_result(
+                        req.operation_id.clone(),
+                        completed,
+                        step_num,
+                        prompt,
+                        reason,
+                        1,
+                    ));
+                    break;
+                }
+            }
+
+            let outcome = self.backend.execute_step(step, control_epoch, disconnect);
 
             match outcome {
-                TypeTextExecutionOutcome::Confirmed { matched_text_len } => {
+                StepExecutionOutcome::Confirmed { evidence } => {
                     completed += 1;
-                    last_evidence = Some(if expect.as_ref().and_then(|e| e.value_equals.as_ref()).is_some() {
-                        Evidence {
-                            check: Some("value_equals".into()),
-                            matched: Some(true),
-                            verified_prefix_chars: None,
-                            note: None,
-                        }
-                    } else {
-                        Evidence {
-                            check: Some("readback_len".into()),
-                            matched: Some(true),
-                            verified_prefix_chars: Some(matched_text_len),
-                            note: None,
-                        }
-                    });
+                    last_evidence = Some(evidence);
                 }
-                TypeTextExecutionOutcome::PreconditionFailed { actual_preview } => {
+                StepExecutionOutcome::SubmittedUnverified { evidence, reason } => {
+                    // Cleanly submitted to OS without disconnect/takeover, but no target effect proof:
+                    // stop the current batch here WITHOUT bumping control_epoch, WITHOUT hiding glow,
+                    // WITHOUT claiming Confirmed, and WITHOUT replaying on retry.
                     final_result = Some(ActBatchResult {
                         ok: false,
                         operation_id: req.operation_id.clone(),
-                        phase: ActionPhase::Failed,
-                        effect: if completed > 0 {
-                            ActionEffect::Partial
-                        } else {
-                            ActionEffect::None
-                        },
+                        phase: ActionPhase::Submitted,
+                        effect: ActionEffect::Unverified,
                         completed,
                         stopped_at: Some(step_num),
-                        code: Some(ErrorCode::StaleRef),
-                        evidence: Some(Evidence {
-                            check: Some("before.value_equals".into()),
-                            matched: Some(false),
-                            verified_prefix_chars: None,
-                            note: Some(actual_preview),
-                        }),
-                        next: Some(NextHint::Reobserve),
-                        message: Some("Target precondition did not match before typing.".into()),
-                        owner: None,
-                        execution_attempts: Some(1),
-                    });
-                    break;
-                }
-                TypeTextExecutionOutcome::StaleRef { reason } => {
-                    final_result = Some(ActBatchResult {
-                        ok: false,
-                        operation_id: req.operation_id.clone(),
-                        phase: ActionPhase::Failed,
-                        effect: if completed > 0 {
-                            ActionEffect::Partial
-                        } else {
-                            ActionEffect::None
-                        },
-                        completed,
-                        stopped_at: Some(step_num),
-                        code: Some(ErrorCode::StaleRef),
-                        evidence: None,
-                        next: Some(NextHint::Reobserve),
+                        code: None,
+                        evidence: Some(evidence),
+                        next: Some(NextHint::InspectTarget),
                         message: Some(reason),
                         owner: None,
                         execution_attempts: Some(1),
+                        confirmation: None,
                     });
                     break;
                 }
-                TypeTextExecutionOutcome::AmbiguousTarget { reason } => {
-                    final_result = Some(ActBatchResult {
-                        ok: false,
-                        operation_id: req.operation_id.clone(),
-                        phase: ActionPhase::Failed,
-                        effect: if completed > 0 {
-                            ActionEffect::Partial
-                        } else {
-                            ActionEffect::None
-                        },
+                StepExecutionOutcome::PreconditionFailed { actual_preview } => {
+                    let check_name = precondition_check_name(step);
+                    let mut res = batch_error(
+                        req.operation_id.clone(),
+                        ActionPhase::Failed,
+                        partial_or_none(completed),
                         completed,
-                        stopped_at: Some(step_num),
-                        code: Some(ErrorCode::AmbiguousTarget),
-                        evidence: None,
-                        next: Some(NextHint::Disambiguate),
-                        message: Some(reason),
-                        owner: None,
-                        execution_attempts: Some(1),
+                        step_num,
+                        ErrorCode::StaleRef,
+                        NextHint::Reobserve,
+                        "Target precondition did not match before action.",
+                        Some(1),
+                    );
+                    res.evidence = Some(Evidence {
+                        check: Some(check_name.into()),
+                        matched: Some(false),
+                        verified_prefix_chars: None,
+                        note: Some(actual_preview),
                     });
+                    final_result = Some(res);
                     break;
                 }
-                TypeTextExecutionOutcome::HardForbidden { reason } => {
-                    final_result = Some(ActBatchResult {
-                        ok: false,
-                        operation_id: req.operation_id.clone(),
-                        phase: ActionPhase::Failed,
-                        effect: if completed > 0 {
-                            ActionEffect::Partial
-                        } else {
-                            ActionEffect::None
-                        },
+                StepExecutionOutcome::StaleRef { reason } => {
+                    final_result = Some(batch_error(
+                        req.operation_id.clone(),
+                        ActionPhase::Failed,
+                        partial_or_none(completed),
                         completed,
-                        stopped_at: Some(step_num),
-                        code: Some(ErrorCode::HardForbidden),
-                        evidence: None,
-                        next: Some(NextHint::HandoffToUser),
-                        message: Some(reason),
-                        owner: None,
-                        execution_attempts: Some(1),
-                    });
+                        step_num,
+                        ErrorCode::StaleRef,
+                        NextHint::Reobserve,
+                        reason,
+                        Some(1),
+                    ));
                     break;
                 }
-                TypeTextExecutionOutcome::UserTakeover {
+                StepExecutionOutcome::AmbiguousTarget { reason } => {
+                    final_result = Some(batch_error(
+                        req.operation_id.clone(),
+                        ActionPhase::Failed,
+                        partial_or_none(completed),
+                        completed,
+                        step_num,
+                        ErrorCode::AmbiguousTarget,
+                        NextHint::Disambiguate,
+                        reason,
+                        Some(1),
+                    ));
+                    break;
+                }
+                StepExecutionOutcome::HardForbidden { reason } => {
+                    final_result = Some(batch_error(
+                        req.operation_id.clone(),
+                        ActionPhase::Failed,
+                        partial_or_none(completed),
+                        completed,
+                        step_num,
+                        ErrorCode::HardForbidden,
+                        NextHint::HandoffToUser,
+                        reason,
+                        Some(1),
+                    ));
+                    break;
+                }
+                StepExecutionOutcome::UserTakeover {
                     verified_prefix_chars,
                 } => {
-                    // Only mutate active session if this caller/epoch is still current (never disrupt a newer owner!).
                     {
                         let mut guard = self.inner.lock().expect("daemon state poisoned");
                         self.sync_pending_takeover_locked(&mut guard);
-                        if guard.session.is_owner(&caller)
-                            && guard.session.current_epoch() == control_epoch
-                        {
-                            guard.last_snapshot_epoch = None;
-                            let new_epoch = guard.session.mark_user_takeover();
-                            self.backend.emergency_stop_and_release_keys(new_epoch);
-                            self.backend.set_glow_state(GlowVisualState::Hidden);
-                        }
+                        self.mark_takeover_if_same_session(&mut guard, &caller, control_epoch);
                     }
 
                     if let Some(prefix_len) = verified_prefix_chars {
-                        final_result = Some(ActBatchResult {
-                            ok: false,
-                            operation_id: req.operation_id.clone(),
-                            phase: ActionPhase::Cancelled,
-                            effect: if prefix_len > 0 || completed > 0 {
+                        let mut res = batch_error(
+                            req.operation_id.clone(),
+                            ActionPhase::Cancelled,
+                            if prefix_len > 0 || completed > 0 {
                                 ActionEffect::Partial
                             } else {
                                 ActionEffect::None
                             },
                             completed,
-                            stopped_at: Some(step_num),
-                            code: Some(ErrorCode::UserControl),
-                            evidence: Some(Evidence {
-                                check: None,
-                                matched: None,
-                                verified_prefix_chars: Some(prefix_len),
-                                note: None,
-                            }),
-                            next: Some(NextHint::ObserveAfterResume),
-                            message: Some("Yielded immediately to user input.".into()),
-                            owner: None,
-                            execution_attempts: Some(1),
+                            step_num,
+                            ErrorCode::UserControl,
+                            NextHint::ObserveAfterResume,
+                            "Yielded immediately to user input.",
+                            Some(1),
+                        );
+                        res.evidence = Some(Evidence {
+                            check: None,
+                            matched: None,
+                            verified_prefix_chars: Some(prefix_len),
+                            note: None,
                         });
+                        final_result = Some(res);
                     } else {
-                        final_result = Some(ActBatchResult {
-                            ok: false,
-                            operation_id: req.operation_id.clone(),
-                            phase: ActionPhase::Unknown,
-                            effect: ActionEffect::Unverified,
+                        final_result = Some(batch_error(
+                            req.operation_id.clone(),
+                            ActionPhase::Unknown,
+                            ActionEffect::Unverified,
                             completed,
-                            stopped_at: Some(step_num),
-                            code: Some(ErrorCode::OutcomeUnknown),
-                            evidence: None,
-                            next: Some(NextHint::InspectTarget),
-                            message: Some(
-                                "Yielded immediately to user input while write was in flight; inspect target before deciding next step."
-                                    .into(),
-                            ),
-                            owner: None,
-                            execution_attempts: Some(1),
-                        });
+                            step_num,
+                            ErrorCode::OutcomeUnknown,
+                            NextHint::InspectTarget,
+                            "Yielded immediately to user input while write was in flight; inspect target before deciding next step.",
+                            Some(1),
+                        ));
                     }
                     break;
                 }
-                TypeTextExecutionOutcome::UnknownInFlight { reason } => {
-                    // Only bump/extinguish if still on this epoch & owner (never disrupt a newer owner!).
+                StepExecutionOutcome::UnknownInFlight { reason } => {
                     {
                         let mut guard = self.inner.lock().expect("daemon state poisoned");
                         self.sync_pending_takeover_locked(&mut guard);
                         if guard.session.is_owner(&caller)
                             && guard.session.current_epoch() == control_epoch
                         {
-                            guard.last_snapshot_epoch = None;
+                            guard.clear_ephemeral_refs();
                             let new_epoch = guard.session.bump_epoch();
                             self.backend.emergency_stop_and_release_keys(new_epoch);
                             self.backend.set_glow_state(GlowVisualState::Hidden);
                         }
                     }
-                    final_result = Some(ActBatchResult {
-                        ok: false,
-                        operation_id: req.operation_id.clone(),
-                        phase: ActionPhase::Unknown,
-                        effect: ActionEffect::Unverified,
+                    final_result = Some(batch_error(
+                        req.operation_id.clone(),
+                        ActionPhase::Unknown,
+                        ActionEffect::Unverified,
                         completed,
-                        stopped_at: Some(step_num),
-                        code: Some(ErrorCode::OutcomeUnknown),
-                        evidence: None,
-                        next: Some(NextHint::InspectTarget),
-                        message: Some(reason),
-                        owner: None,
-                        execution_attempts: Some(1),
-                    });
+                        step_num,
+                        ErrorCode::OutcomeUnknown,
+                        NextHint::InspectTarget,
+                        reason,
+                        Some(1),
+                    ));
                     break;
                 }
-                TypeTextExecutionOutcome::FailedNoEffect { reason } => {
-                    final_result = Some(ActBatchResult {
-                        ok: false,
-                        operation_id: req.operation_id.clone(),
-                        phase: ActionPhase::Failed,
-                        effect: if completed > 0 {
-                            ActionEffect::Partial
-                        } else {
-                            ActionEffect::None
-                        },
+                StepExecutionOutcome::FailedNoEffect { reason } => {
+                    final_result = Some(batch_error(
+                        req.operation_id.clone(),
+                        ActionPhase::Failed,
+                        partial_or_none(completed),
                         completed,
-                        stopped_at: Some(step_num),
-                        code: Some(ErrorCode::InternalError),
-                        evidence: None,
-                        next: Some(NextHint::Reobserve),
-                        message: Some(reason),
-                        owner: None,
-                        execution_attempts: Some(1),
-                    });
+                        step_num,
+                        ErrorCode::InternalError,
+                        NextHint::Reobserve,
+                        reason,
+                        Some(1),
+                    ));
+                    break;
+                }
+                StepExecutionOutcome::Unsupported { reason } => {
+                    final_result = Some(batch_error(
+                        req.operation_id.clone(),
+                        ActionPhase::Failed,
+                        partial_or_none(completed),
+                        completed,
+                        step_num,
+                        ErrorCode::ProtocolError,
+                        NextHint::FixRequest,
+                        reason,
+                        Some(1),
+                    ));
                     break;
                 }
             }
@@ -1094,6 +1498,7 @@ impl DaemonDispatcher {
             message: None,
             owner: None,
             execution_attempts: Some(1),
+            confirmation: None,
         });
 
         {
@@ -1109,6 +1514,79 @@ impl DaemonDispatcher {
         }
 
         IpcResponse::ok(id, serde_json::to_value(result).unwrap())
+    }
+
+    fn evaluate_step_policy(
+        &self,
+        operation_id: &str,
+        step_num: usize,
+        scope: &AuthorizationScope,
+        caller: &CallerCard,
+        step: &ResolvedActStep,
+    ) -> PolicyDecision {
+        let info = match self.backend.inspect_step_checked(step) {
+            TargetInspection::Target(info) => Some(info),
+            TargetInspection::NotApplicable => None,
+            TargetInspection::Unavailable { code, next, reason } => {
+                return PolicyDecision::Deny { code, next, reason };
+            }
+        };
+        let decision = self.policy.evaluate_step_for_caller(
+            operation_id,
+            step_num,
+            scope,
+            &caller.host,
+            step,
+            info.as_ref(),
+        );
+        if decision != PolicyDecision::Allow {
+            return decision;
+        }
+        if let Some(op_target) = step.primary_target().and_then(|t| t.to_operation_target()) {
+            if let Some(reason) = self.backend.check_hard_forbidden(&op_target) {
+                return PolicyDecision::Deny {
+                    code: ErrorCode::HardForbidden,
+                    next: NextHint::HandoffToUser,
+                    reason,
+                };
+            }
+        }
+        PolicyDecision::Allow
+    }
+
+    fn mark_takeover_if_same_session(
+        &self,
+        guard: &mut DaemonInner,
+        caller: &CallerCard,
+        control_epoch: u64,
+    ) {
+        if guard.session.is_owner(caller)
+            && guard.session.current_epoch() == control_epoch
+            && guard.session.state() != SessionState::UserTakeover
+        {
+            guard.clear_ephemeral_refs();
+            let new_epoch = guard.session.mark_user_takeover();
+            self.backend.emergency_stop_and_release_keys(new_epoch);
+            self.backend.set_glow_state(GlowVisualState::Hidden);
+        }
+    }
+
+    fn rollback_idle_session_if_same(
+        &self,
+        guard: &mut DaemonInner,
+        caller: &CallerCard,
+        control_epoch: u64,
+    ) {
+        if guard.session.is_owner(caller)
+            && guard.session.current_epoch() == control_epoch
+            && guard.session.state() == SessionState::Active
+        {
+            guard.clear_ephemeral_refs();
+            if let Ok(new_epoch) = guard.session.release(caller) {
+                self.backend.emergency_stop_and_release_keys(new_epoch);
+            }
+            self.backend.set_glow_state(GlowVisualState::Hidden);
+        }
     }
 
     fn handle_control(&self, id: u64, params: Value, caller: Option<CallerCard>) -> IpcResponse {
@@ -1136,7 +1614,6 @@ impl DaemonDispatcher {
         let mut guard = self.inner.lock().expect("daemon state poisoned");
         self.sync_pending_takeover_locked(&mut guard);
 
-        // Authenticate owner BEFORE mutating snapshot or glow state!
         let op_res = match req.action {
             ControlAction::Pause => guard.session.pause(&caller),
             ControlAction::Resume => guard.session.resume_paused(&caller),
@@ -1145,8 +1622,7 @@ impl DaemonDispatcher {
 
         match op_res {
             Ok(epoch) => {
-                // Only clear snapshot & update glow AFTER ownership verification succeeded.
-                guard.last_snapshot_epoch = None;
+                guard.clear_ephemeral_refs();
                 let state = guard.session.state();
                 match req.action {
                     ControlAction::Pause | ControlAction::Stop | ControlAction::Release => {
@@ -1204,739 +1680,481 @@ impl DaemonDispatcher {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::path::PathBuf;
-    use std::sync::atomic::AtomicUsize;
-    use std::thread;
-    use std::time::Duration;
-
-    use aerodesk_protocol::{ElementRef, TargetContext, UiElementSummary, WindowSummary};
-    use crate::session::LocalTestMutexProvider;
-
-    struct FakeBackend {
-        written_count: AtomicUsize,
-        epoch_ref: Mutex<Option<Arc<AtomicU64>>>,
-        pending_takeover_ref: Mutex<Option<Arc<AtomicU64>>>,
-        next_outcome: Mutex<Option<TypeTextExecutionOutcome>>,
-        next_observe: Mutex<Option<ObserveResult>>,
-        target_ctx: Mutex<Option<TargetContext>>,
-        glow_history: Mutex<Vec<GlowVisualState>>,
-        stops: AtomicUsize,
-        chunk_delay_ms: AtomicUsize,
-        first_char_typed: Arc<(Mutex<bool>, std::sync::Condvar)>,
+/// Ensures `desktop_launch_app.document` is strictly an ordinary document file path,
+/// never arbitrary command-line flags (such as `-flag` / `/flag`) or control characters.
+fn validate_document_path_only(doc: &str) -> Result<(), String> {
+    let trimmed = doc.trim();
+    if trimmed.is_empty() {
+        return Err("document path must not be blank when provided.".into());
     }
-
-    impl FakeBackend {
-        fn new() -> Self {
-            Self {
-                written_count: AtomicUsize::new(0),
-                epoch_ref: Mutex::new(None),
-                pending_takeover_ref: Mutex::new(None),
-                next_outcome: Mutex::new(None),
-                next_observe: Mutex::new(None),
-                target_ctx: Mutex::new(None),
-                glow_history: Mutex::new(Vec::new()),
-                stops: AtomicUsize::new(0),
-                chunk_delay_ms: AtomicUsize::new(0),
-                first_char_typed: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
-            }
-        }
-
-        fn bind_epoch(&self, epoch: Arc<AtomicU64>) {
-            *self.epoch_ref.lock().unwrap() = Some(epoch);
-        }
-
-        fn bind_pending_takeover(&self, pending: Arc<AtomicU64>) {
-            *self.pending_takeover_ref.lock().unwrap() = Some(pending);
-        }
-
-        fn set_next_outcome(&self, outcome: TypeTextExecutionOutcome) {
-            *self.next_outcome.lock().unwrap() = Some(outcome);
-        }
-
-        fn set_next_observe(&self, obs: ObserveResult) {
-            *self.next_observe.lock().unwrap() = Some(obs);
-        }
-
-        fn set_target_ctx(&self, ctx: Option<TargetContext>) {
-            *self.target_ctx.lock().unwrap() = ctx;
-        }
+    if trimmed.starts_with('-') || trimmed.starts_with('/') {
+        return Err(
+            "document must be an ordinary file path, not a command-line switch starting with '-' or '/'."
+                .into(),
+        );
     }
-
-    impl DesktopBackend for FakeBackend {
-        fn ocr_available(&self) -> bool {
-            false
-        }
-
-        fn observe(&self, _req: &ObserveRequest, control_epoch: u64) -> ObserveResult {
-            if let Some(custom) = self.next_observe.lock().unwrap().take() {
-                return custom;
-            }
-            ObserveResult {
-                ok: true,
-                snapshot_id: Some("s8".into()),
-                control_epoch: Some(control_epoch),
-                window: Some(WindowSummary {
-                    window_id: "w7".into(),
-                    hwnd: 777,
-                    pid: 4242,
-                    app: "notepad.exe".into(),
-                    title: "无标题 - 记事本".into(),
-                    focused: true,
-                    bounds: [100, 100, 800, 600],
-                }),
-                elements: vec![UiElementSummary {
-                    element_ref: ElementRef::parse("@s8:e2").unwrap(),
-                    role: "Document".into(),
-                    name: "文本编辑器".into(),
-                    value_preview: Some(String::new()),
-                    editable: true,
-                    focused: true,
-                    bounds: [110, 150, 780, 540],
-                }],
-                image: None,
-                truncated: false,
-                code: None,
-                message: None,
-                next: None,
-                owner: None,
-            }
-        }
-
-        fn check_hard_forbidden(&self, _target: &OperationTarget) -> Option<String> {
-            None
-        }
-
-        fn inspect_target_context(&self, _target: &OperationTarget) -> Option<TargetContext> {
-            self.target_ctx.lock().unwrap().clone()
-        }
-
-        fn execute_type_text(
-            &self,
-            _target: &ElementRef,
-            text: &str,
-            _before: Option<&aerodesk_protocol::BeforeCondition>,
-            _expect: Option<&aerodesk_protocol::ExpectCondition>,
-            control_epoch: u64,
-            disconnect: &DisconnectSignal,
-        ) -> TypeTextExecutionOutcome {
-            self.written_count.fetch_add(1, Ordering::SeqCst);
-            if let Some(custom) = self.next_outcome.lock().unwrap().take() {
-                return custom;
-            }
-            let delay = self.chunk_delay_ms.load(Ordering::SeqCst);
-            let mut written_chars = 0usize;
-            for _ch in text.chars() {
-                if disconnect.is_triggered() {
-                    return TypeTextExecutionOutcome::UnknownInFlight {
-                        reason: "Client disconnected mid-typing.".into(),
-                    };
-                }
-                if let Some(ep_arc) = self.epoch_ref.lock().unwrap().as_ref() {
-                    if ep_arc.load(Ordering::SeqCst) != control_epoch {
-                        return TypeTextExecutionOutcome::UserTakeover {
-                            verified_prefix_chars: Some(written_chars),
-                        };
-                    }
-                }
-                if let Some(pend_arc) = self.pending_takeover_ref.lock().unwrap().as_ref() {
-                    if pend_arc.load(Ordering::SeqCst) == control_epoch {
-                        return TypeTextExecutionOutcome::UserTakeover {
-                            verified_prefix_chars: Some(written_chars),
-                        };
-                    }
-                }
-                if delay > 0 {
-                    thread::sleep(Duration::from_millis(delay as u64));
-                }
-                written_chars += 1;
-                if written_chars == 1 {
-                    let (lock, cv) = &*self.first_char_typed;
-                    *lock.lock().unwrap() = true;
-                    cv.notify_all();
-                }
-            }
-            TypeTextExecutionOutcome::Confirmed {
-                matched_text_len: written_chars,
-            }
-        }
-
-        fn emergency_stop_and_release_keys(&self, _new_epoch: u64) {
-            self.stops.fetch_add(1, Ordering::SeqCst);
-        }
-
-        fn set_glow_state(&self, state: GlowVisualState) {
-            self.glow_history.lock().unwrap().push(state);
-        }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("document path must not contain control characters.".into());
     }
+    Ok(())
+}
 
-    fn test_ledger(name: &str) -> PathBuf {
-        std::env::temp_dir()
-            .join("aerodesk_tests")
-            .join(format!("disp_{name}_{}.json", uuid::Uuid::new_v4()))
-    }
-
-    fn make_req(id: u64, method: &str, params: Value, caller: Option<CallerCard>) -> IpcRequest {
-        IpcRequest {
-            id,
-            method: method.into(),
-            params,
-            caller,
-            channel: IpcChannelKind::Business,
-        }
-    }
-
-    #[test]
-    fn scenario1_and_3a_confirm_once_and_idle_replay_does_not_steal_global_lock() {
-        let ledger_path = test_ledger("s1_s3a");
-        let backend = Arc::new(FakeBackend::new());
-        let mutex_provider = Arc::new(LocalTestMutexProvider::new());
-        let dispatcher = DaemonDispatcher::new(
-            DaemonConfig {
-                session_id: 1,
-                dynamic_glow_enabled: false,
-                glow_enabled: true,
-            },
-            MinimalPolicy::default(),
-            mutex_provider.clone(),
-            OperationLedger::load_or_new(&ledger_path),
-            backend.clone(),
-        );
-        backend.bind_epoch(dispatcher.epoch_handle());
-        let caller = CallerCard::new("antigravity", "conv-1", Some("反重力".into()), true);
-        let disc = DisconnectSignal::new();
-
-        // Blind ref without prior observe MUST fail with StaleRef and execution_attempts == 0
-        let blind = dispatcher.handle_request(
-            make_req(
-                1,
-                "desktop_act_batch",
-                json!({
-                    "operation_id": "op-blind",
-                    "steps": [{"action": "type_text", "target": {"ref": "@fake:e1"}, "text": "x"}]
-                }),
-                Some(caller.clone()),
-            ),
-            &disc,
-        );
-        let blind_res: ActBatchResult = serde_json::from_value(blind.result.unwrap()).unwrap();
-        assert_eq!(blind_res.code, Some(ErrorCode::StaleRef));
-        assert_eq!(blind_res.execution_attempts, Some(0));
-
-        // 1. Observe
-        let obs = dispatcher.handle_request(
-            make_req(2, "desktop_observe", json!({"view": "tree"}), Some(caller.clone())),
-            &disc,
-        );
-        assert_eq!(obs.result.as_ref().unwrap()["ok"], true);
-
-        // 2. Act batch: write "春天来了"
-        let batch_params = json!({
-            "operation_id": "draft-17",
-            "steps": [{
-                "action": "type_text",
-                "target": {"ref": "@s8:e2"},
-                "before": {"value_equals": ""},
-                "text": "春天来了",
-                "expect": {"value_equals": "春天来了"}
-            }]
-        });
-        let act = dispatcher.handle_request(
-            make_req(3, "desktop_act_batch", batch_params.clone(), Some(caller.clone())),
-            &disc,
-        );
-        let act_res: ActBatchResult = serde_json::from_value(act.result.unwrap()).unwrap();
-        assert!(act_res.ok);
-        assert_eq!(act_res.phase, ActionPhase::Succeeded);
-        assert_eq!(act_res.effect, ActionEffect::Confirmed);
-        assert_eq!(act_res.execution_attempts, Some(1));
-        assert_eq!(backend.written_count.load(Ordering::SeqCst), 1);
-
-        // 3. Release desktop -> mutex dropped & glow off
-        dispatcher.handle_request(
-            make_req(4, "desktop_control", json!({"action": "release"}), Some(caller.clone())),
-            &disc,
-        );
-        assert!(!mutex_provider.is_held());
-
-        // 4. Replay completed op_id while Idle -> returns cached receipt WITHOUT stealing global lock!
-        let replay = dispatcher.handle_request(
-            make_req(5, "desktop_act_batch", batch_params, Some(caller.clone())),
-            &disc,
-        );
-        let replay_res: ActBatchResult = serde_json::from_value(replay.result.unwrap()).unwrap();
-        assert!(replay_res.ok);
-        assert_eq!(backend.written_count.load(Ordering::SeqCst), 1);
-        assert!(!mutex_provider.is_held(), "replay must not steal global mutex");
-
-        // 5. Same op_id with altered text or scope (even while Idle/ReadOnly) MUST return OperationConflict
-        let conflict = dispatcher.handle_request(
-            make_req(
-                6,
-                "desktop_act_batch",
-                json!({
-                    "operation_id": "draft-17",
-                    "scope": {"mode": "read_only"},
-                    "steps": [{
-                        "action": "type_text",
-                        "target": {"ref": "@s8:e2"},
-                        "text": "春天来了"
-                    }]
-                }),
-                Some(caller),
-            ),
-            &disc,
-        );
-        let conflict_res: ActBatchResult = serde_json::from_value(conflict.result.unwrap()).unwrap();
-        assert_eq!(conflict_res.code, Some(ErrorCode::OperationConflict));
-
-        let _ = std::fs::remove_file(&ledger_path);
-    }
-
-    #[test]
-    fn scenario2_concurrent_lockfree_takeover_interrupts_live_typing_and_blocks_model_resume() {
-        let ledger_path = test_ledger("s2_live");
-        let backend = Arc::new(FakeBackend::new());
-        backend.chunk_delay_ms.store(20, Ordering::SeqCst);
-        let dispatcher = Arc::new(DaemonDispatcher::new(
-            DaemonConfig::default(),
-            MinimalPolicy::default(),
-            Arc::new(LocalTestMutexProvider::new()),
-            OperationLedger::load_or_new(&ledger_path),
-            backend.clone(),
-        ));
-        backend.bind_epoch(dispatcher.epoch_handle());
-        backend.bind_pending_takeover(dispatcher.pending_takeover_epoch_handle());
-
-        let caller = CallerCard::new("antigravity", "conv-1", None, true);
-        let disc = DisconnectSignal::new();
-
-        let obs_res = dispatcher.handle_request(
-            make_req(1, "desktop_observe", json!({"view": "tree"}), Some(caller.clone())),
-            &disc,
-        );
-        let obs_epoch = obs_res.result.unwrap()["control_epoch"].as_u64().unwrap();
-
-        // Trigger lock-free physical takeover deterministically AFTER the first char is typed mid-string!
-        let disp_bg = Arc::clone(&dispatcher);
-        let first_char = Arc::clone(&backend.first_char_typed);
-        let killer = thread::spawn(move || {
-            let (lock, cv) = &*first_char;
-            let mut typed = lock.lock().unwrap();
-            while !*typed {
-                typed = cv.wait(typed).unwrap();
-            }
-            assert!(disp_bg.signal_physical_takeover_if_current(obs_epoch));
-            disp_bg.flush_physical_takeover()
-        });
-
-        let res = dispatcher.handle_request(
-            make_req(
-                2,
-                "desktop_act_batch",
-                json!({
-                    "operation_id": "op-live-takeover",
-                    "steps": [{"action": "type_text", "target": {"ref": "@s8:e2"}, "text": "春天来了今天天气很好"}]
-                }),
-                Some(caller.clone()),
-            ),
-            &disc,
-        );
-        killer.join().unwrap();
-
-        let a: ActBatchResult = serde_json::from_value(res.result.unwrap()).unwrap();
-        assert!(!a.ok);
-        assert_eq!(a.phase, ActionPhase::Cancelled);
-        assert_eq!(a.code, Some(ErrorCode::UserControl));
-        let prefix = a.evidence.unwrap().verified_prefix_chars.unwrap();
-        assert!(prefix < 10, "typing must abort mid-string, got {prefix}");
-
-        // Model trying to resume UserTakeover directly via desktop_control MUST be rejected!
-        let model_resume = dispatcher.handle_request(
-            make_req(3, "desktop_control", json!({"action": "resume"}), Some(caller.clone())),
-            &disc,
-        );
-        let mr: ControlResult = serde_json::from_value(model_resume.result.unwrap()).unwrap();
-        assert!(!mr.ok);
-        assert_eq!(mr.code, Some(ErrorCode::UserControl));
-
-        // Even after explicit user approval, acting WITHOUT re-observing MUST fail with StaleRef!
-        dispatcher.approve_user_resume(&caller).unwrap();
-        let skip_obs = dispatcher.handle_request(
-            make_req(
-                4,
-                "desktop_act_batch",
-                json!({
-                    "operation_id": "op-after-resume-no-obs",
-                    "steps": [{"action": "type_text", "target": {"ref": "@s8:e2"}, "text": "补字"}]
-                }),
-                Some(caller.clone()),
-            ),
-            &disc,
-        );
-        let so: ActBatchResult = serde_json::from_value(skip_obs.result.unwrap()).unwrap();
-        assert_eq!(so.code, Some(ErrorCode::StaleRef));
-
-        // Unverified takeover outcome reports unknown/unverified honestly
-        dispatcher.handle_request(
-            make_req(5, "desktop_observe", json!({"view": "tree"}), Some(caller.clone())),
-            &disc,
-        );
-        backend.set_next_outcome(TypeTextExecutionOutcome::UserTakeover {
-            verified_prefix_chars: None,
-        });
-        let res_u = dispatcher.handle_request(
-            make_req(
-                6,
-                "desktop_act_batch",
-                json!({
-                    "operation_id": "op-takeover-unknown",
-                    "steps": [{"action": "type_text", "target": {"ref": "@s8:e2"}, "text": "春天来了"}]
-                }),
-                Some(caller),
-            ),
-            &disc,
-        );
-        let u: ActBatchResult = serde_json::from_value(res_u.result.unwrap()).unwrap();
-        assert_eq!(u.phase, ActionPhase::Unknown);
-        assert_eq!(u.effect, ActionEffect::Unverified);
-        assert_eq!(u.code, Some(ErrorCode::OutcomeUnknown));
-
-        let _ = std::fs::remove_file(&ledger_path);
-    }
-
-    #[test]
-    fn scenario4_non_owner_control_and_disconnect_never_corrupt_owner_or_snapshot() {
-        let ledger_path = test_ledger("s4_strict");
-        let backend = Arc::new(FakeBackend::new());
-        let mutex_provider = Arc::new(LocalTestMutexProvider::new());
-        let dispatcher = DaemonDispatcher::new(
-            DaemonConfig::default(),
-            MinimalPolicy::default(),
-            mutex_provider.clone(),
-            OperationLedger::load_or_new(&ledger_path),
-            backend.clone(),
-        );
-        backend.bind_epoch(dispatcher.epoch_handle());
-        let caller_a = CallerCard::new("antigravity", "conv-a", Some("反重力".into()), true);
-        let caller_b = CallerCard::new("codex", "conv-b", Some("Codex".into()), true);
-        let disc = DisconnectSignal::new();
-
-        // Caller A observes on conn #10
-        assert_eq!(
-            dispatcher
-                .handle_request_on_connection(
-                    make_req(1, "desktop_observe", json!({"view": "tree"}), Some(caller_a.clone())),
-                    Some(10),
-                    &disc,
-                )
-                .result
-                .unwrap()["ok"],
-            true
-        );
-        let epoch_a = dispatcher.epoch_handle().load(Ordering::SeqCst);
-
-        // Caller B attempts desktop_control(stop) -> rejected AND MUST NOT clear A's snapshot!
-        let bad_ctrl = dispatcher.handle_request_on_connection(
-            make_req(2, "desktop_control", json!({"action": "stop"}), Some(caller_b.clone())),
-            Some(11),
-            &disc,
-        );
-        assert_eq!(bad_ctrl.result.unwrap()["code"], "busy");
-
-        // Caller B disconnects -> MUST NOT disturb A's epoch, glow, or snapshot!
-        assert!(dispatcher.on_client_disconnected(&caller_b, Some(11), false).is_none());
-        assert_eq!(dispatcher.epoch_handle().load(Ordering::SeqCst), epoch_a);
-        assert_eq!(
-            *backend.glow_history.lock().unwrap().last().unwrap(),
-            GlowVisualState::ActiveMonochrome
-        );
-
-        // Caller A's snapshot @s8:e2 still works cleanly after B's rejected control & disconnect!
-        let act_a = dispatcher.handle_request_on_connection(
-            make_req(
-                3,
-                "desktop_act_batch",
-                json!({
-                    "operation_id": "op-after-b",
-                    "steps": [{"action": "type_text", "target": {"ref": "@s8:e2"}, "text": "ok"}]
-                }),
-                Some(caller_a.clone()),
-            ),
-            Some(10),
-            &disc,
-        );
-        assert_eq!(act_a.result.unwrap()["ok"], true);
-
-        // Unified MinimalPolicy blocks elevated/hard-forbidden target inspected via backend
-        backend.set_target_ctx(Some(TargetContext {
-            process_name: Some("KeePassXC.exe".into()),
-            ..Default::default()
-        }));
-        let blocked = dispatcher.handle_request_on_connection(
-            make_req(
-                4,
-                "desktop_act_batch",
-                json!({
-                    "operation_id": "op-keepass",
-                    "steps": [{"action": "type_text", "target": {"ref": "@s8:e2"}, "text": "secret"}]
-                }),
-                Some(caller_a.clone()),
-            ),
-            Some(10),
-            &disc,
-        );
-        let bl: ActBatchResult = serde_json::from_value(blocked.result.unwrap()).unwrap();
-        assert_eq!(bl.code, Some(ErrorCode::HardForbidden));
-        assert_eq!(bl.execution_attempts, Some(0));
-
-        // Business channel cannot trigger daemon_shutdown (must use Control channel)
-        let bad_sd = dispatcher.handle_request(
-            make_req(5, "daemon_shutdown", json!({}), Some(caller_a)),
-            &disc,
-        );
-        assert_eq!(bad_sd.error.unwrap().code, ErrorCode::ProtocolError);
-
-        let _ = std::fs::remove_file(&ledger_path);
-    }
-
-    #[test]
-    fn user_takeover_then_live_disconnect_then_reconnect_still_blocks_until_user_approval() {
-        let ledger_path = test_ledger("takeover_disc_reconn");
-        let backend = Arc::new(FakeBackend::new());
-        let dispatcher = DaemonDispatcher::new(
-            DaemonConfig::default(),
-            MinimalPolicy::default(),
-            Arc::new(LocalTestMutexProvider::new()),
-            OperationLedger::load_or_new(&ledger_path),
-            backend.clone(),
-        );
-        backend.bind_epoch(dispatcher.epoch_handle());
-        let caller = CallerCard::new("antigravity", "conv-a", Some("反重力".into()), true);
-        let disc = DisconnectSignal::new();
-
-        dispatcher.handle_request_on_connection(
-            make_req(1, "desktop_observe", json!({"view": "tree"}), Some(caller.clone())),
-            Some(1),
-            &disc,
-        );
-        dispatcher.on_physical_user_takeover();
-        assert!(dispatcher.on_client_disconnected(&caller, Some(1), true).is_some());
-
-        // Reconnect and try to observe -> MUST still be blocked by user_control!
-        let obs_after = dispatcher.handle_request_on_connection(
-            make_req(2, "desktop_observe", json!({"view": "tree"}), Some(caller.clone())),
-            Some(2),
-            &disc,
-        );
-        let ob_res: ObserveResult = serde_json::from_value(obs_after.result.unwrap()).unwrap();
-        assert!(!ob_res.ok);
-        assert_eq!(ob_res.code, Some(ErrorCode::UserControl));
-
-        // Explicit user approval unlocks cleanly
-        dispatcher.approve_user_resume(&caller).unwrap();
-        let obs_ok = dispatcher.handle_request_on_connection(
-            make_req(3, "desktop_observe", json!({"view": "tree"}), Some(caller)),
-            Some(2),
-            &disc,
-        );
-        assert_eq!(obs_ok.result.unwrap()["ok"], true);
-
-        let _ = std::fs::remove_file(&ledger_path);
-    }
-
-    #[test]
-    fn failed_initial_observe_releases_lock_and_hides_glow_without_ghost_busy() {
-        let ledger_path = test_ledger("failed_initial_observe");
-        let backend = Arc::new(FakeBackend::new());
-        let mutex = Arc::new(LocalTestMutexProvider::new());
-        let dispatcher = DaemonDispatcher::new(
-            DaemonConfig::default(),
-            MinimalPolicy::default(),
-            mutex.clone(),
-            OperationLedger::load_or_new(&ledger_path),
-            backend.clone(),
-        );
-        let caller_a = CallerCard::new("antigravity", "conv-a", Some("反重力".into()), true);
-        let caller_b = CallerCard::new("codex", "conv-b", Some("Codex".into()), true);
-        let disc = DisconnectSignal::new();
-
-        // Simulate initial observe failing (e.g., foreground window hard-forbidden)
-        backend.set_next_observe(ObserveResult {
-            ok: false,
-            snapshot_id: None,
-            control_epoch: None,
+fn launch_result_from_ledger_outcome(outcome: BeginOperationOutcome) -> LaunchAppResult {
+    match outcome {
+        BeginOperationOutcome::ReplayTerminal(res)
+        | BeginOperationOutcome::InFlightOrUnknown(res)
+        | BeginOperationOutcome::Conflict(res) => LaunchAppResult {
+            ok: res.ok,
+            phase: res.phase,
+            effect: res.effect,
             window: None,
-            elements: Vec::new(),
-            image: None,
-            truncated: false,
-            code: Some(ErrorCode::HardForbidden),
-            message: Some("foreground is hard forbidden".into()),
-            next: Some(NextHint::HandoffToUser),
-            owner: None,
-        });
-        let fail_res = dispatcher.handle_request_on_connection(
-            make_req(1, "desktop_observe", json!({"view": "tree"}), Some(caller_a)),
-            Some(1),
-            &disc,
-        );
-        assert_eq!(fail_res.result.unwrap()["ok"], false);
-        assert!(
-            !mutex.is_held(),
-            "failed initial observe must roll back newly acquired global mutex"
-        );
-        assert!(
-            backend.stops.load(Ordering::SeqCst) >= 1,
-            "failed initial observe rollback must also call emergency_stop_and_release_keys to tear down monitors"
-        );
-        assert_eq!(
-            backend.glow_history.lock().unwrap().last().copied(),
-            Some(GlowVisualState::Hidden)
-        );
-
-        // Another caller must NOT see ghost `busy` after A's failed initial observe!
-        let b_res = dispatcher.handle_request_on_connection(
-            make_req(2, "desktop_observe", json!({"view": "tree"}), Some(caller_b)),
-            Some(2),
-            &disc,
-        );
-        assert_eq!(b_res.result.unwrap()["ok"], true);
-
-        let _ = std::fs::remove_file(&ledger_path);
-    }
-
-    #[test]
-    fn signal_takeover_if_current_guards_new_owner_and_unknown_in_flight_merges_pending_takeover() {
-        let ledger_path = test_ledger("takeover_epoch_guard");
-        let backend = Arc::new(FakeBackend::new());
-        let dispatcher = DaemonDispatcher::new(
-            DaemonConfig::default(),
-            MinimalPolicy::default(),
-            Arc::new(LocalTestMutexProvider::new()),
-            OperationLedger::load_or_new(&ledger_path),
-            backend.clone(),
-        );
-        let caller_a = CallerCard::new("antigravity", "conv-a", Some("反重力".into()), true);
-        let caller_b = CallerCard::new("codex", "conv-b", Some("Codex".into()), true);
-        let disc = DisconnectSignal::new();
-
-        // 1. Caller A starts session at epoch_a, then releases; Caller B starts at epoch_b.
-        let obs_a = dispatcher.handle_request(
-            make_req(1, "desktop_observe", json!({"view": "tree"}), Some(caller_a.clone())),
-            &disc,
-        );
-        let epoch_a = obs_a.result.unwrap()["control_epoch"].as_u64().unwrap();
-        dispatcher.handle_request(
-            make_req(2, "desktop_control", json!({"action": "release"}), Some(caller_a)),
-            &disc,
-        );
-        let obs_b = dispatcher.handle_request(
-            make_req(3, "desktop_observe", json!({"view": "tree"}), Some(caller_b.clone())),
-            &disc,
-        );
-        let epoch_b = obs_b.result.unwrap()["control_epoch"].as_u64().unwrap();
-        assert!(epoch_b > epoch_a);
-
-        // Stale hook signal from old epoch_a MUST return false and NEVER disrupt Caller B!
-        let stops_before = backend.stops.load(Ordering::SeqCst);
-        assert!(!dispatcher.signal_physical_takeover_if_current(epoch_a));
-        assert!(!dispatcher.flush_physical_takeover());
-        assert_eq!(backend.stops.load(Ordering::SeqCst), stops_before);
-
-        // Current epoch signal succeeds, flushes cleanly once, and second flush is a strict no-op.
-        assert!(dispatcher.signal_physical_takeover_if_current(epoch_b));
-        assert!(dispatcher.flush_physical_takeover());
-        assert!(!dispatcher.flush_physical_takeover());
-
-        // 2. Simulate hook signaling `control_epoch` during readback right before backend returns `UnknownInFlight`.
-        struct SignalDuringReadbackBackend {
-            dispatcher_slot: Mutex<Option<Arc<DaemonDispatcher>>>,
-            stops: AtomicUsize,
-        }
-        impl DesktopBackend for SignalDuringReadbackBackend {
-            fn ocr_available(&self) -> bool { false }
-            fn observe(&self, _req: &ObserveRequest, control_epoch: u64) -> ObserveResult {
-                ObserveResult {
-                    ok: true,
-                    snapshot_id: Some("s9".into()),
-                    control_epoch: Some(control_epoch),
-                    window: None,
-                    elements: Vec::new(),
-                    image: None,
-                    truncated: false,
-                    code: None,
-                    message: None,
-                    next: None,
-                    owner: None,
+            reused: res.ok,
+            control_epoch: None,
+            code: res.code,
+            message: res.message.or_else(|| {
+                if res.ok {
+                    Some("Replayed previously verified desktop_launch_app operation without relaunching.".into())
+                } else {
+                    None
                 }
-            }
-            fn check_hard_forbidden(&self, _target: &OperationTarget) -> Option<String> { None }
-            fn execute_type_text(
-                &self,
-                _target: &ElementRef,
-                _text: &str,
-                _before: Option<&aerodesk_protocol::BeforeCondition>,
-                _expect: Option<&aerodesk_protocol::ExpectCondition>,
-                control_epoch: u64,
-                _disconnect: &DisconnectSignal,
-            ) -> TypeTextExecutionOutcome {
-                if let Some(d) = self.dispatcher_slot.lock().unwrap().as_ref() {
-                    assert!(d.signal_physical_takeover_if_current(control_epoch));
-                }
-                TypeTextExecutionOutcome::UnknownInFlight {
-                    reason: "interrupted during readback window".into(),
-                }
-            }
-            fn emergency_stop_and_release_keys(&self, _new_epoch: u64) {
-                self.stops.fetch_add(1, Ordering::SeqCst);
-            }
-            fn set_glow_state(&self, _state: GlowVisualState) {}
-        }
-
-        let ledger2 = test_ledger("takeover_unknown_merge");
-        let sig_backend = Arc::new(SignalDuringReadbackBackend {
-            dispatcher_slot: Mutex::new(None),
-            stops: AtomicUsize::new(0),
-        });
-        let disp2 = Arc::new(DaemonDispatcher::new(
-            DaemonConfig::default(),
-            MinimalPolicy::default(),
-            Arc::new(LocalTestMutexProvider::new()),
-            OperationLedger::load_or_new(&ledger2),
-            sig_backend.clone(),
-        ));
-        *sig_backend.dispatcher_slot.lock().unwrap() = Some(Arc::clone(&disp2));
-        disp2.handle_request(
-            make_req(10, "desktop_observe", json!({"view": "tree"}), Some(caller_b.clone())),
-            &disc,
-        );
-        let act_u = disp2.handle_request(
-            make_req(
-                11,
-                "desktop_act_batch",
-                json!({
-                    "operation_id": "op-readback-race",
-                    "steps": [{"action": "type_text", "target": {"ref": "@s9:e1"}, "text": "测试"}]
-                }),
-                Some(caller_b.clone()),
-            ),
-            &disc,
-        );
-        assert_eq!(act_u.result.unwrap()["phase"], "unknown");
-        // Watcher arriving late finds pending already merged -> strict no-op!
-        assert!(!disp2.flush_physical_takeover());
-        // Session MUST stay locked in UserTakeover (model observe MUST be rejected with user_control)!
-        let blocked_obs = disp2.handle_request(
-            make_req(12, "desktop_observe", json!({"view": "tree"}), Some(caller_b)),
-            &disc,
-        );
-        let bo: ObserveResult = serde_json::from_value(blocked_obs.result.unwrap()).unwrap();
-        assert!(!bo.ok);
-        assert_eq!(bo.code, Some(ErrorCode::UserControl));
-
-        let _ = std::fs::remove_file(&ledger_path);
-        let _ = std::fs::remove_file(&ledger2);
+            }),
+            next: res.next,
+            owner: res.owner,
+        },
+        BeginOperationOutcome::ProceedNew => unreachable!("caller checks ProceedNew separately"),
     }
 }
+
+fn precondition_check_name(step: &ResolvedActStep) -> &'static str {
+    let before = match step {
+        ResolvedActStep::TypeText { before, .. }
+        | ResolvedActStep::Click { before, .. }
+        | ResolvedActStep::Hotkey { before, .. }
+        | ResolvedActStep::Scroll { before, .. }
+        | ResolvedActStep::Drag { before, .. }
+        | ResolvedActStep::Invoke { before, .. }
+        | ResolvedActStep::SetValue { before, .. }
+        | ResolvedActStep::Select { before, .. } => before.as_ref(),
+        ResolvedActStep::Focus { .. } => None,
+    };
+    if let Some(cond) = before {
+        if cond.value_equals.is_some() {
+            return "before.value_equals";
+        }
+        if cond.value_contains.is_some() {
+            return "before.value_contains";
+        }
+        if cond.window_focused.is_some() {
+            return "before.window_focused";
+        }
+        if cond.element_selected.is_some() {
+            return "before.element_selected";
+        }
+    }
+    "before_condition"
+}
+
+fn partial_or_none(completed: usize) -> ActionEffect {
+    if completed > 0 {
+        ActionEffect::Partial
+    } else {
+        ActionEffect::None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn batch_error(
+    operation_id: String,
+    phase: ActionPhase,
+    effect: ActionEffect,
+    completed: usize,
+    stopped_at: usize,
+    code: ErrorCode,
+    next: NextHint,
+    message: impl Into<String>,
+    execution_attempts: Option<u32>,
+) -> ActBatchResult {
+    ActBatchResult {
+        ok: false,
+        operation_id,
+        phase,
+        effect,
+        completed,
+        stopped_at: Some(stopped_at),
+        code: Some(code),
+        evidence: None,
+        next: Some(next),
+        message: Some(message.into()),
+        owner: None,
+        execution_attempts,
+        confirmation: None,
+    }
+}
+
+fn confirmation_stop_result(
+    operation_id: String,
+    completed: usize,
+    stopped_at: usize,
+    prompt: ConfirmationPrompt,
+    reason: String,
+    execution_attempts: u32,
+) -> ActBatchResult {
+    ActBatchResult {
+        ok: false,
+        operation_id,
+        phase: if completed > 0 {
+            ActionPhase::Cancelled
+        } else {
+            ActionPhase::Prepared
+        },
+        effect: partial_or_none(completed),
+        completed,
+        stopped_at: Some(stopped_at),
+        code: Some(ErrorCode::ConfirmationRequired),
+        evidence: None,
+        next: Some(NextHint::ConfirmCriticalStep),
+        message: Some(reason),
+        owner: None,
+        execution_attempts: Some(execution_attempts),
+        confirmation: Some(prompt),
+    }
+}
+
+fn validate_step_static(step: &ActStep) -> Result<(), String> {
+    match step {
+        ActStep::Focus { window_id, .. } => {
+            if window_id.trim().is_empty() {
+                return Err("focus step requires a non-empty window_id.".into());
+            }
+        }
+        ActStep::Click { count, .. } => {
+            if *count == 0 || *count > 3 {
+                return Err("click count must be between 1 and 3.".into());
+            }
+        }
+        ActStep::Hotkey { keys, .. } => {
+            if keys.is_empty() || keys.iter().any(|k| k.trim().is_empty()) {
+                return Err("hotkey step requires at least one non-empty key.".into());
+            }
+        }
+        ActStep::Scroll {
+            delta_x, delta_y, ..
+        } => {
+            if *delta_x == 0 && *delta_y == 0 {
+                return Err("scroll step requires non-zero delta_x or delta_y.".into());
+            }
+        }
+        ActStep::Drag { steps, .. } => {
+            if let Some(s) = steps {
+                if *s == 0 || *s > 200 {
+                    return Err("drag steps must be between 1 and 200.".into());
+                }
+            }
+        }
+        ActStep::TypeText { .. }
+        | ActStep::Invoke { .. }
+        | ActStep::SetValue { .. }
+        | ActStep::Select { .. } => {}
+    }
+    Ok(())
+}
+
+fn resolve_target_against_epoch(
+    target: &OperationTarget,
+    guard: &DaemonInner,
+    epoch: u64,
+) -> Result<ResolvedTarget, (ErrorCode, NextHint, String)> {
+    match target {
+        OperationTarget::Element { element_ref } => {
+            let valid = matches!(
+                &guard.last_snapshot_epoch,
+                Some((snap_id, snap_epoch)) if snap_id == &element_ref.snapshot_id && *snap_epoch == epoch
+            );
+            if !valid {
+                return Err((
+                    ErrorCode::StaleRef,
+                    NextHint::Reobserve,
+                    "No valid current-epoch snapshot matches the target reference; call desktop_observe first.".into(),
+                ));
+            }
+            Ok(ResolvedTarget::Element(element_ref.clone()))
+        }
+        OperationTarget::ImagePoint(pt) => {
+            let resolved = guard
+                .images
+                .resolve_point(&pt.image_id, pt.x, pt.y, epoch)
+                .map_err(|msg| (ErrorCode::StaleRef, NextHint::Reobserve, msg))?;
+            let snapshot_current = matches!(
+                &guard.last_snapshot_epoch,
+                Some((snap_id, snap_epoch)) if snap_id == &resolved.snapshot_id && *snap_epoch == epoch
+            );
+            if !snapshot_current {
+                return Err((
+                    ErrorCode::StaleRef,
+                    NextHint::Reobserve,
+                    format!(
+                        "image_id '{}' belongs to superseded snapshot '{}'; call desktop_observe again.",
+                        pt.image_id, resolved.snapshot_id
+                    ),
+                ));
+            }
+            Ok(ResolvedTarget::ScreenPoint(resolved))
+        }
+        OperationTarget::Window { window_id } => {
+            if window_id.trim().is_empty() {
+                return Err((
+                    ErrorCode::InvalidParams,
+                    NextHint::FixRequest,
+                    "window_id must not be empty.".into(),
+                ));
+            }
+            if !guard.known_window_ids.contains(window_id) {
+                return Err((
+                    ErrorCode::StaleRef,
+                    NextHint::Reobserve,
+                    format!(
+                        "window_id '{window_id}' is unknown or expired for current control epoch; call desktop_windows or desktop_observe first."
+                    ),
+                ));
+            }
+            Ok(ResolvedTarget::Window {
+                window_id: window_id.clone(),
+            })
+        }
+    }
+}
+
+fn resolve_step_against_epoch(
+    step: &ActStep,
+    guard: &DaemonInner,
+    epoch: u64,
+) -> Result<ResolvedActStep, (ErrorCode, NextHint, String)> {
+    match step {
+        ActStep::TypeText {
+            target,
+            text,
+            before,
+            expect,
+        } => {
+            let resolved_target = resolve_target_against_epoch(target, guard, epoch)?;
+            Ok(ResolvedActStep::TypeText {
+                target: resolved_target,
+                text: text.clone(),
+                before: before.clone(),
+                expect: expect.clone(),
+            })
+        }
+        ActStep::Focus { window_id, expect } => {
+            let _ = resolve_target_against_epoch(
+                &OperationTarget::Window {
+                    window_id: window_id.clone(),
+                },
+                guard,
+                epoch,
+            )?;
+            Ok(ResolvedActStep::Focus {
+                window_id: window_id.clone(),
+                expect: expect.clone(),
+            })
+        }
+        ActStep::Click {
+            target,
+            button,
+            count,
+            prefer_control,
+            before,
+            expect,
+        } => {
+            let resolved_target = resolve_target_against_epoch(target, guard, epoch)?;
+            Ok(ResolvedActStep::Click {
+                target: resolved_target,
+                button: *button,
+                count: *count,
+                prefer_control: *prefer_control,
+                before: before.clone(),
+                expect: expect.clone(),
+            })
+        }
+        ActStep::Hotkey {
+            keys,
+            target,
+            before,
+            expect,
+        } => {
+            let resolved_target = match target {
+                Some(t) => Some(resolve_target_against_epoch(t, guard, epoch)?),
+                None => None,
+            };
+            Ok(ResolvedActStep::Hotkey {
+                keys: keys.clone(),
+                target: resolved_target,
+                before: before.clone(),
+                expect: expect.clone(),
+            })
+        }
+        ActStep::Scroll {
+            target,
+            delta_x,
+            delta_y,
+            before,
+            expect,
+        } => {
+            let resolved_target = match target {
+                Some(t) => Some(resolve_target_against_epoch(t, guard, epoch)?),
+                None => None,
+            };
+            Ok(ResolvedActStep::Scroll {
+                target: resolved_target,
+                delta_x: *delta_x,
+                delta_y: *delta_y,
+                before: before.clone(),
+                expect: expect.clone(),
+            })
+        }
+        ActStep::Drag {
+            from,
+            to,
+            button,
+            steps,
+            before,
+            expect,
+        } => {
+            let resolved_from = resolve_target_against_epoch(from, guard, epoch)?;
+            let resolved_to = resolve_target_against_epoch(to, guard, epoch)?;
+            Ok(ResolvedActStep::Drag {
+                from: resolved_from,
+                to: resolved_to,
+                button: *button,
+                steps: *steps,
+                before: before.clone(),
+                expect: expect.clone(),
+            })
+        }
+        ActStep::Invoke {
+            target,
+            before,
+            expect,
+        } => {
+            let _ = resolve_target_against_epoch(
+                &OperationTarget::Element {
+                    element_ref: target.clone(),
+                },
+                guard,
+                epoch,
+            )?;
+            Ok(ResolvedActStep::Invoke {
+                target: target.clone(),
+                before: before.clone(),
+                expect: expect.clone(),
+            })
+        }
+        ActStep::SetValue {
+            target,
+            value,
+            before,
+            expect,
+        } => {
+            let _ = resolve_target_against_epoch(
+                &OperationTarget::Element {
+                    element_ref: target.clone(),
+                },
+                guard,
+                epoch,
+            )?;
+            Ok(ResolvedActStep::SetValue {
+                target: target.clone(),
+                value: value.clone(),
+                before: before.clone(),
+                expect: expect.clone(),
+            })
+        }
+        ActStep::Select {
+            target,
+            before,
+            expect,
+        } => {
+            let _ = resolve_target_against_epoch(
+                &OperationTarget::Element {
+                    element_ref: target.clone(),
+                },
+                guard,
+                epoch,
+            )?;
+            Ok(ResolvedActStep::Select {
+                target: target.clone(),
+                before: before.clone(),
+                expect: expect.clone(),
+            })
+        }
+    }
+}
+
+fn validate_resolved_step_epoch(
+    step: &ResolvedActStep,
+    guard: &DaemonInner,
+    epoch: u64,
+) -> Result<(), (ErrorCode, NextHint, String)> {
+    let check_target = |t: &ResolvedTarget| -> Result<(), (ErrorCode, NextHint, String)> {
+        match t {
+            ResolvedTarget::Element(e) => {
+                let ok = matches!(
+                    &guard.last_snapshot_epoch,
+                    Some((snap_id, snap_epoch)) if snap_id == &e.snapshot_id && *snap_epoch == epoch
+                );
+                if !ok {
+                    return Err((
+                        ErrorCode::StaleRef,
+                        NextHint::Reobserve,
+                        "Target snapshot reference is no longer valid for current epoch.".into(),
+                    ));
+                }
+            }
+            ResolvedTarget::ScreenPoint(pt) => {
+                let ok = matches!(
+                    &guard.last_snapshot_epoch,
+                    Some((snap_id, snap_epoch)) if snap_id == &pt.snapshot_id && *snap_epoch == epoch
+                );
+                if !ok {
+                    return Err((
+                        ErrorCode::StaleRef,
+                        NextHint::Reobserve,
+                        "Target image coordinate expired because snapshot/epoch changed.".into(),
+                    ));
+                }
+            }
+            ResolvedTarget::Window { window_id } => {
+                if !guard.known_window_ids.contains(window_id) {
+                    return Err((
+                        ErrorCode::StaleRef,
+                        NextHint::Reobserve,
+                        format!(
+                            "window_id '{window_id}' expired because control epoch changed; call desktop_windows or desktop_observe again."
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    };
+
+    match step {
+        ResolvedActStep::Drag { from, to, .. } => {
+            check_target(from)?;
+            check_target(to)?;
+        }
+        other => {
+            if let Some(t) = other.primary_target() {
+                check_target(&t)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "dispatcher_tests.rs"]
+mod tests;
+
+#[cfg(test)]
+#[path = "tests_phase1b.rs"]
+mod tests_phase1b;

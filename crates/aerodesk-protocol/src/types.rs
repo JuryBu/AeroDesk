@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::caller::{AuthorizationScope, PublicOwnerSummary};
+use crate::caller::{AuthorizationScope, CriticalActionKind, PublicOwnerSummary};
 
 /// Lifecycle phase of a mutating desktop operation (aligned with docs/03).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +59,7 @@ pub enum NextHint {
     StartDaemon,
     CheckOperationDiff,
     FixRequest,
+    ConfirmCriticalStep,
 }
 
 /// Strongly typed `@<snapshot_id>:<element_id>` reference (e.g. `@s8:e2`).
@@ -161,6 +162,198 @@ pub struct TargetContext {
     pub window_title: Option<String>,
 }
 
+/// Objective critical-action descriptor detected on the actual target right before execution.
+/// Never trusted from model self-approval; inspected from the live target/app state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CriticalActionIntent {
+    pub kind: CriticalActionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_or_target: Option<String>,
+    pub action_label: String,
+    /// Clean human-readable summary shown in confirmation UI (never appends raw SHA-256 hex).
+    pub summary: String,
+    /// Optional exact internal content/draft digest bound into server-side `content_hash`
+    /// without polluting user-facing `summary`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_payload: Option<String>,
+}
+
+/// Combined live target facts inspected before executing a step.
+/// Keeps `TargetContext` fields stable for Phase 1A callers while adding Phase 1B critical-step metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StepTargetInfo {
+    pub context: TargetContext,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub critical_action: Option<CriticalActionIntent>,
+}
+
+/// Server-bound confirmation prompt returned when a batch stops right before an unauthorized
+/// irreversible critical step (`code = confirmation_required`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfirmationPrompt {
+    pub operation_id: String,
+    pub stopped_at: usize,
+    pub action: String,
+    pub kind: CriticalActionKind,
+    pub target_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_or_target: Option<String>,
+    pub content_summary: String,
+    /// SHA-256 binding exact target + action + recipient + content so post-approval tampering is rejected.
+    pub content_hash: String,
+    pub expires_at_utc: String,
+}
+
+impl ConfirmationPrompt {
+    /// Computes the server-bound SHA-256 digest locking target + action + recipient + summary
+    /// (+ optional exact `binding_payload`) so post-approval target/content swapping is rejected
+    /// without stuffing raw hashes into the user-facing summary string.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_content_hash(
+        operation_id: &str,
+        stopped_at: usize,
+        action: &str,
+        kind: CriticalActionKind,
+        target_summary: &str,
+        recipient_or_target: Option<&str>,
+        content_summary: &str,
+        binding_payload: Option<&str>,
+    ) -> String {
+        let canonical = serde_json::to_vec(&(
+            operation_id,
+            stopped_at,
+            action,
+            kind,
+            target_summary,
+            recipient_or_target,
+            content_summary,
+            binding_payload,
+        ))
+        .unwrap_or_default();
+        let mut hasher = Sha256::new();
+        hasher.update(&canonical);
+        hex::encode(hasher.finalize())
+    }
+}
+
+/// Request for `desktop_windows` to enumerate candidate top-level windows without guessing duplicates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct WindowsRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowsResult {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<WindowSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<ErrorCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<NextHint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<PublicOwnerSummary>,
+}
+
+/// Request for `desktop_zoom`: crops an existing cached frame by `snapshot_id` + `[left, top, width, height]`.
+/// Never silently swaps in a newer frame when the original snapshot expired or epoch changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZoomRequest {
+    pub snapshot_id: String,
+    pub region: [i32; 4],
+    #[serde(default)]
+    pub detail: DetailLevel,
+    #[serde(default)]
+    pub ocr: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ZoomResult {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<ImagePayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<ErrorCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<NextHint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<PublicOwnerSummary>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Request for `desktop_launch_app`: opens or reuses a system-resolved application or document entry
+/// and verifies an actual usable window appears (process spawn alone never counts as ready).
+/// `operation_id` is mandatory so disconnect recovery never bypasses idempotent ledger registration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchAppRequest {
+    pub operation_id: String,
+    pub app: String,
+    /// Optional ordinary document file path (never arbitrary command-line flags).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document: Option<String>,
+    #[serde(default = "default_true")]
+    pub reuse_existing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<AuthorizationScope>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchAppResult {
+    pub ok: bool,
+    pub phase: ActionPhase,
+    pub effect: ActionEffect,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<WindowSummary>,
+    #[serde(default)]
+    pub reused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<ErrorCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<NextHint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<PublicOwnerSummary>,
+}
+
+impl LaunchAppRequest {
+    /// Deterministic SHA-256 fingerprint for idempotent launch tracking when `operation_id` is supplied.
+    pub fn request_fingerprint(&self) -> String {
+        let effective_scope = self.scope.clone().unwrap_or_default();
+        let canonical = serde_json::to_vec(&(
+            "desktop_launch_app",
+            self.app.trim(),
+            self.document.as_deref(),
+            self.reuse_existing,
+            &effective_scope,
+        ))
+        .unwrap_or_default();
+        let mut hasher = Sha256::new();
+        hasher.update(&canonical);
+        hex::encode(hasher.finalize())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowSummary {
     pub window_id: String,
@@ -203,6 +396,32 @@ pub struct ImagePayload {
     pub data_base64: String,
 }
 
+impl ImagePayload {
+    /// Maps an image-relative `(x, y)` coordinate into virtual-desktop physical pixel coordinates,
+    /// accurately supporting negative multi-monitor origins and per-axis scaling.
+    pub fn map_image_point_to_screen(&self, x: i32, y: i32) -> Result<[i32; 2], String> {
+        if x < 0 || y < 0 || (x as u32) >= self.width || (y as u32) >= self.height {
+            return Err(format!(
+                "point ({x}, {y}) is outside image '{}' bounds {}x{}",
+                self.image_id, self.width, self.height
+            ));
+        }
+        if !self.scale[0].is_finite()
+            || !self.scale[1].is_finite()
+            || self.scale[0] <= 0.0
+            || self.scale[1] <= 0.0
+        {
+            return Err(format!(
+                "image '{}' has invalid scale [{}, {}]",
+                self.image_id, self.scale[0], self.scale[1]
+            ));
+        }
+        let sx = (self.virtual_origin[0] as f64 + x as f64 * self.scale[0]).round() as i32;
+        let sy = (self.virtual_origin[1] as f64 + y as f64 * self.scale[1]).round() as i32;
+        Ok([sx, sy])
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ObserveResult {
     pub ok: bool,
@@ -235,6 +454,19 @@ pub struct PixelPointTarget {
     pub y: i32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseButton {
+    #[default]
+    Left,
+    Right,
+    Middle,
+}
+
+fn default_click_count() -> u8 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum OperationTarget {
@@ -243,21 +475,56 @@ pub enum OperationTarget {
         element_ref: ElementRef,
     },
     ImagePoint(PixelPointTarget),
+    Window {
+        window_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct BeforeCondition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_equals: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_contains: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_focused: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_selected: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ExpectCondition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value_equals: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_contains: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_focused: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_selected: Option<bool>,
 }
 
-/// Phase 1A action step. Only implemented actions are exposed in schemas.
+/// Accepts either `{"ref": "@s8:e2"}` (uniform docs/03 target object) or shorthand `"@s8:e2"`.
+fn deserialize_element_ref_flexible<'de, D>(deserializer: D) -> Result<ElementRef, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum FlexElementRef {
+        Obj {
+            #[serde(rename = "ref")]
+            element_ref: ElementRef,
+        },
+        Str(ElementRef),
+    }
+    match FlexElementRef::deserialize(deserializer)? {
+        FlexElementRef::Obj { element_ref } | FlexElementRef::Str(element_ref) => Ok(element_ref),
+    }
+}
+
+/// Action step variants across Phase 1A + Phase 1B.
+/// MCP `tools/list` dynamically exposes only the subset advertised by the running daemon's `capabilities`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum ActStep {
@@ -269,6 +536,108 @@ pub enum ActStep {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expect: Option<ExpectCondition>,
     },
+    /// Bring a known window to the foreground and verify activation (never steals back after user takeover).
+    Focus {
+        window_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect: Option<ExpectCondition>,
+    },
+    /// Click a verified element or epoch-bound image point.
+    /// When `prefer_control` is true on an element target, backend may attempt non-focus-stealing control invoke,
+    /// but MUST NEVER silently fall back to a mouse click if control outcome is uncertain or failed.
+    Click {
+        target: OperationTarget,
+        #[serde(default)]
+        button: MouseButton,
+        #[serde(default = "default_click_count")]
+        count: u8,
+        #[serde(default)]
+        prefer_control: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<BeforeCondition>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect: Option<ExpectCondition>,
+    },
+    /// Send a keyboard chord (rejecting forbidden OS/emergency chords regardless of key order).
+    Hotkey {
+        keys: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<OperationTarget>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<BeforeCondition>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect: Option<ExpectCondition>,
+    },
+    /// Scroll vertically and/or horizontally at an optional target or current cursor position.
+    Scroll {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<OperationTarget>,
+        #[serde(default)]
+        delta_x: i32,
+        #[serde(default)]
+        delta_y: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<BeforeCondition>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect: Option<ExpectCondition>,
+    },
+    /// Segmented drag between two targets, checking epoch/takeover/disconnect before every segment.
+    Drag {
+        from: OperationTarget,
+        to: OperationTarget,
+        #[serde(default)]
+        button: MouseButton,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        steps: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<BeforeCondition>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect: Option<ExpectCondition>,
+    },
+    /// Explicit UIA InvokePattern (never falls back to mouse click on failure/uncertainty).
+    Invoke {
+        #[serde(deserialize_with = "deserialize_element_ref_flexible")]
+        target: ElementRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<BeforeCondition>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect: Option<ExpectCondition>,
+    },
+    /// Explicit UIA ValuePattern::SetValue (never falls back to SendInput on failure/uncertainty).
+    SetValue {
+        #[serde(deserialize_with = "deserialize_element_ref_flexible")]
+        target: ElementRef,
+        value: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<BeforeCondition>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect: Option<ExpectCondition>,
+    },
+    /// Explicit UIA SelectionItemPattern::Select (never falls back to mouse click on failure/uncertainty).
+    Select {
+        #[serde(deserialize_with = "deserialize_element_ref_flexible")]
+        target: ElementRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<BeforeCondition>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expect: Option<ExpectCondition>,
+    },
+}
+
+impl ActStep {
+    pub fn action_name(&self) -> &'static str {
+        match self {
+            ActStep::TypeText { .. } => "type_text",
+            ActStep::Focus { .. } => "focus",
+            ActStep::Click { .. } => "click",
+            ActStep::Hotkey { .. } => "hotkey",
+            ActStep::Scroll { .. } => "scroll",
+            ActStep::Drag { .. } => "drag",
+            ActStep::Invoke { .. } => "invoke",
+            ActStep::SetValue { .. } => "set_value",
+            ActStep::Select { .. } => "select",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -328,6 +697,9 @@ pub struct ActBatchResult {
     /// Number of times real write execution was actually initiated for this operation_id (must be <= 1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_attempts: Option<u32>,
+    /// Populated when `code == Some(ErrorCode::ConfirmationRequired)` right before an unauthorized critical step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<ConfirmationPrompt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -458,10 +830,83 @@ mod tests {
             message: None,
             owner: None,
             execution_attempts: Some(1),
+            confirmation: None,
         };
         let v = serde_json::to_value(&success).unwrap();
         assert_eq!(v["phase"], "succeeded");
         assert_eq!(v["effect"], "confirmed");
         assert_eq!(v["evidence"]["matched"], true);
+    }
+
+    #[test]
+    fn phase1b_steps_image_mapping_and_hotkey_checks() {
+        use crate::caller::{AuthorizedCriticalGrant, CriticalActionKind};
+        use crate::constants::is_hard_forbidden_hotkey;
+
+        // Docs/03 negative multi-monitor zoom coordinate mapping
+        let img = ImagePayload {
+            image_id: "crop3".into(),
+            mime_type: "image/png".into(),
+            width: 200,
+            height: 120,
+            virtual_origin: [-400, 80],
+            scale: [1.0, 1.0],
+            data_base64: String::new(),
+        };
+        assert_eq!(img.map_image_point_to_screen(60, 20).unwrap(), [-340, 100]);
+        assert!(img.map_image_point_to_screen(200, 20).is_err());
+
+        // Permuted system/emergency hotkeys are caught regardless of key order or alias
+        assert!(is_hard_forbidden_hotkey(&[
+            "Del".into(),
+            "Alt".into(),
+            "Control".into()
+        ]));
+        assert!(is_hard_forbidden_hotkey(&[
+            "Escape".into(),
+            "Shift".into(),
+            "Alt".into(),
+            "Ctrl".into()
+        ]));
+        assert!(!is_hard_forbidden_hotkey(&["Ctrl".into(), "S".into()]));
+
+        // Authorized critical grants match exact recipient with zero secret ceremonies
+        let scope = AuthorizationScope::full_desktop_with_grants(vec![AuthorizedCriticalGrant {
+            action_kind: CriticalActionKind::SendMessage,
+            recipient_or_target: Some("Alice".into()),
+            app: Some("mock_inbox.exe".into()),
+        }]);
+        assert!(scope.allows_critical_action(
+            CriticalActionKind::SendMessage,
+            Some("alice"),
+            Some("mock_inbox.exe")
+        ));
+        assert!(!scope.allows_critical_action(
+            CriticalActionKind::SendMessage,
+            Some("Bob"),
+            Some("mock_inbox.exe")
+        ));
+        assert!(!AuthorizationScope::ReadOnly.allows_critical_action(
+            CriticalActionKind::SendMessage,
+            Some("Alice"),
+            Some("mock_inbox.exe")
+        ));
+
+        // Phase 1B JSON roundtrip for click, focus, hotkey, scroll, drag, invoke, set_value, select
+        let batch_raw = r#"{
+            "operation_id": "op-1b-1",
+            "steps": [
+                {"action": "focus", "window_id": "w2", "expect": {"window_focused": "w2"}},
+                {"action": "click", "target": {"image_id": "crop3", "x": 60, "y": 20}, "button": "left", "count": 1},
+                {"action": "hotkey", "keys": ["Ctrl", "A"]},
+                {"action": "scroll", "delta_y": -240},
+                {"action": "drag", "from": {"image_id": "crop3", "x": 10, "y": 10}, "to": {"image_id": "crop3", "x": 50, "y": 50}, "steps": 6},
+                {"action": "invoke", "target": {"ref": "@s8:e5"}},
+                {"action": "set_value", "target": "@s8:e2", "value": "草稿内容"},
+                {"action": "select", "target": {"ref": "@s8:e9"}}
+            ]
+        }"#;
+        let parsed: ActBatchRequest = serde_json::from_str(batch_raw).expect("valid 1B batch");
+        assert_eq!(parsed.steps.len(), 8);
     }
 }

@@ -1,5 +1,8 @@
-use crate::native::NativeUia;
-use aerodesk_protocol::{ElementRef, UiElementSummary, WindowSummary, MAX_JSONL_LINE_BYTES};
+use crate::native::{unknown, NativeUia};
+use aerodesk_protocol::{
+    BeforeCondition, ElementRef, Evidence, ExpectCondition, UiElementSummary, WindowSummary,
+    MAX_JSONL_LINE_BYTES,
+};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::mem::size_of;
@@ -12,7 +15,7 @@ use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError,
 };
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::JobObjects::*;
@@ -23,7 +26,9 @@ pub type Inspection = (WindowSummary, Vec<UiElementSummary>, bool);
 
 const STALE_REF: &str = "stale_ref:请重新观察窗口";
 const INTERRUPTED: &str = "控件进程已中断";
+const TIMED_OUT: &str = "控件进程未在本次时限内应答";
 static NEXT_PROCESS_REF: AtomicU64 = AtomicU64::new(1);
+static NEXT_CONTROL_REQUEST: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Serialize, Deserialize)]
 enum Query {
@@ -36,6 +41,29 @@ enum Query {
         target: ElementRef,
         require_focus: bool,
     },
+    #[serde(rename = "ControlV2")]
+    Control {
+        request_id: u64,
+        target: ElementRef,
+        action: String,
+        value: Option<String>,
+        before: Option<BeforeCondition>,
+        expect: Option<ExpectCondition>,
+    },
+    Probe {
+        point: Option<[i32; 2]>,
+    },
+}
+
+impl Query {
+    fn write_request(&self) -> Option<u64> {
+        match self {
+            Self::Control {
+                request_id, action, ..
+            } if matches!(action.as_str(), "invoke" | "select" | "set_value") => Some(*request_id),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -43,7 +71,33 @@ enum Reply {
     Ready,
     Snapshot(Inspection),
     Text(String),
+    WriteReady { request_id: u64 },
+    Controlled(Evidence),
+    Probed(UiElementSummary),
     Rejected(String),
+}
+
+#[derive(Serialize, Deserialize)]
+struct WriteDecision {
+    request_id: u64,
+    remaining: Option<Duration>,
+}
+
+impl WriteDecision {
+    fn accepted_until(
+        self,
+        request_id: u64,
+        ready_at: Instant,
+        now: Instant,
+    ) -> io::Result<Option<Instant>> {
+        if self.request_id != request_id {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(self
+            .remaining
+            .and_then(|remaining| ready_at.checked_add(remaining))
+            .filter(|deadline| now < *deadline))
+    }
 }
 
 fn receive<T: DeserializeOwned>(source: &mut impl BufRead) -> io::Result<Option<T>> {
@@ -75,30 +129,80 @@ fn send(target: &mut impl Write, value: &impl Serialize) -> io::Result<()> {
     target.flush()
 }
 
+fn request_write(
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    request_id: u64,
+) -> io::Result<Option<Instant>> {
+    let ready_at = Instant::now();
+    send(output, &Reply::WriteReady { request_id })?;
+    receive::<WriteDecision>(input)?
+        .ok_or(io::ErrorKind::UnexpectedEof)?
+        .accepted_until(request_id, ready_at, Instant::now())
+}
+
+fn receive_reply(output: &mut impl BufRead) -> io::Result<Reply> {
+    receive(output)?.ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
+}
+
+fn exchange_ipc(
+    input: &mut impl Write,
+    output: &mut impl BufRead,
+    query: &Query,
+    approve: impl FnOnce() -> Option<Instant>,
+) -> io::Result<Reply> {
+    let write_request = query.write_request();
+    send(input, query)?;
+    let (reply, allowed) = match receive_reply(output)? {
+        Reply::WriteReady { request_id } if write_request == Some(request_id) => {
+            let remaining = approve()
+                .and_then(|deadline| deadline.checked_duration_since(Instant::now()))
+                .filter(|remaining| !remaining.is_zero());
+            let decision = WriteDecision {
+                request_id,
+                remaining,
+            };
+            send(input, &decision)?;
+            (receive_reply(output)?, remaining.is_some())
+        }
+        reply => (reply, false),
+    };
+    match reply {
+        Reply::WriteReady { .. } => Err(io::ErrorKind::InvalidData.into()),
+        Reply::Controlled(_) if write_request.is_some() && !allowed => {
+            Err(io::ErrorKind::InvalidData.into())
+        }
+        reply => Ok(reply),
+    }
+}
+
+fn native_uia(slot: &mut Option<NativeUia>) -> Result<&mut NativeUia, String> {
+    if slot.is_none() {
+        let mode = DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2;
+        unsafe {
+            if !AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), mode).as_bool() {
+                SetProcessDpiAwarenessContext(mode).map_err(|error| error.to_string())?;
+            }
+        }
+        *slot = Some(NativeUia::new()?);
+    }
+    slot.as_mut().ok_or_else(|| "控件服务不可用".into())
+}
+
 pub fn run_worker() -> Result<(), String> {
-    let mut input = io::stdin().lock();
-    let mut output = io::stdout().lock();
+    serve_worker(&mut io::stdin().lock(), &mut io::stdout().lock())
+}
+
+fn serve_worker(input: &mut impl BufRead, output: &mut impl Write) -> Result<(), String> {
     let mut uia: Option<NativeUia> = None;
-    while let Some(query) = receive::<Query>(&mut input).map_err(|err| err.to_string())? {
+    let mut last_control = 0;
+    while let Some(query) = receive::<Query>(input).map_err(|err| err.to_string())? {
+        let mut write_io_error = None;
         let reply = match query {
             Query::Ping => Ok(Reply::Ready),
-            Query::Inspect { snapshot, limit } => {
-                if uia.is_none() {
-                    let mode = DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2;
-                    unsafe {
-                        if !AreDpiAwarenessContextsEqual(GetThreadDpiAwarenessContext(), mode)
-                            .as_bool()
-                        {
-                            SetProcessDpiAwarenessContext(mode).map_err(|err| err.to_string())?;
-                        }
-                    }
-                    uia = Some(NativeUia::new()?);
-                }
-                uia.as_mut()
-                    .ok_or("控件服务不可用")?
-                    .inspect(&snapshot, limit.clamp(1, 256))
-                    .map(Reply::Snapshot)
-            }
+            Query::Inspect { snapshot, limit } => native_uia(&mut uia)?
+                .inspect(&snapshot, limit.clamp(1, 256))
+                .map(Reply::Snapshot),
             Query::Read {
                 target,
                 require_focus,
@@ -106,8 +210,45 @@ pub fn run_worker() -> Result<(), String> {
                 Some(native) => native.read(&target, require_focus).map(Reply::Text),
                 None => Err(STALE_REF.into()),
             },
+            Query::Control {
+                request_id,
+                target,
+                action,
+                value,
+                before,
+                expect,
+            } => {
+                if request_id <= last_control {
+                    return Err("控件请求重复或乱序".into());
+                }
+                last_control = request_id;
+                match uia.as_ref() {
+                    Some(native) => native
+                        .control(
+                            &target,
+                            &action,
+                            value.as_deref(),
+                            before.as_ref(),
+                            expect.as_ref(),
+                            || match request_write(input, output, request_id) {
+                                Ok(Some(deadline)) => Ok(deadline),
+                                Ok(None) => Err(unknown("控件写入未获许可或许可已超时")),
+                                Err(error) => {
+                                    write_io_error = Some(error);
+                                    Err(unknown("控件写入许可通信中断"))
+                                }
+                            },
+                        )
+                        .map(Reply::Controlled),
+                    None => Err(STALE_REF.into()),
+                }
+            }
+            Query::Probe { point } => native_uia(&mut uia)?.probe(point).map(Reply::Probed),
         };
-        send(&mut output, &reply.unwrap_or_else(Reply::Rejected)).map_err(|err| err.to_string())?;
+        if let Some(error) = write_io_error {
+            return Err(error.to_string());
+        }
+        send(output, &reply.unwrap_or_else(Reply::Rejected)).map_err(|err| err.to_string())?;
     }
     Ok(())
 }
@@ -128,7 +269,24 @@ fn job() -> windows::core::Result<OwnedHandle> {
     Ok(owned)
 }
 
-type Exchange = (Query, SyncSender<io::Result<Reply>>);
+enum ExchangeEvent {
+    WriteReady(SyncSender<Option<Instant>>),
+    Finished(Reply),
+}
+
+type Exchange = (Query, SyncSender<io::Result<ExchangeEvent>>);
+
+fn approval_deadline(
+    deadline: Instant,
+    active: Option<&dyn Fn() -> bool>,
+    current: impl FnOnce() -> bool,
+) -> Option<Instant> {
+    (Instant::now() < deadline
+        && active.is_some_and(|check| check())
+        && current()
+        && Instant::now() < deadline)
+        .then_some(deadline)
+}
 
 #[derive(Default)]
 struct InterruptSlot {
@@ -189,6 +347,7 @@ impl ProcessRefs {
         let element_id = target
             .element_id
             .strip_prefix(self.prefix.as_str())
+            .filter(|element_id| !element_id.is_empty())
             .ok_or(STALE_REF)?;
         Ok(ElementRef {
             snapshot_id: target.snapshot_id.clone(),
@@ -230,11 +389,12 @@ impl Process {
                 .name("uia-ipc".into())
                 .spawn(move || {
                     for (query, sink) in incoming {
-                        let result = send(&mut input, &query)
-                            .and_then(|()| receive(&mut output))
-                            .and_then(|reply| {
-                                reply.ok_or_else(|| io::ErrorKind::UnexpectedEof.into())
-                            });
+                        let result = exchange_ipc(&mut input, &mut output, &query, || {
+                            let (decision, approval) = mpsc::sync_channel(1);
+                            sink.send(Ok(ExchangeEvent::WriteReady(decision))).ok()?;
+                            approval.recv().ok().flatten()
+                        })
+                        .map(ExchangeEvent::Finished);
                         let broken = result.is_err();
                         if sink.send(result).is_err() || broken {
                             break;
@@ -265,9 +425,14 @@ impl Process {
         query: Query,
         timeout: Duration,
         interrupt: &WorkerInterrupt,
+        active: Option<&dyn Fn() -> bool>,
     ) -> Result<Reply, String> {
+        let deadline = Instant::now().checked_add(timeout).ok_or(TIMED_OUT)?;
+        if active.is_some_and(|check| !check()) {
+            return Err(INTERRUPTED.into());
+        }
         let (sender, receiver) = mpsc::sync_channel(1);
-        {
+        let revision = {
             let slot = interrupt.lock();
             if slot.active.is_none() {
                 return Err(INTERRUPTED.into());
@@ -275,11 +440,48 @@ impl Process {
             self.requests
                 .try_send((query, sender))
                 .map_err(|_| "控件进程已断开")?;
+            slot.revision
+        };
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(TIMED_OUT.into());
+            }
+            let wait = if let Some(check) = active {
+                if !check() {
+                    return Err(INTERRUPTED.into());
+                }
+                remaining.min(Duration::from_millis(5))
+            } else {
+                remaining
+            };
+            match receiver.recv_timeout(wait) {
+                Ok(Ok(ExchangeEvent::WriteReady(decision))) => {
+                    let approval = approval_deadline(deadline, active, || {
+                        let slot = interrupt.lock();
+                        slot.revision == revision && slot.active.is_some()
+                    });
+                    decision.try_send(approval).map_err(|_| "控件进程已断开")?;
+                    if approval.is_none() {
+                        let reason = if Instant::now() >= deadline {
+                            TIMED_OUT
+                        } else {
+                            INTERRUPTED
+                        };
+                        return Err(reason.into());
+                    }
+                }
+                Ok(Ok(ExchangeEvent::Finished(reply))) => {
+                    if Instant::now() >= deadline {
+                        return Err(TIMED_OUT.into());
+                    }
+                    return Ok(reply);
+                }
+                Ok(Err(error)) => return Err(format!("控件通信中断: {error}")),
+                Err(mpsc::RecvTimeoutError::Timeout) if wait < remaining => continue,
+                Err(err) => return Err(format!("控件进程未应答: {err}")),
+            }
         }
-        receiver
-            .recv_timeout(timeout)
-            .map_err(|err| format!("控件进程未应答: {err}"))?
-            .map_err(|err| format!("控件通信中断: {err}"))
     }
 }
 
@@ -372,23 +574,32 @@ impl Worker {
         Ok(())
     }
 
-    fn call(&mut self, query: Query, timeout: Duration) -> Result<Reply, String> {
-        let reply =
-            self.process
-                .as_mut()
-                .ok_or("控件进程未创建")?
-                .call(query, timeout, &self.interrupt);
+    fn exchange(
+        &mut self,
+        query: Query,
+        timeout: Duration,
+        active: Option<&dyn Fn() -> bool>,
+    ) -> Result<Reply, String> {
+        let reply = self.process.as_mut().ok_or("控件进程未创建")?.call(
+            query,
+            timeout,
+            &self.interrupt,
+            active,
+        );
         if self.interrupt.lock().active.is_none() {
             self.reset();
             return Err(INTERRUPTED.into());
         }
-        match reply {
-            Err(err) => {
-                self.reset();
-                Err(err)
-            }
-            Ok(Reply::Rejected(reason)) => Err(reason),
-            Ok(reply) => Ok(reply),
+        if reply.is_err() {
+            self.reset();
+        }
+        reply
+    }
+
+    fn call(&mut self, query: Query, timeout: Duration) -> Result<Reply, String> {
+        match self.exchange(query, timeout, None)? {
+            Reply::Rejected(reason) => Err(reason),
+            reply => Ok(reply),
         }
     }
 
@@ -455,6 +666,75 @@ impl Worker {
             _ => Err("控件读回响应异常".into()),
         }
     }
+
+    pub fn control(
+        &mut self,
+        target: &ElementRef,
+        operation: (&str, Option<&str>),
+        before: Option<&BeforeCondition>,
+        expect: Option<&ExpectCondition>,
+        timeout: Duration,
+        active: &dyn Fn() -> bool,
+    ) -> Result<Evidence, String> {
+        let (action, value) = operation;
+        if timeout.is_zero() {
+            return Err(unknown("控件操作预算已用完"));
+        }
+        if !self.has_live_process().map_err(unknown)? {
+            return Err(STALE_REF.into());
+        }
+        let target = self
+            .process
+            .as_ref()
+            .ok_or(STALE_REF)?
+            .refs
+            .resolve(target)?;
+        let query = Query::Control {
+            request_id: NEXT_CONTROL_REQUEST
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |number| {
+                    number.checked_add(1)
+                })
+                .map_err(|_| unknown("控件请求编号耗尽"))?,
+            target,
+            action: action.into(),
+            value: value.map(str::to_owned),
+            before: before.cloned(),
+            expect: expect.cloned(),
+        };
+        match self
+            .exchange(query, timeout, Some(active))
+            .map_err(unknown)?
+        {
+            Reply::Controlled(evidence) => Ok(evidence),
+            Reply::Rejected(reason) => Err(reason),
+            _ => {
+                self.reset();
+                Err(unknown("控件动作响应异常"))
+            }
+        }
+    }
+
+    pub fn probe(
+        &mut self,
+        point: Option<[i32; 2]>,
+        timeout: Duration,
+    ) -> Result<UiElementSummary, String> {
+        if timeout.is_zero() {
+            return Err(unknown("控件探测预算已用完"));
+        }
+        self.ensure_process().map_err(unknown)?;
+        match self
+            .exchange(Query::Probe { point }, timeout, None)
+            .map_err(unknown)?
+        {
+            Reply::Probed(summary) => Ok(summary),
+            Reply::Rejected(reason) => Err(reason),
+            _ => {
+                self.reset();
+                Err(unknown("控件探测响应异常"))
+            }
+        }
+    }
 }
 
 impl Drop for Worker {
@@ -476,6 +756,168 @@ mod tests {
         assert!(
             matches!(receive(&mut &output[..]),Ok(Some(Reply::Text(text))) if text == "春天\n来了")
         );
+    }
+
+    fn control_query(request_id: u64, action: &str) -> Query {
+        Query::Control {
+            request_id,
+            target: ElementRef::parse("@s1:e1").unwrap(),
+            action: action.into(),
+            value: None,
+            before: None,
+            expect: None,
+        }
+    }
+
+    fn sent_decision(outgoing: &[u8]) -> WriteDecision {
+        let mut sent = outgoing;
+        assert!(receive::<Query>(&mut sent).unwrap().is_some());
+        let decision = receive::<WriteDecision>(&mut sent).unwrap().unwrap();
+        assert!(sent.is_empty());
+        decision
+    }
+
+    #[test]
+    fn wrong_request_and_read_only_queries_never_receive_write_approval() {
+        let cases = [
+            (control_query(8, "invoke"), 7),
+            (control_query(8, "check"), 8),
+            (Query::Probe { point: None }, 8),
+            (
+                Query::Read {
+                    target: ElementRef::parse("@s1:e1").unwrap(),
+                    require_focus: false,
+                },
+                8,
+            ),
+        ];
+        for (query, request_id) in cases {
+            let mut replies = Vec::new();
+            send(&mut replies, &Reply::WriteReady { request_id }).unwrap();
+            let mut outgoing = Vec::new();
+            let result = exchange_ipc(&mut outgoing, &mut replies.as_slice(), &query, || {
+                panic!("不应请求写入许可")
+            });
+            assert!(result.is_err());
+            if matches!(query, Query::Control { .. }) {
+                assert!(outgoing.starts_with(b"{\"ControlV2\":"));
+            }
+            let mut sent = outgoing.as_slice();
+            assert!(receive::<Query>(&mut sent).unwrap().is_some());
+            assert!(sent.is_empty());
+        }
+    }
+
+    #[test]
+    fn write_cannot_report_success_without_first_asking_but_check_can() {
+        let mut replies = Vec::new();
+        send(&mut replies, &Reply::Controlled(Evidence::default())).unwrap();
+        for (action, ok) in [("invoke", false), ("check", true)] {
+            let result = exchange_ipc(
+                &mut Vec::new(),
+                &mut replies.as_slice(),
+                &control_query(8, action),
+                || panic!("不应请求写入许可"),
+            );
+            assert_eq!(result.is_ok(), ok);
+        }
+    }
+
+    #[test]
+    fn takeover_before_ready_sends_stop_and_cannot_confirm_a_write() {
+        let mut replies = Vec::new();
+        send(&mut replies, &Reply::WriteReady { request_id: 9 }).unwrap();
+        send(&mut replies, &Reply::Controlled(Evidence::default())).unwrap();
+        let mut outgoing = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let active = std::cell::Cell::new(true);
+        let check = || active.get();
+        assert!(approval_deadline(deadline, Some(&check), || true).is_some());
+        assert!(approval_deadline(deadline, Some(&check), || false).is_none());
+        let result = exchange_ipc(
+            &mut outgoing,
+            &mut replies.as_slice(),
+            &control_query(9, "invoke"),
+            || {
+                active.set(false);
+                approval_deadline(deadline, Some(&check), || true)
+            },
+        );
+        assert!(result.is_err());
+        let decision = sent_decision(&outgoing);
+        assert_eq!(decision.request_id, 9);
+        assert!(decision.remaining.is_none());
+    }
+
+    #[test]
+    fn queued_and_delivered_late_approvals_both_expire() {
+        let mut replies = Vec::new();
+        send(&mut replies, &Reply::WriteReady { request_id: 10 }).unwrap();
+        send(&mut replies, &Reply::Rejected("已停止".into())).unwrap();
+        let mut outgoing = Vec::new();
+        let expired = Instant::now();
+        assert!(matches!(
+            exchange_ipc(
+                &mut outgoing,
+                &mut replies.as_slice(),
+                &control_query(10, "select"),
+                || Some(expired),
+            ),
+            Ok(Reply::Rejected(_))
+        ));
+        assert!(sent_decision(&outgoing).remaining.is_none());
+
+        let remaining = Duration::from_millis(15);
+        let ready_at = Instant::now();
+        let deadline = ready_at + remaining;
+        for (now, accepted) in [(ready_at, Some(deadline)), (deadline, None)] {
+            let decision = WriteDecision {
+                request_id: 10,
+                remaining: Some(remaining),
+            };
+            assert_eq!(
+                decision.accepted_until(10, ready_at, now).unwrap(),
+                accepted
+            );
+        }
+        let old_decision = WriteDecision {
+            request_id: 9,
+            remaining: Some(remaining),
+        };
+        assert!(old_decision.accepted_until(10, ready_at, ready_at).is_err());
+        let mut empty: &[u8] = &[];
+        assert!(request_write(&mut empty, &mut Vec::new(), 10).is_err());
+    }
+
+    #[test]
+    fn duplicate_ready_and_replayed_control_do_not_repeat_the_exchange() {
+        let mut replies = Vec::new();
+        let mut requests = Vec::new();
+        for _ in 0..2 {
+            send(&mut replies, &Reply::WriteReady { request_id: 11 }).unwrap();
+            send(&mut requests, &control_query(11, "invoke")).unwrap();
+        }
+
+        let mut outgoing = Vec::new();
+        let result = exchange_ipc(
+            &mut outgoing,
+            &mut replies.as_slice(),
+            &control_query(11, "invoke"),
+            || Some(Instant::now() + Duration::from_secs(5)),
+        );
+        assert!(result.is_err());
+        let decision = sent_decision(&outgoing);
+        assert_eq!(decision.request_id, 11);
+        assert!(decision.remaining.is_some());
+
+        let mut outgoing = Vec::new();
+        assert!(serve_worker(&mut requests.as_slice(), &mut outgoing).is_err());
+        let mut sent = outgoing.as_slice();
+        assert!(matches!(
+            receive::<Reply>(&mut sent),
+            Ok(Some(Reply::Rejected(reason))) if reason == STALE_REF
+        ));
+        assert!(sent.is_empty());
     }
 
     fn blocked_worker() -> Worker {
@@ -535,5 +977,13 @@ mod tests {
         let mut fresh = local.clone();
         replacement.prefix_id(&mut fresh);
         assert_eq!(replacement.resolve(&fresh).unwrap(), local);
+    }
+
+    #[test]
+    fn probe_placeholder_does_not_resolve_even_with_the_same_snapshot_id() {
+        let mut refs = ProcessRefs::new();
+        refs.snapshot = Some("probe".into());
+        let placeholder = ElementRef::parse("@probe:unbound").unwrap();
+        assert_eq!(refs.resolve(&placeholder).unwrap_err(), STALE_REF);
     }
 }

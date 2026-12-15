@@ -1,13 +1,15 @@
 use aerodesk_protocol::{
     is_hard_forbidden_process_name, ElementRef, UiElementSummary, WindowSummary,
 };
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::marker::PhantomData;
 use std::mem::size_of;
 use std::rc::Rc;
-use windows::core::{Error, PWSTR};
+use windows::core::{Error, BSTR, HRESULT, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, E_ACCESSDENIED, E_NOINTERFACE, E_NOTIMPL, FILETIME, HANDLE, HWND, RECT,
+    CloseHandle, ERROR_TIMEOUT, E_ACCESSDENIED, E_NOINTERFACE, E_NOTIMPL, FILETIME, HANDLE, HWND,
+    RECT, RPC_E_TIMEOUT,
 };
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::System::Com::{
@@ -28,6 +30,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextW, GetWindowThreadProcessId, ES_MULTILINE, ES_PASSWORD, ES_READONLY, GA_ROOT,
     GWL_STYLE, WS_CHILD, WS_DISABLED,
 };
+
+mod control;
+mod probe;
 
 const MAX_ELEMENTS: usize = 96;
 const MAX_VISITS: usize = 192;
@@ -152,8 +157,12 @@ impl WindowKey {
             return Err(stale("前台窗口实例已改变"));
         }
         let mut affinity = 0;
-        if unsafe { GetWindowDisplayAffinity(self.hwnd, &mut affinity) }.is_ok() && affinity != 0 {
-            return Err(forbidden("窗口启用了显示保护"));
+        match unsafe { GetWindowDisplayAffinity(self.hwnd, &mut affinity) } {
+            Ok(()) if affinity != 0 => return Err(forbidden("窗口启用了显示保护")),
+            Err(error) if error.code() == E_ACCESSDENIED => {
+                return Err(forbidden("窗口显示保护状态不可访问"));
+            }
+            _ => {}
         }
         self.foreground()
     }
@@ -259,20 +268,6 @@ impl NodeKey {
     }
 }
 
-#[derive(Clone, Copy)]
-struct TextAccess {
-    password: Option<bool>,
-    native_edit_style: Option<i32>,
-}
-
-impl TextAccess {
-    fn can_read(self) -> bool {
-        self.password != Some(true)
-            && (self.password == Some(false)
-                || self.native_edit_style.is_some_and(ordinary_edit_style))
-    }
-}
-
 fn ordinary_edit_style(style: i32) -> bool {
     style & WS_CHILD.0 as i32 != 0 && style & ES_MULTILINE != 0 && style & ES_PASSWORD == 0
 }
@@ -281,6 +276,9 @@ struct Entry {
     element: IUIAutomationElement,
     runtime: RuntimeId,
     key: NodeKey,
+    bounds: [i32; 4],
+    anchor_name: Option<BSTR>,
+    revoked: Cell<bool>,
 }
 
 struct Snapshot {
@@ -370,8 +368,9 @@ impl NativeUia {
         let mut prioritized_focus = None;
         if limit != 0 {
             if let Ok(focused) = self.focused() {
-                if let Ok(access) = self.verify_ancestry(&focused, &root, &new_snapshot.window) {
-                    match self.summarize(focused.clone(), &mut new_snapshot, access, true) {
+                if let Ok(edit_style) = self.verify_ancestry(&focused, &root, &new_snapshot.window)
+                {
+                    match self.summarize(focused.clone(), &mut new_snapshot, edit_style, true) {
                         Ok(Some(summary)) => {
                             summaries.push(summary);
                             prioritized_focus = Some(focused);
@@ -400,8 +399,9 @@ impl NativeUia {
                     &mut truncated,
                 );
             }
-            let access = match self.check_protection(&element, &new_snapshot.window, depth == 0) {
-                Ok(access) => access,
+            let edit_style = match self.check_protection(&element, &new_snapshot.window, depth == 0)
+            {
+                Ok(edit_style) => edit_style,
                 Err(error) if error.starts_with("hard_forbidden:") => continue,
                 Err(_) => {
                     truncated = true;
@@ -425,7 +425,7 @@ impl NativeUia {
                 .as_ref()
                 .is_some_and(|focused| self.same_element(&element, focused).unwrap_or(false));
             if !duplicate {
-                match self.summarize(element, &mut new_snapshot, access, false) {
+                match self.summarize(element, &mut new_snapshot, edit_style, false) {
                     Ok(Some(summary)) => summaries.push(summary),
                     Ok(None) => {}
                     Err(error) if error.starts_with("hard_forbidden:") => {}
@@ -445,6 +445,14 @@ impl NativeUia {
     }
 
     pub fn read(&mut self, target: &ElementRef, require_focus: bool) -> Result<String, String> {
+        let (snapshot, entry) = self.resolve(target)?;
+        let current = self.verify_target(snapshot, entry, require_focus, false)?;
+        let text = read_full_text(&current)?;
+        self.verify_target(snapshot, entry, require_focus, false)?;
+        Ok(text)
+    }
+
+    fn resolve(&self, target: &ElementRef) -> Result<(&Snapshot, &Entry), String> {
         let snapshot = self
             .snapshot
             .as_ref()
@@ -454,10 +462,10 @@ impl NativeUia {
             .entries
             .get(&target.element_id)
             .ok_or_else(|| stale("该快照内没有此控件"))?;
-        let current = self.verify_target(snapshot, entry, require_focus)?;
-        let text = read_full_text(&current)?;
-        self.verify_target(snapshot, entry, require_focus)?;
-        Ok(text)
+        if entry.revoked.get() {
+            return Err(stale("原控件名称或位置发生过变化，需重新观察"));
+        }
+        Ok((snapshot, entry))
     }
 
     fn root(&self, window: &WindowKey) -> Result<IUIAutomationElement, String> {
@@ -500,13 +508,13 @@ impl NativeUia {
         element: &IUIAutomationElement,
         root: &IUIAutomationElement,
         window: &WindowKey,
-    ) -> Result<TextAccess, String> {
+    ) -> Result<Option<i32>, String> {
         let mut ancestor = element.clone();
-        let mut target_access = None;
+        let mut target_style = None;
         for _ in 0..MAX_ANCESTORS {
             let is_root = self.same_element(&ancestor, root)?;
-            let access = self.check_protection(&ancestor, window, is_root)?;
-            let target = *target_access.get_or_insert(access);
+            let edit_style = self.check_protection(&ancestor, window, is_root)?;
+            let target = *target_style.get_or_insert(edit_style);
             if is_root {
                 return Ok(target);
             }
@@ -524,6 +532,7 @@ impl NativeUia {
         snapshot: &Snapshot,
         entry: &Entry,
         require_focus: bool,
+        require_same_bounds: bool,
     ) -> Result<IUIAutomationElement, String> {
         let window = &snapshot.window;
         window.verify()?;
@@ -544,13 +553,24 @@ impl NativeUia {
                 "原控件已改变"
             }));
         }
-        if !self.verify_ancestry(&current, &root, window)?.can_read() {
-            return Err(stale("控件未提供可核实的非密码依据"));
-        }
+        self.verify_ancestry(&current, &root, window)?;
         if NodeKey::cached(&current)? != entry.key
-            || !unsafe { current.CachedIsOffscreen() }.is_ok_and(|flag| !flag.as_bool())
+            || unsafe { current.CachedIsOffscreen() }
+                .map_err(|error| ui_error("核对控件可见性", error))?
+                .as_bool()
         {
             return Err(stale("原控件的标识、归属或可见性已改变"));
+        }
+        if require_same_bounds && element_bounds(&current)? != entry.bounds {
+            entry.revoked.set(true);
+            return Err(stale("原控件的物理位置已改变"));
+        }
+        if let Some(saved_name) = &entry.anchor_name {
+            window.foreground()?;
+            if &current_name(&current)? != saved_name {
+                entry.revoked.set(true);
+                return Err(stale("原控件的名称已改变"));
+            }
         }
         if require_focus
             && read_cached_bool(&current, UIA_HasKeyboardFocusPropertyId)? == Some(false)
@@ -602,7 +622,7 @@ impl NativeUia {
         &mut self,
         element: IUIAutomationElement,
         snapshot: &mut Snapshot,
-        access: TextAccess,
+        edit_style: Option<i32>,
         from_focused_element: bool,
     ) -> Result<Option<UiElementSummary>, String> {
         let read = |error| ui_error("获取控件可见性", error);
@@ -613,57 +633,29 @@ impl NativeUia {
             return Ok(None);
         }
         let key = NodeKey::cached(&element)?;
-        let bounds = rect_bounds(
-            unsafe { element.CachedBoundingRectangle() }
-                .map_err(|error| ui_error("获取控件边界", error))?,
-        );
+        let bounds = element_bounds(&element)?;
         if !usable(bounds) {
             return Ok(None);
         }
         let runtime = RuntimeId::get(&element)?;
         let role = role_name(key.role);
-        let text_role = matches!(role, "Edit" | "Document");
-        let enabled = read_cached_bool(&element, UIA_IsEnabledPropertyId)?.unwrap_or_else(|| {
-            access
-                .native_edit_style
-                .is_some_and(|style| style & WS_DISABLED.0 as i32 == 0)
-        });
-        let focused = read_cached_bool(&element, UIA_HasKeyboardFocusPropertyId)?
-            .unwrap_or(from_focused_element);
-        let has_text =
-            access.can_read() && property_flag(&element, UIA_IsTextPatternAvailablePropertyId);
-        let editable = access.can_read()
-            && enabled
-            && match access.native_edit_style {
-                Some(style) => style & ES_READONLY == 0,
-                None => {
-                    (property_flag(&element, UIA_IsValuePatternAvailablePropertyId)
-                        && read_cached_bool(&element, UIA_ValueIsReadOnlyPropertyId)
-                            == Ok(Some(false))
-                        && (focused || text_role || has_text))
-                        || property_flag(&element, UIA_IsTextEditPatternAvailablePropertyId)
-                        || (has_text && (focused || text_role) && text_range_writable(&element))
-                }
-            };
-        let name = if access.can_read() {
-            snapshot.window.foreground()?;
-            match unsafe { element.CurrentName() } {
-                Ok(name) => label(&name),
-                Err(error) if error.code() == E_ACCESSDENIED => {
-                    return Err(ui_error("读取控件名称", error));
-                }
-                Err(_) => String::new(),
+        let (editable, focused) = editability(&element, role, edit_style, from_focused_element)?;
+        snapshot.window.foreground()?;
+        let tracks_name = name_anchored(key.role);
+        let (name, anchor_name) = match current_name(&element) {
+            Ok(name) => {
+                let display = label(&name);
+                (display, tracks_name.then_some(name))
             }
-        } else {
-            String::new()
+            Err(error) if tracks_name || !error.starts_with("stale_ref:") => return Err(error),
+            Err(_) => (String::new(), None),
         };
-        let value_preview =
-            if editable && focused && (role == "Edit" || access.native_edit_style.is_some()) {
-                snapshot.window.foreground()?;
-                read_text_preview(&element)?
-            } else {
-                None
-            };
+        let value_preview = if editable && focused && (role == "Edit" || edit_style.is_some()) {
+            snapshot.window.foreground()?;
+            read_text_preview(&element)?
+        } else {
+            None
+        };
         let element_id = format!("e{}", self.next_element);
         self.next_element = self
             .next_element
@@ -675,6 +667,9 @@ impl NativeUia {
                 element,
                 runtime,
                 key,
+                bounds,
+                anchor_name,
+                revoked: Cell::default(),
             },
         );
         Ok(Some(UiElementSummary {
@@ -696,13 +691,14 @@ impl NativeUia {
         element: &IUIAutomationElement,
         window: &WindowKey,
         is_root: bool,
-    ) -> Result<TextAccess, String> {
+    ) -> Result<Option<i32>, String> {
         window.foreground()?;
         let failed = |error| ui_error("核对控件保护状态", error);
-        let password = read_cached_bool(element, UIA_IsPasswordPropertyId)?;
-        if password == Some(true) {
-            return Err(forbidden("密码控件不可读取"));
-        }
+        verify_password_property(
+            unsafe { element.GetCachedPropertyValueEx(UIA_IsPasswordPropertyId, false) }
+                .map(|value| Property(value).boolean())
+                .map_err(failed),
+        )?;
         let hwnd = match unsafe { element.CachedNativeWindowHandle() } {
             Ok(hwnd) => hwnd,
             Err(error) if is_root && missing_pattern(&error) => window.hwnd,
@@ -729,12 +725,7 @@ impl NativeUia {
             let class = window_class(hwnd)?.to_ascii_lowercase();
             if class == "edit" || class.starts_with("richedit") {
                 let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) };
-                if style & ES_PASSWORD != 0 {
-                    return Err(forbidden("原生密码编辑框不可读取"));
-                }
-                if style == 0 {
-                    return Err(stale("未能核对原生编辑框样式"));
-                }
+                verify_native_edit_style(style)?;
                 if class == "edit"
                     && native_pid == pid
                     && pid == window.pid
@@ -753,11 +744,74 @@ impl NativeUia {
         if pid != window.pid {
             Process::open(pid)?.app()?;
         }
-        Ok(TextAccess {
-            password,
-            native_edit_style,
-        })
+        Ok(native_edit_style)
     }
+}
+
+fn verify_password_property(flag: Result<Option<bool>, String>) -> Result<(), String> {
+    match flag? {
+        Some(false) => Ok(()),
+        Some(true) => Err(forbidden("密码控件不可访问")),
+        None => Err(stale("UIA 未返回有效的密码属性")),
+    }
+}
+
+fn verify_native_edit_style(style: i32) -> Result<(), String> {
+    if style & ES_PASSWORD != 0 {
+        return Err(forbidden("原生密码编辑框不可访问"));
+    }
+    if style == 0 {
+        return Err(stale("未能核对原生编辑框样式"));
+    }
+    Ok(())
+}
+
+fn name_anchored(role: UIA_CONTROLTYPE_ID) -> bool {
+    [
+        UIA_ButtonControlTypeId,
+        UIA_SplitButtonControlTypeId,
+        UIA_MenuItemControlTypeId,
+        UIA_HyperlinkControlTypeId,
+        UIA_ListItemControlTypeId,
+        UIA_TreeItemControlTypeId,
+    ]
+    .contains(&role)
+}
+
+fn current_name(element: &IUIAutomationElement) -> Result<BSTR, String> {
+    unsafe { element.CurrentName() }.map_err(|error| ui_error("读取控件名称", error))
+}
+
+fn element_bounds(element: &IUIAutomationElement) -> Result<[i32; 4], String> {
+    unsafe { element.CachedBoundingRectangle() }
+        .map(rect_bounds)
+        .map_err(|error| ui_error("获取控件边界", error))
+}
+
+fn editability(
+    element: &IUIAutomationElement,
+    role: &str,
+    edit_style: Option<i32>,
+    from_focused_element: bool,
+) -> Result<(bool, bool), String> {
+    let text_role = matches!(role, "Edit" | "Document");
+    let enabled = read_cached_bool(element, UIA_IsEnabledPropertyId)?
+        .unwrap_or_else(|| edit_style.is_some_and(|style| style & WS_DISABLED.0 as i32 == 0));
+    let focused =
+        read_cached_bool(element, UIA_HasKeyboardFocusPropertyId)?.unwrap_or(from_focused_element);
+    let has_text = property_flag(element, UIA_IsTextPatternAvailablePropertyId);
+    let editable = enabled
+        && match edit_style {
+            Some(style) => style & ES_READONLY == 0,
+            None => {
+                (property_flag(element, UIA_IsValuePatternAvailablePropertyId)
+                    && read_cached_bool(element, UIA_ValueIsReadOnlyPropertyId) == Ok(Some(false))
+                    && (focused || text_role || has_text))
+                    || property_flag(element, UIA_IsTextEditPatternAvailablePropertyId)
+                    || (has_text && (focused || text_role) && text_range_writable(element))
+            }
+        };
+    Ok((editable, focused))
 }
 
 struct Property(VARIANT);
@@ -931,14 +985,21 @@ fn role_name(role: UIA_CONTROLTYPE_ID) -> &'static str {
 }
 
 fn ui_error(operation: &str, error: Error) -> String {
-    if error.code() == E_ACCESSDENIED {
+    let code = error.code();
+    if code == E_ACCESSDENIED {
         forbidden(operation)
+    } else if code.0 as u32 == UIA_E_TIMEOUT
+        || code == RPC_E_TIMEOUT
+        || code == HRESULT::from_win32(ERROR_TIMEOUT.0)
+    {
+        unknown(format!("{operation}超时"))
     } else {
-        stale(&format!(
-            "{operation}失败（0x{:08x}）",
-            error.code().0 as u32
-        ))
+        stale(&format!("{operation}失败（0x{:08x}）", code.0 as u32))
     }
+}
+
+pub(crate) fn unknown(reason: impl AsRef<str>) -> String {
+    format!("unknown:{}", reason.as_ref())
 }
 
 fn stale(reason: &str) -> String {
@@ -980,26 +1041,24 @@ mod tests {
     }
 
     #[test]
-    fn missing_password_flag_needs_independent_native_edit_evidence() {
-        let child_style = WS_CHILD.0 as i32;
-        let multiline = child_style | ES_MULTILINE;
-        for (password, native_edit_style, expected) in [
-            (None, None, false),
-            (None, Some(child_style), false),
-            (None, Some(multiline | ES_PASSWORD), false),
-            (None, Some(multiline), true),
-            (Some(true), Some(multiline), false),
-            (Some(false), None, true),
-        ] {
-            assert_eq!(
-                TextAccess {
-                    password,
-                    native_edit_style
-                }
-                .can_read(),
-                expected
-            );
-        }
+    fn standard_false_needs_no_native_edit_proof_but_a_failed_query_is_not_false() {
+        assert!(verify_password_property(Ok(Some(false))).is_ok());
+        assert!(verify_password_property(Ok(None)).is_err());
+        let failure = stale("查询失败");
+        assert_eq!(verify_password_property(Err(failure.clone())), Err(failure));
+    }
+
+    #[test]
+    fn explicit_and_native_passwords_are_both_forbidden() {
+        let multiline = WS_CHILD.0 as i32 | ES_MULTILINE;
+        assert!(verify_native_edit_style(multiline).is_ok());
+        assert!(verify_password_property(Ok(Some(true)))
+            .unwrap_err()
+            .starts_with("hard_forbidden:"));
+        assert!(verify_password_property(Ok(Some(false)))
+            .and_then(|()| verify_native_edit_style(multiline | ES_PASSWORD))
+            .unwrap_err()
+            .starts_with("hard_forbidden:"));
     }
 
     #[test]

@@ -1,0 +1,279 @@
+use super::{catalog, Target, STALE};
+use aerodesk_protocol::{Evidence, StepExecutionOutcome};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, IsIconic, SetForegroundWindow, ShowWindowAsync, SW_RESTORE,
+};
+
+const SWITCH_TIMEOUT: Duration = Duration::from_millis(600);
+const POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+pub(super) enum FocusError {
+    Stopped,
+    Stale(String),
+    Forbidden(String),
+    None(&'static str),
+    Unknown {
+        reason: &'static str,
+        restored: bool,
+    },
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Progress {
+    restore_queued: bool,
+    pub(super) restored: bool,
+    switch_accepted: bool,
+}
+
+impl Progress {
+    pub(super) fn submitted(self) -> bool {
+        self.restore_queued || self.switch_accepted
+    }
+
+    fn stopped(self) -> FocusError {
+        if self.submitted() {
+            self.unknown("桌面控制中断；已请求切换或还原，不能确认最终前台")
+        } else {
+            FocusError::Stopped
+        }
+    }
+
+    fn unknown(self, reason: &'static str) -> FocusError {
+        FocusError::Unknown {
+            reason,
+            restored: self.restored,
+        }
+    }
+
+    fn no_switch(self, reason: &'static str) -> FocusError {
+        if self.submitted() {
+            self.unknown(reason)
+        } else {
+            FocusError::None(reason)
+        }
+    }
+}
+
+struct State {
+    iconic: bool,
+    foreground: bool,
+    responsive: bool,
+}
+
+fn sample(
+    target: &Target,
+    allowed: &impl Fn() -> bool,
+    progress: Progress,
+) -> Result<State, FocusError> {
+    if !allowed() {
+        return Err(progress.stopped());
+    }
+    let handle = target.handle();
+    let valid = target.same_instance();
+    let responsive = valid && target.responsive();
+    let iconic = valid && unsafe { IsIconic(handle) }.as_bool();
+    let foreground = valid && unsafe { GetForegroundWindow() } == handle;
+    if !allowed() {
+        return Err(progress.stopped());
+    }
+    if !valid {
+        return Err(if progress.submitted() {
+            progress.unknown("已请求切换或还原，但原窗口已消失或重建")
+        } else {
+            FocusError::Stale(STALE.into())
+        });
+    }
+    Ok(State {
+        iconic,
+        foreground,
+        responsive,
+    })
+}
+
+fn ready_to_act(
+    target: &Target,
+    allowed: &impl Fn() -> bool,
+    progress: Progress,
+) -> Result<(), FocusError> {
+    if !allowed() {
+        return Err(progress.stopped());
+    }
+    let verified = catalog::verify_hosted_app(target.handle(), &target.process);
+    let valid = target.same_instance();
+    if !allowed() {
+        return Err(progress.stopped());
+    }
+    if !valid {
+        return Err(if progress.submitted() {
+            progress.unknown("已请求还原，但窗口已消失或重建")
+        } else {
+            FocusError::Stale(STALE.into())
+        });
+    }
+    verified.map_err(|reason| {
+        if progress.submitted() {
+            progress.unknown("已请求还原，但窗口当前承载的应用无法核实或受保护")
+        } else {
+            FocusError::Forbidden(reason)
+        }
+    })
+}
+
+fn pause_poll(
+    deadline: Instant,
+    allowed: &impl Fn() -> bool,
+    progress: Progress,
+) -> Result<bool, FocusError> {
+    if !allowed() {
+        return Err(progress.stopped());
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Ok(false);
+    }
+    sleep(remaining.min(POLL_INTERVAL));
+    if !allowed() {
+        return Err(progress.stopped());
+    }
+    Ok(true)
+}
+
+pub(super) fn activate(
+    target: &Target,
+    allowed: &impl Fn() -> bool,
+) -> Result<Progress, FocusError> {
+    let mut progress = Progress::default();
+    let mut state = sample(target, allowed, progress)?;
+    if !state.responsive && !state.iconic {
+        return Err(FocusError::None("窗口无响应或被模态窗口占用，未切换"));
+    }
+    if state.foreground && !state.iconic {
+        return Ok(progress);
+    }
+    if state.iconic {
+        ready_to_act(target, allowed, progress)?;
+        progress.restore_queued = unsafe { ShowWindowAsync(target.handle(), SW_RESTORE) }.as_bool();
+        if !allowed() {
+            return Err(progress.stopped());
+        }
+        if !progress.restore_queued {
+            return Err(FocusError::None("Windows 未接受还原最小化窗口"));
+        }
+        let deadline = Instant::now() + SWITCH_TIMEOUT;
+        loop {
+            state = sample(target, allowed, progress)?;
+            if !state.iconic {
+                progress.restored = true;
+                break;
+            }
+            if !pause_poll(deadline, allowed, progress)? {
+                return Err(progress.unknown("已请求还原，但没有核实到窗口退出最小化"));
+            }
+        }
+    }
+    if !state.responsive {
+        return Err(progress.no_switch("窗口已还原，但无响应或被模态窗口占用，未切换"));
+    }
+    ready_to_act(target, allowed, progress)?;
+    if state.foreground {
+        return Ok(progress);
+    }
+    progress.switch_accepted = unsafe { SetForegroundWindow(target.handle()) }.as_bool();
+    if !allowed() {
+        return Err(progress.stopped());
+    }
+    let deadline = Instant::now() + SWITCH_TIMEOUT;
+    loop {
+        let state = sample(target, allowed, progress)?;
+        if state.foreground && !state.iconic && state.responsive {
+            return Ok(progress);
+        }
+        if !progress.switch_accepted {
+            return Err(progress.no_switch(if progress.restored {
+                "窗口已还原，但 Windows 未允许切到前台"
+            } else {
+                "Windows 未允许切到前台"
+            }));
+        }
+        if !pause_poll(deadline, allowed, progress)? {
+            return Err(progress.unknown("Windows 接受了切换请求，但没有核实到目标成为前台"));
+        }
+    }
+}
+
+fn step_error(error: FocusError) -> StepExecutionOutcome {
+    match error {
+        FocusError::Stopped => StepExecutionOutcome::UserTakeover {
+            verified_prefix_chars: None,
+        },
+        FocusError::Stale(reason) => StepExecutionOutcome::StaleRef { reason },
+        FocusError::Forbidden(reason) => StepExecutionOutcome::HardForbidden { reason },
+        FocusError::None(reason) => StepExecutionOutcome::FailedNoEffect {
+            reason: reason.into(),
+        },
+        FocusError::Unknown { reason, .. } => StepExecutionOutcome::UnknownInFlight {
+            reason: reason.into(),
+        },
+    }
+}
+
+pub(crate) fn focus(window_id: &str, allowed: impl Fn() -> bool) -> StepExecutionOutcome {
+    if !allowed() {
+        return step_error(FocusError::Stopped);
+    }
+    let target = catalog::lookup(window_id);
+    if !allowed() {
+        return step_error(FocusError::Stopped);
+    }
+    let target = match target {
+        Ok(target) => target,
+        Err(reason) if reason.starts_with("hard_forbidden:") => {
+            return step_error(FocusError::Forbidden(reason))
+        }
+        Err(reason) => return step_error(FocusError::Stale(reason)),
+    };
+    match activate(&target, &allowed) {
+        Ok(_) => StepExecutionOutcome::Confirmed {
+            evidence: Evidence {
+                check: Some("foreground_window".into()),
+                matched: Some(true),
+                verified_prefix_chars: None,
+                note: Some(target.window.window_id),
+            },
+        },
+        Err(error) => step_error(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restoring_then_refused_foreground_never_reports_no_effect() {
+        let progress = Progress {
+            restore_queued: true,
+            restored: true,
+            switch_accepted: false,
+        };
+        assert!(matches!(
+            progress.no_switch("被拒绝"),
+            FocusError::Unknown { restored: true, .. }
+        ));
+        assert!(matches!(
+            progress.stopped(),
+            FocusError::Unknown { restored: true, .. }
+        ));
+    }
+
+    #[test]
+    fn refusal_without_an_accepted_action_has_no_effect() {
+        assert!(matches!(
+            Progress::default().no_switch("被拒绝"),
+            FocusError::None(_)
+        ));
+        assert!(matches!(Progress::default().stopped(), FocusError::Stopped));
+    }
+}

@@ -5,7 +5,7 @@ use aerodesk_protocol::{GlowVisualState, ImagePayload};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) struct Control {
     pub epoch: Arc<AtomicU64>,
@@ -163,6 +163,29 @@ mod tests {
         assert!(notice.failed());
         assert!(!notice.detected());
     }
+
+    #[test]
+    fn picture_verification_never_opens_a_worker_for_missing_or_released_epochs() {
+        let pictures = Pictures::default();
+        let points = [[-12, 34]];
+        assert!(pictures
+            .matches_original(4, "original", &points)
+            .unwrap_err()
+            .contains("抓图线程不可用"));
+        pictures.forget_before(5);
+        assert!(pictures
+            .matches_original(4, "original", &points)
+            .unwrap_err()
+            .contains("本次控制已结束"));
+        assert!(pictures.worker.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn expired_picture_request_is_rejected_even_in_the_current_epoch() {
+        let valid_from = AtomicU64::new(12);
+        assert!(capture_interrupted(12, &valid_from, Some(Instant::now())).is_some());
+        assert!(capture_interrupted(12, &valid_from, None).is_none());
+    }
 }
 
 impl Drop for Active {
@@ -176,49 +199,119 @@ impl Drop for Active {
     }
 }
 
-struct Grab {
+const PICTURE_TIMEOUT: Duration = Duration::from_secs(3);
+const MATCH_TIMEOUT: Duration = Duration::from_millis(500);
+
+enum PictureQuery {
+    Image {
+        bounds: [i32; 4],
+        crop_id: Option<String>,
+    },
+    Match {
+        points: Vec<[i32; 2]>,
+        deadline: Instant,
+    },
+}
+
+impl PictureQuery {
+    fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Image { .. } => None,
+            Self::Match { deadline, .. } => Some(*deadline),
+        }
+    }
+}
+
+enum PictureReply {
+    Image(ImagePayload),
+    Match(bool),
+}
+
+struct PictureRequest {
     epoch: u64,
     snapshot: String,
-    bounds: [i32; 4],
-    answer: mpsc::SyncSender<Result<ImagePayload, String>>,
+    query: PictureQuery,
+    answer: mpsc::SyncSender<Result<PictureReply, String>>,
+}
+
+fn capture_interrupted(
+    epoch: u64,
+    valid_from: &AtomicU64,
+    deadline: Option<Instant>,
+) -> Option<&'static str> {
+    if epoch < valid_from.load(Ordering::Acquire) {
+        Some("本次控制已结束")
+    } else if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        Some("画面复核未能按时完成")
+    } else {
+        None
+    }
 }
 
 struct CaptureThread {
-    commands: Option<mpsc::SyncSender<Option<Grab>>>,
+    commands: Option<mpsc::SyncSender<Option<PictureRequest>>>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl CaptureThread {
     fn start(valid_from: Arc<AtomicU64>) -> Result<Self, String> {
-        let (commands, receiver) = mpsc::sync_channel::<Option<Grab>>(1);
+        let (commands, receiver) = mpsc::sync_channel::<Option<PictureRequest>>(1);
         let worker = thread::Builder::new()
             .name("desktop-image".into())
             .spawn(move || {
                 let mut capture = Capture::new();
                 let mut last_epoch = None;
                 loop {
-                    match receiver.recv_timeout(Duration::from_secs(30)) {
-                        Ok(Some(grab)) => {
-                            if grab.epoch < valid_from.load(Ordering::Acquire) {
+                    if capture.remaining().is_zero() {
+                        capture.reset();
+                        last_epoch = None;
+                    }
+                    match receiver.recv_timeout(capture.remaining()) {
+                        Ok(Some(request)) => {
+                            let deadline = request.query.deadline();
+                            if let Some(reason) =
+                                capture_interrupted(request.epoch, &valid_from, deadline)
+                            {
                                 capture.reset();
                                 last_epoch = None;
-                                let _ = grab.answer.send(Err("已交还桌面，取消抓图".into()));
+                                let _ = request.answer.send(Err(reason.into()));
                                 continue;
                             }
-                            if last_epoch != Some(grab.epoch) {
+                            if last_epoch != Some(request.epoch) {
                                 capture.reset();
-                                last_epoch = Some(grab.epoch);
+                                last_epoch = Some(request.epoch);
                             }
-                            let result = capture.grab(&grab.snapshot, grab.bounds);
-                            if grab.epoch < valid_from.load(Ordering::Acquire) {
+                            let result = match request.query {
+                                PictureQuery::Image { bounds, crop_id } => match crop_id {
+                                    Some(image_id) => {
+                                        capture.zoom(&request.snapshot, image_id, bounds)
+                                    }
+                                    None => capture.grab(&request.snapshot, bounds),
+                                }
+                                .map(PictureReply::Image),
+                                PictureQuery::Match { points, .. } => capture
+                                    .matches_original(&request.snapshot, &points)
+                                    .map(PictureReply::Match),
+                            };
+                            if let Some(reason) =
+                                capture_interrupted(request.epoch, &valid_from, deadline)
+                            {
                                 capture.reset();
                                 last_epoch = None;
-                                let _ = grab.answer.send(Err("已交还桌面，丢弃旧图".into()));
+                                let _ = request.answer.send(Err(reason.into()));
                             } else {
-                                let _ = grab.answer.send(result);
+                                let _ = request.answer.send(result);
                             }
                         }
-                        Ok(None) | Err(mpsc::RecvTimeoutError::Timeout) => {
+                        Ok(None) => {
+                            if last_epoch
+                                .is_some_and(|epoch| epoch < valid_from.load(Ordering::Acquire))
+                            {
+                                capture.reset();
+                                last_epoch = None;
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
                             capture.reset();
                             last_epoch = None;
                         }
@@ -264,18 +357,56 @@ impl Pictures {
         epoch: u64,
         snapshot: &str,
         bounds: [i32; 4],
+        crop_id: Option<String>,
     ) -> Result<ImagePayload, String> {
+        match self.request(epoch, snapshot, PictureQuery::Image { bounds, crop_id })? {
+            PictureReply::Image(image) => Ok(image),
+            PictureReply::Match(_) => Err("抓图线程未返回图像".into()),
+        }
+    }
+
+    pub fn matches_original(
+        &self,
+        epoch: u64,
+        snapshot: &str,
+        points: &[[i32; 2]],
+    ) -> Result<bool, String> {
+        if !matches!(points.len(), 1 | 2) {
+            return Err("stale_ref:复核需要一到两个物理点位".into());
+        }
+        let query = PictureQuery::Match {
+            points: points.to_vec(),
+            deadline: Instant::now() + MATCH_TIMEOUT,
+        };
+        match self.request(epoch, snapshot, query) {
+            Ok(PictureReply::Match(unchanged)) => Ok(unchanged),
+            Ok(PictureReply::Image(_)) => Err("stale_ref:抓图线程未返回复核结果".into()),
+            Err(reason) if reason.starts_with("stale_ref:") => Err(reason),
+            Err(reason) => Err(format!("stale_ref:{reason}")),
+        }
+    }
+
+    fn request(
+        &self,
+        epoch: u64,
+        snapshot: &str,
+        query: PictureQuery,
+    ) -> Result<PictureReply, String> {
+        let deadline = query.deadline();
         let (answer, reply) = mpsc::sync_channel(1);
         {
             let mut worker = self.worker.lock().map_err(|_| "抓图线程异常")?;
-            if epoch < self.valid_from.load(Ordering::Acquire) {
-                return Err("本次控制已结束".into());
+            if let Some(reason) = capture_interrupted(epoch, &self.valid_from, deadline) {
+                return Err(reason.into());
             }
             if worker
                 .as_ref()
                 .and_then(|task| task.worker.as_ref())
                 .is_none_or(JoinHandle::is_finished)
             {
+                if deadline.is_some() {
+                    return Err("抓图线程不可用".into());
+                }
                 *worker = Some(CaptureThread::start(self.valid_from.clone())?);
             }
             let channel = worker
@@ -283,16 +414,21 @@ impl Pictures {
                 .and_then(|task| task.commands.as_ref())
                 .ok_or("抓图线程不可用")?;
             channel
-                .try_send(Some(Grab {
+                .try_send(Some(PictureRequest {
                     epoch,
                     snapshot: snapshot.into(),
-                    bounds,
+                    query,
                     answer,
                 }))
                 .map_err(|_| "抓图繁忙或已中断")?;
         }
-        reply
-            .recv_timeout(Duration::from_secs(3))
-            .map_err(|_| "抓图未能按时完成")?
+        let wait = deadline.map_or(PICTURE_TIMEOUT, |deadline| {
+            deadline.saturating_duration_since(Instant::now())
+        });
+        let result = reply.recv_timeout(wait).map_err(|_| "抓图未能按时完成")?;
+        if let Some(reason) = capture_interrupted(epoch, &self.valid_from, deadline) {
+            return Err(reason.into());
+        }
+        result
     }
 }

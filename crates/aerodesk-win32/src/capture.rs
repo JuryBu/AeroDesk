@@ -35,6 +35,10 @@ use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 
+mod matching;
+mod zoom;
+
+pub(crate) const FRAME_LIFETIME: Duration = Duration::from_secs(30);
 const FIRST_FRAME_BUDGET: Duration = Duration::from_millis(750);
 const POINTER_RETRY_DELAY: Duration = Duration::from_millis(8);
 const MAX_PIXELS: u64 = 16 * 1024 * 1024;
@@ -46,6 +50,8 @@ const MAX_PNG_BYTES: u64 = ((MAX_JSONL_LINE_BYTES - 64 * 1024) / 4 * 3) as u64;
 pub struct Capture {
     frame: Option<Frame>,
     factory: Option<IDXGIFactory1>,
+    original: Option<(String, Instant)>,
+    baseline: Option<matching::Baseline>,
 }
 
 impl Capture {
@@ -54,11 +60,15 @@ impl Capture {
     }
 
     pub fn reset(&mut self) {
+        self.original = None;
+        self.baseline = None;
         self.frame = None;
         self.factory = None;
     }
 
     pub fn grab(&mut self, snapshot_id: &str, bounds: [i32; 4]) -> Result<ImagePayload, String> {
+        self.original = None;
+        self.baseline = None;
         let bounds = Rect::requested(bounds).map_err(|error| error.to_string())?;
         {
             let _dpi = PhysicalDpi::enter()?;
@@ -77,8 +87,14 @@ impl Capture {
         let frame = self.frame.as_mut().ok_or("没有可编码的桌面帧")?;
         let [width, height] = bounds.size();
         if frame.encoded.is_none() {
-            frame.encoded = Some(encode_png(width, height, &frame.pixels)?);
+            frame.encoded = Some(encode_png(
+                width,
+                height,
+                &frame.pixels,
+                width as usize * PIXEL_BYTES,
+            )?);
         }
+        self.original = Some((snapshot_id.into(), Instant::now()));
         Ok(ImagePayload {
             image_id: format!("{snapshot_id}:image"),
             mime_type: "image/png".into(),
@@ -104,11 +120,8 @@ impl Capture {
         let targets = outputs_for(self.factory.as_ref().unwrap(), bounds)?;
         let keep_frame = self.frame.as_ref().is_some_and(|frame| {
             frame.bounds == bounds
-                && frame
-                    .outputs
-                    .iter()
-                    .map(|output| output.key)
-                    .eq(targets.iter().map(|target| target.key))
+                && frame.same_outputs(&targets)
+                && frame.outputs.iter().all(|output| output.has_pixels)
         });
         if !keep_frame {
             self.frame = None;
@@ -149,6 +162,7 @@ impl Drop for PhysicalDpi {
 
 type GrabResult<T> = Result<T, GrabError>;
 
+#[derive(Debug)]
 enum GrabError {
     Windows(&'static str, WinError),
     Changed,
@@ -374,6 +388,13 @@ struct Frame {
 }
 
 impl Frame {
+    fn same_outputs(&self, targets: &[Target]) -> bool {
+        self.outputs
+            .iter()
+            .map(|output| output.key)
+            .eq(targets.iter().map(|target| target.key))
+    }
+
     fn open(bounds: Rect, targets: Vec<Target>) -> GrabResult<Self> {
         let [width, height] = bounds.size();
         let length = width as usize * height as usize * PIXEL_BYTES;
@@ -569,10 +590,28 @@ impl OutputCapture {
         stride: usize,
         started_at: Instant,
     ) -> GrabResult<bool> {
+        let copied = self
+            .read_update(self.has_pixels, started_at, |resource| {
+                let texture = self.desktop_texture(resource)?;
+                let mapped = self.map_tile(&texture, &self.tile)?;
+                self.tile.paint(canvas, stride, |row| mapped.row(row));
+                Ok(())
+            })?
+            .is_some();
+        self.has_pixels |= copied;
+        Ok(copied)
+    }
+
+    fn read_update<Value>(
+        &self,
+        has_baseline: bool,
+        started_at: Instant,
+        mut read: impl FnMut(&IDXGIResource) -> GrabResult<Value>,
+    ) -> GrabResult<Option<Value>> {
         loop {
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource = None;
-            let wait_ms = acquire_wait_ms(self.has_pixels, started_at.elapsed())
+            let wait_ms = acquire_wait_ms(has_baseline, started_at.elapsed())
                 .ok_or(GrabError::FirstFrameUnavailable)?;
             let acquired = match unsafe {
                 self.duplication
@@ -585,26 +624,22 @@ impl OutputCapture {
                 Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => None,
                 Err(error) => return Err(GrabError::Windows("AcquireNextFrame", error)),
             };
-            let action = frame_action(acquired.is_some().then_some(&info), self.has_pixels);
-            let copied = if action == FrameAction::Copy {
+            let action = frame_action(acquired.is_some().then_some(&info), has_baseline);
+            let update = if action == FrameAction::Copy {
                 resource
                     .as_ref()
                     .ok_or(GrabError::Invalid("DXGI 抓帧没有返回屏幕纹理"))
-                    .and_then(|resource| self.copy_pixels(resource, canvas, stride))
+                    .and_then(&mut read)
+                    .map(Some)
             } else {
-                Ok(())
+                Ok(None)
             };
             drop(resource);
             if let Some(acquired) = acquired {
                 acquired.release()?;
             }
-            copied?;
             match action {
-                FrameAction::Copy => {
-                    self.has_pixels = true;
-                    return Ok(true);
-                }
-                FrameAction::Reuse => return Ok(false),
+                FrameAction::Copy | FrameAction::Reuse => return update,
                 FrameAction::Retry => {
                     let remaining = FIRST_FRAME_BUDGET.saturating_sub(started_at.elapsed());
                     if remaining < POINTER_RETRY_DELAY + Duration::from_millis(1) {
@@ -617,12 +652,7 @@ impl OutputCapture {
         }
     }
 
-    fn copy_pixels(
-        &self,
-        resource: &IDXGIResource,
-        canvas: &mut [u8],
-        stride: usize,
-    ) -> GrabResult<()> {
+    fn desktop_texture(&self, resource: &IDXGIResource) -> GrabResult<ID3D11Texture2D> {
         let texture: ID3D11Texture2D = win("ID3D11Texture2D", resource.cast())?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { texture.GetDesc(&mut desc) };
@@ -632,6 +662,10 @@ impl OutputCapture {
         if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.SampleDesc.Count != 1 {
             return Err(GrabError::Invalid("DXGI 屏幕纹理不符合 BGRA 单采样格式"));
         }
+        Ok(texture)
+    }
+
+    fn map_tile(&self, texture: &ID3D11Texture2D, tile: &Tile) -> GrabResult<MappedTexture<'_>> {
         let context = &self.device.context;
         unsafe {
             context.CopySubresourceRegion(
@@ -640,14 +674,12 @@ impl OutputCapture {
                 0,
                 0,
                 0,
-                &texture,
+                texture,
                 0,
-                Some(&self.tile.source),
+                Some(&tile.source),
             );
         }
-        let mapped = MappedTexture::read(context, &self.staging, self.tile.size())?;
-        self.tile.paint(canvas, stride, |row| mapped.row(row));
-        Ok(())
+        MappedTexture::read(context, &self.staging, tile.size())
     }
 }
 
@@ -755,7 +787,7 @@ impl Drop for ComScope {
     }
 }
 
-fn encode_png(width: u32, height: u32, pixels: &[u8]) -> Result<String, String> {
+fn encode_png(width: u32, height: u32, pixels: &[u8], stride: usize) -> Result<String, String> {
     fn wic_error(error: WinError) -> String {
         format!("WIC PNG 编码失败：{error}")
     }
@@ -778,7 +810,21 @@ fn encode_png(width: u32, height: u32, pixels: &[u8]) -> Result<String, String> 
     if format != GUID_WICPixelFormat32bppBGRA {
         return Err("WIC PNG 编码器不接受 BGRA，不能保留像素与透明区".into());
     }
-    unsafe { frame.WritePixels(height, width * PIXEL_BYTES as u32, pixels) }.map_err(wic_error)?;
+    let row_bytes = width as usize * PIXEL_BYTES;
+    if row_bytes == stride {
+        let source = pixels
+            .get(..row_bytes * height as usize)
+            .ok_or("像素数据不足")?;
+        unsafe { frame.WritePixels(height, row_bytes as u32, source) }.map_err(wic_error)?;
+    } else {
+        for offset in 0..height as usize {
+            let start = offset * stride;
+            let row = pixels
+                .get(start..start + row_bytes)
+                .ok_or("原图缺少裁片像素")?;
+            unsafe { frame.WritePixels(1, row_bytes as u32, row) }.map_err(wic_error)?;
+        }
+    }
     unsafe { frame.Commit() }.map_err(wic_error)?;
     unsafe { encoder.Commit() }.map_err(wic_error)?;
     let mut length = 0;

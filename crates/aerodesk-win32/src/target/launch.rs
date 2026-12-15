@@ -1,0 +1,545 @@
+use super::activate::{activate, FocusError};
+use super::catalog::{self, ScanError};
+use super::process::{birth_time, image_path, standard_launcher, verify_access};
+use super::resolve::{self, Executable};
+use super::{thread_and_pid, Target};
+use aerodesk_protocol::{
+    ActionEffect, ActionPhase, ErrorCode, LaunchAppRequest, LaunchAppResult, NextHint,
+    WindowSummary,
+};
+use std::os::windows::io::AsRawHandle;
+use std::process::{Child, Command, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{ERROR_ELEVATION_REQUIRED, HANDLE, WAIT_TIMEOUT};
+use windows::Win32::System::Threading::WaitForSingleObject;
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic};
+
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+fn result(
+    epoch: u64,
+    phase: ActionPhase,
+    effect: ActionEffect,
+    code: ErrorCode,
+    next: NextHint,
+    message: impl Into<String>,
+) -> LaunchAppResult {
+    LaunchAppResult {
+        ok: false,
+        phase,
+        effect,
+        window: None,
+        reused: false,
+        control_epoch: Some(epoch),
+        code: Some(code),
+        message: Some(message.into()),
+        next: Some(next),
+        owner: None,
+    }
+}
+
+fn failed(
+    epoch: u64,
+    code: ErrorCode,
+    next: NextHint,
+    message: impl Into<String>,
+) -> LaunchAppResult {
+    result(
+        epoch,
+        ActionPhase::Failed,
+        ActionEffect::None,
+        code,
+        next,
+        message,
+    )
+}
+
+fn stopped(epoch: u64) -> LaunchAppResult {
+    result(
+        epoch,
+        ActionPhase::Cancelled,
+        ActionEffect::None,
+        ErrorCode::UserControl,
+        NextHint::ObserveAfterResume,
+        "桌面控制已撤销或连接已断开，未启动或切换应用",
+    )
+}
+
+fn unknown(epoch: u64, effect: ActionEffect, message: impl Into<String>) -> LaunchAppResult {
+    result(
+        epoch,
+        ActionPhase::Unknown,
+        effect,
+        ErrorCode::OutcomeUnknown,
+        NextHint::CheckOperationDiff,
+        message,
+    )
+}
+
+fn success(
+    epoch: u64,
+    window: WindowSummary,
+    reused: bool,
+    with_document: bool,
+) -> LaunchAppResult {
+    if !window.focused {
+        return unknown(
+            epoch,
+            ActionEffect::Partial,
+            "窗口已出现，但没有核实前台焦点，请检查原窗口",
+        );
+    }
+    LaunchAppResult {
+        ok: true,
+        phase: ActionPhase::Succeeded,
+        effect: ActionEffect::Confirmed,
+        window: Some(window),
+        reused,
+        control_epoch: Some(epoch),
+        code: None,
+        message: with_document.then(|| "已核实应用窗口，未核对文档内容".into()),
+        next: None,
+        owner: None,
+    }
+}
+
+fn launch_timeout(request: &LaunchAppRequest) -> Result<Duration, &'static str> {
+    if request.operation_id.trim().is_empty() {
+        return Err("operation_id 不能为空或只含空白");
+    }
+    let timeout = request.timeout_ms.unwrap_or(5_000);
+    if !(500..=30_000).contains(&timeout) {
+        return Err("timeout_ms 必须在 500 至 30000 之间");
+    }
+    Ok(Duration::from_millis(timeout))
+}
+
+fn activate_existing(target: &Target, epoch: u64, allowed: &impl Fn() -> bool) -> LaunchAppResult {
+    match activate(target, allowed) {
+        Ok(progress) => {
+            let fresh_window = if allowed() {
+                Target::from_handle(target.handle()).ok().filter(|fresh| {
+                    fresh.key == target.key && fresh.window.focused && fresh.current(false)
+                })
+            } else {
+                None
+            };
+            if !allowed() {
+                return if progress.submitted() {
+                    unknown(
+                        epoch,
+                        if progress.restored {
+                            ActionEffect::Partial
+                        } else {
+                            ActionEffect::Unverified
+                        },
+                        "已请求还原或切换现有窗口，随后控制中断；请查窗口现状",
+                    )
+                } else {
+                    stopped(epoch)
+                };
+            }
+            if let Some(fresh) = fresh_window {
+                success(epoch, fresh.window, true, false)
+            } else if progress.submitted() {
+                unknown(
+                    epoch,
+                    if progress.restored {
+                        ActionEffect::Partial
+                    } else {
+                        ActionEffect::Unverified
+                    },
+                    "已请求还原或切换现有窗口，但窗口在最后核验时已改变",
+                )
+            } else {
+                failed(
+                    epoch,
+                    ErrorCode::StaleRef,
+                    NextHint::Reobserve,
+                    "现有窗口已经改变",
+                )
+            }
+        }
+        Err(FocusError::Stopped) => stopped(epoch),
+        Err(FocusError::Stale(reason)) => {
+            failed(epoch, ErrorCode::StaleRef, NextHint::Reobserve, reason)
+        }
+        Err(FocusError::Forbidden(reason)) => failed(
+            epoch,
+            ErrorCode::HardForbidden,
+            NextHint::HandoffToUser,
+            reason,
+        ),
+        Err(FocusError::None(reason)) => failed(
+            epoch,
+            ErrorCode::InternalError,
+            NextHint::HandoffToUser,
+            reason,
+        ),
+        Err(FocusError::Unknown { reason, restored }) => unknown(
+            epoch,
+            if restored {
+                ActionEffect::Partial
+            } else {
+                ActionEffect::Unverified
+            },
+            reason,
+        ),
+    }
+}
+
+fn existing(
+    executable: &Executable,
+    epoch: u64,
+    allowed: &impl Fn() -> bool,
+) -> Option<LaunchAppResult> {
+    let targets = match catalog::scan(allowed, |_| true) {
+        Ok(targets) => targets,
+        Err(ScanError::Stopped) => return Some(stopped(epoch)),
+        Err(ScanError::Windows(message)) => {
+            return Some(failed(
+                epoch,
+                ErrorCode::InternalError,
+                NextHint::Reobserve,
+                message,
+            ));
+        }
+    };
+    let mut windows = Vec::new();
+    for target in targets {
+        if !allowed() {
+            return Some(stopped(epoch));
+        }
+        if resolve::same_image(&target.process.path, executable) {
+            windows.push(target);
+        }
+        if !allowed() {
+            return Some(stopped(epoch));
+        }
+    }
+    match windows.as_slice() {
+        [] => None,
+        [target] => Some(activate_existing(target, epoch, allowed)),
+        _ => Some(failed(
+            epoch,
+            ErrorCode::AmbiguousTarget,
+            NextHint::Disambiguate,
+            "同一程序有多个窗口，请列出窗口并按编号选择，未切换也未新开",
+        )),
+    }
+}
+
+fn wait_for_window(
+    child: &Child,
+    started: u64,
+    executable: &Executable,
+    timeout: Duration,
+    epoch: u64,
+    with_document: bool,
+    allowed: &impl Fn() -> bool,
+) -> LaunchAppResult {
+    let process = HANDLE(child.as_raw_handle());
+    let pid = child.id();
+    let deadline = Instant::now() + timeout;
+    let mut previous = None;
+    let interrupted = || {
+        unknown(
+            epoch,
+            ActionEffect::Partial,
+            "已启动进程，控制中断；没有继续等待或切换窗口",
+        )
+    };
+    loop {
+        if !allowed() {
+            return interrupted();
+        }
+        let process_alive = unsafe { WaitForSingleObject(process, 0) } == WAIT_TIMEOUT;
+        if !allowed() {
+            return interrupted();
+        }
+        if !process_alive {
+            return unknown(
+                epoch,
+                ActionEffect::Partial,
+                "启动进程已退出，无法确认是否把请求交给了别的窗口",
+            );
+        }
+        let targets = match catalog::scan(allowed, |handle| thread_and_pid(handle).1 == pid) {
+            Ok(targets) => targets,
+            Err(ScanError::Stopped) => return interrupted(),
+            Err(ScanError::Windows(message)) => {
+                return unknown(epoch, ActionEffect::Partial, message)
+            }
+        };
+        let mut ready = Vec::new();
+        for target in targets {
+            if !allowed() {
+                return interrupted();
+            }
+            if target.process.started == started
+                && resolve::same_image(&target.process.path, executable)
+                && target.same_instance()
+                && target.responsive()
+                && !unsafe { IsIconic(target.handle()) }.as_bool()
+            {
+                ready.push(target);
+            }
+            if !allowed() {
+                return interrupted();
+            }
+        }
+        if !allowed() {
+            return interrupted();
+        }
+        let ambiguous = ready.len() > 1;
+        if let [target] = ready.as_slice() {
+            if previous == Some(target.key)
+                && target.same_instance()
+                && !unsafe { IsIconic(target.handle()) }.as_bool()
+            {
+                if !allowed() {
+                    return interrupted();
+                }
+                if unsafe { GetForegroundWindow() } != target.handle()
+                    && activate(target, allowed).is_err()
+                {
+                    return unknown(
+                        epoch,
+                        ActionEffect::Partial,
+                        "窗口已经出现，但未能验证它切到前台，不再次启动",
+                    );
+                }
+                let refreshed = Target::from_handle(target.handle())
+                    .ok()
+                    .filter(|candidate| {
+                        candidate.key == target.key
+                            && candidate.responsive()
+                            && candidate.current(false)
+                    });
+                if !allowed() {
+                    return interrupted();
+                }
+                return match refreshed {
+                    Some(candidate) => success(epoch, candidate.window, false, with_document),
+                    None => unknown(
+                        epoch,
+                        ActionEffect::Partial,
+                        "窗口在最后核对时变化，不重复启动",
+                    ),
+                };
+            }
+            previous = Some(target.key);
+        } else {
+            previous = None;
+        }
+        if !allowed() {
+            return interrupted();
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return if ambiguous {
+                result(
+                    epoch,
+                    ActionPhase::Unknown,
+                    ActionEffect::Partial,
+                    ErrorCode::AmbiguousTarget,
+                    NextHint::Disambiguate,
+                    "进程已启动，但有多个可用窗口，无法确定目标窗口；不要重启应用",
+                )
+            } else {
+                unknown(
+                    epoch,
+                    ActionEffect::Partial,
+                    "进程已启动，但等待超时，没有核实到可用窗口",
+                )
+            };
+        }
+        sleep(remaining.min(POLL_INTERVAL));
+        if !allowed() {
+            return interrupted();
+        }
+    }
+}
+
+pub(crate) fn launch(
+    request: &LaunchAppRequest,
+    epoch: u64,
+    allowed: impl Fn() -> bool,
+) -> LaunchAppResult {
+    let timeout = match launch_timeout(request) {
+        Ok(timeout) => timeout,
+        Err(message) => {
+            return failed(
+                epoch,
+                ErrorCode::InvalidParams,
+                NextHint::FixRequest,
+                message,
+            )
+        }
+    };
+    if !allowed() {
+        return stopped(epoch);
+    }
+    let resolved = resolve::resolve(&request.app, request.document.as_deref(), &allowed);
+    if !allowed() {
+        return stopped(epoch);
+    }
+    let (executable, document) = match resolved {
+        Ok(resolved) => resolved,
+        Err(error) => return failed(epoch, error.code, error.next, error.message),
+    };
+    if request.reuse_existing && document.is_none() {
+        if let Some(result) = existing(&executable, epoch, &allowed) {
+            return result;
+        }
+    }
+    if !allowed() {
+        return stopped(epoch);
+    }
+    let standard = standard_launcher();
+    if !allowed() {
+        return stopped(epoch);
+    }
+    if !standard {
+        return failed(
+            epoch,
+            ErrorCode::HardForbidden,
+            NextHint::HandoffToUser,
+            "不能由提权或身份不明的守护进程启动应用",
+        );
+    }
+    let mut command = Command::new(&executable.path);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(directory) = executable.path.parent() {
+        command.current_dir(directory);
+    }
+    if let Some(path) = &document {
+        command.arg(path);
+    }
+    if !allowed() {
+        return stopped(epoch);
+    }
+    let child = command.spawn();
+    let still_allowed = allowed();
+    let child = match child {
+        Ok(child) if still_allowed => child,
+        Ok(_) => {
+            return unknown(
+                epoch,
+                ActionEffect::Partial,
+                "进程已启动，但随后桌面控制中断",
+            )
+        }
+        Err(_) if !still_allowed => return stopped(epoch),
+        Err(error) if error.raw_os_error() == Some(ERROR_ELEVATION_REQUIRED.0 as i32) => {
+            return failed(
+                epoch,
+                ErrorCode::HardForbidden,
+                NextHint::HandoffToUser,
+                "Windows 要求以管理员身份启动，未代开",
+            )
+        }
+        Err(error) => {
+            return failed(
+                epoch,
+                ErrorCode::InternalError,
+                NextHint::FixRequest,
+                format!("Windows 未启动进程：{error}"),
+            )
+        }
+    };
+    let process = HANDLE(child.as_raw_handle());
+    let verified = verify_access(process).is_ok()
+        && image_path(process).is_ok_and(|path| resolve::same_image(&path, &executable));
+    let started = birth_time(process);
+    if !allowed() {
+        return unknown(
+            epoch,
+            ActionEffect::Partial,
+            "进程已启动，但核实进程时桌面控制中断",
+        );
+    }
+    if !verified {
+        return unknown(
+            epoch,
+            ActionEffect::Partial,
+            "进程已启动，未能核实其实际映像路径或完整性，不继续操作",
+        );
+    }
+    let Ok(started) = started else {
+        return unknown(
+            epoch,
+            ActionEffect::Partial,
+            "进程已启动，但未能核实进程创建时间",
+        );
+    };
+    wait_for_window(
+        &child,
+        started,
+        &executable,
+        timeout,
+        epoch,
+        document.is_some(),
+        &allowed,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(operation_id: &str, timeout_ms: Option<u64>) -> LaunchAppRequest {
+        LaunchAppRequest {
+            operation_id: operation_id.into(),
+            app: "notepad.exe".into(),
+            document: None,
+            reuse_existing: true,
+            timeout_ms,
+            scope: None,
+        }
+    }
+
+    #[test]
+    fn requires_nonempty_operation_id_and_bounded_wait() {
+        assert!(launch_timeout(&request("", None)).is_err());
+        assert!(launch_timeout(&request(" \t", None)).is_err());
+        assert!(launch_timeout(&request("start-1", Some(499))).is_err());
+        assert!(launch_timeout(&request("start-1", Some(30_001))).is_err());
+        assert_eq!(
+            launch_timeout(&request("start-1", None)).unwrap(),
+            Duration::from_secs(5)
+        );
+    }
+
+    #[test]
+    fn a_new_window_still_in_the_background_is_not_a_successful_launch() {
+        let window = WindowSummary {
+            window_id: "w1".into(),
+            hwnd: 1,
+            pid: 3,
+            app: "test.exe".into(),
+            title: "测试".into(),
+            focused: false,
+            bounds: [0, 0, 256, 256],
+        };
+        let result = success(7, window, false, false);
+        assert!(!result.ok);
+        assert_eq!(result.phase, ActionPhase::Unknown);
+        assert_eq!(result.effect, ActionEffect::Partial);
+    }
+
+    #[test]
+    fn launched_without_a_verified_window_keeps_partial_effect() {
+        let receipt = unknown(7, ActionEffect::Partial, "进程已启动，但窗口未就绪");
+        assert!(!receipt.ok);
+        assert_eq!(receipt.phase, ActionPhase::Unknown);
+        assert_eq!(receipt.effect, ActionEffect::Partial);
+        assert_eq!(receipt.code, Some(ErrorCode::OutcomeUnknown));
+        assert_eq!(receipt.control_epoch, Some(7));
+        assert!(receipt.window.is_none());
+    }
+}

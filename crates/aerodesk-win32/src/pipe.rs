@@ -1,7 +1,7 @@
 use crate::identity::{owned, raw, session_id, UserAcl};
 use aerodesk_protocol::{
-    pipe_name_for_session, DisconnectSignal, PipeClientFactory, PipeConnection, PipeError,
-    MAX_JSONL_LINE_BYTES,
+    pipe_name_for_session, AuthorizationScope, DisconnectSignal, PipeClientFactory, PipeConnection,
+    PipeError, MAX_JSONL_LINE_BYTES,
 };
 use std::os::windows::io::OwnedHandle;
 use std::sync::{Arc, OnceLock};
@@ -16,6 +16,57 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+
+#[derive(serde::Deserialize)]
+struct FocusRequest<'line> {
+    method: &'line str,
+    #[serde(borrow)]
+    params: FocusParams<'line>,
+}
+
+#[derive(serde::Deserialize)]
+struct FocusParams<'line> {
+    scope: Option<AuthorizationScope>,
+    operation_id: Option<&'line str>,
+    #[serde(default, borrow)]
+    steps: Vec<FocusStep<'line>>,
+}
+
+#[derive(serde::Deserialize)]
+struct FocusStep<'line> {
+    action: &'line str,
+}
+
+fn requests_foreground(body: &str) -> bool {
+    let Ok(request) = serde_json::from_str::<FocusRequest<'_>>(body) else {
+        return false;
+    };
+    if request
+        .params
+        .operation_id
+        .is_none_or(|id| id.trim().is_empty())
+        || matches!(
+            request.params.scope,
+            Some(
+                AuthorizationScope::ReadOnly
+                    | AuthorizationScope::Restricted {
+                        allow_write: false,
+                        ..
+                    }
+            )
+        )
+    {
+        return false;
+    }
+    request.method == "desktop_launch_app"
+        || (request.method == "desktop_act_batch"
+            && request
+                .params
+                .steps
+                .iter()
+                .any(|step| step.action == "focus"))
+}
 
 type PipeResult<T> = Result<T, PipeError>;
 
@@ -248,6 +299,7 @@ pub struct WinConnection {
     watching: OnceLock<JoinHandle<()>>,
     buffer: Vec<u8>,
     pid: u32,
+    client: bool,
     peer: Option<Peer>,
 }
 
@@ -319,6 +371,7 @@ impl WinConnection {
             watching: OnceLock::new(),
             buffer: Vec::new(),
             pid,
+            client: !server && pid != std::process::id() && pid != 0 && pid != u32::MAX,
             peer,
         })
     }
@@ -380,6 +433,14 @@ impl PipeConnection for WinConnection {
         let body = body.strip_suffix('\r').unwrap_or(body);
         if body.is_empty() || body.contains(['\r', '\n']) || body.len() >= MAX_JSONL_LINE_BYTES {
             return Err(PipeError::Io("需要一条长度合规的消息".into()));
+        }
+        if self.client && !self.signal.is_triggered() && requests_foreground(body) {
+            let mut current = 0;
+            if unsafe { GetNamedPipeServerProcessId(raw(self.pipe()?), &mut current) }.is_ok()
+                && current == self.pid
+            {
+                let _ = unsafe { AllowSetForegroundWindow(current) };
+            }
         }
         let mut data = body.as_bytes().to_vec();
         data.push(b'\n');
@@ -452,6 +513,24 @@ impl Drop for WinConnection {
 mod tests {
     use super::*;
     const WAIT: Duration = Duration::from_secs(3);
+
+    #[test]
+    fn only_explicit_switch_or_launch_requests_can_offer_foreground_permission() {
+        let mut frame = serde_json::json!({"method":"desktop_act_batch","params":{"operation_id":"item-1","steps":[{"action":"focus","window_id":"w1"}]}});
+        assert!(requests_foreground(&frame.to_string()));
+        frame["params"]["steps"][0]["action"] = "click".into();
+        assert!(!requests_foreground(&frame.to_string()));
+        frame["method"] = "desktop_launch_app".into();
+        assert!(requests_foreground(&frame.to_string()));
+        frame["params"]["scope"] = serde_json::json!({"mode":"read_only"});
+        assert!(!requests_foreground(&frame.to_string()));
+        assert!(!requests_foreground(
+            r#"{"method":"desktop_status","params":{}}"#
+        ));
+        assert!(!requests_foreground(
+            r#"{"method":"desktop_launch_app","params":{"app":"demo"}}"#
+        ));
+    }
 
     #[test]
     fn access_denied_is_not_offline() {

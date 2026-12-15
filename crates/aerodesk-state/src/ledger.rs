@@ -4,8 +4,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use aerodesk_protocol::{
-    ActBatchResult, ActionEffect, ActionPhase, CallerCard, ErrorCode, Evidence, NextHint,
-    OperationRecordSummary,
+    ActBatchResult, ActionEffect, ActionPhase, CallerCard, ConfirmationPrompt, ErrorCode, Evidence,
+    NextHint, OperationRecordSummary,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,12 @@ pub struct StoredOperation {
     pub next: Option<NextHint>,
     pub message: Option<String>,
     pub execution_attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<ConfirmationPrompt>,
+    /// True when the daemon explicitly finished this batch in `Submitted / Unverified`
+    /// (clean submission without target proof) rather than crashing mid-flight.
+    #[serde(default)]
+    pub submitted_stopped: bool,
     pub updated_at_utc: String,
 }
 
@@ -48,10 +54,14 @@ impl StoredOperation {
             message: self.message.clone(),
             owner: None,
             execution_attempts: Some(self.execution_attempts),
+            confirmation: self.confirmation.clone(),
         }
     }
 
     pub fn is_unresolved(&self) -> bool {
+        if self.code == Some(ErrorCode::ConfirmationRequired) || self.submitted_stopped {
+            return false;
+        }
         matches!(
             self.phase,
             ActionPhase::Prepared | ActionPhase::Submitted | ActionPhase::Unknown
@@ -108,8 +118,9 @@ impl OperationLedger {
                 Ok(raw) => match serde_json::from_str::<PersistedLedgerFile>(&raw) {
                     Ok(parsed) => {
                         for (k, mut rec) in parsed.records {
-                            if rec.phase == ActionPhase::Submitted
-                                || rec.phase == ActionPhase::Prepared
+                            if (rec.phase == ActionPhase::Submitted && !rec.submitted_stopped)
+                                || (rec.phase == ActionPhase::Prepared
+                                    && rec.code != Some(ErrorCode::ConfirmationRequired))
                             {
                                 rec.phase = ActionPhase::Unknown;
                                 rec.effect = ActionEffect::Unverified;
@@ -191,6 +202,7 @@ impl OperationLedger {
                 ),
                 owner: None,
                 execution_attempts: Some(existing.execution_attempts),
+                confirmation: None,
             }));
         }
 
@@ -241,12 +253,54 @@ impl OperationLedger {
             next: None,
             message: None,
             execution_attempts: 1,
+            confirmation: None,
+            submitted_stopped: false,
             updated_at_utc: Utc::now().to_rfc3339(),
         };
         self.records.insert(key, record);
         self.evict_excess_terminal_records();
         self.flush()?;
         Ok(BeginOperationOutcome::ProceedNew)
+    }
+
+    /// Records a pre-execution confirmation stop (`execution_attempts = 0`) so callers can
+    /// query the server-bound `ConfirmationPrompt` via `desktop_status(operation_id)` without
+    /// consuming an execution attempt or allowing parameter tampering under the same operation_id.
+    pub fn record_confirmation_stop(
+        &mut self,
+        caller: &CallerCard,
+        operation_id: &str,
+        request_fingerprint: &str,
+        target_hint: Option<String>,
+        result: &ActBatchResult,
+    ) -> Result<(), String> {
+        if let Some(err) = &self.load_error {
+            return Err(format!(
+                "refusing to record confirmation against unreadable/corrupt ledger: {err}"
+            ));
+        }
+        let key = Self::composite_key(caller, operation_id);
+        let record = StoredOperation {
+            caller_key: caller.identity_key(),
+            operation_id: operation_id.to_string(),
+            request_fingerprint: request_fingerprint.to_string(),
+            target_hint,
+            phase: result.phase,
+            effect: result.effect,
+            completed: result.completed,
+            stopped_at: result.stopped_at,
+            code: result.code,
+            evidence: result.evidence.clone(),
+            next: result.next,
+            message: result.message.clone(),
+            execution_attempts: result.execution_attempts.unwrap_or(0),
+            confirmation: result.confirmation.clone(),
+            submitted_stopped: false,
+            updated_at_utc: Utc::now().to_rfc3339(),
+        };
+        self.records.insert(key, record);
+        self.evict_excess_terminal_records();
+        self.flush()
     }
 
     /// Updates a previously registered operation with verified outcome and persists immediately.
@@ -265,6 +319,9 @@ impl OperationLedger {
             rec.evidence = result.evidence.clone();
             rec.next = result.next;
             rec.message = result.message.clone();
+            rec.confirmation = result.confirmation.clone();
+            rec.submitted_stopped =
+                result.phase == ActionPhase::Submitted && result.effect == ActionEffect::Unverified;
             rec.updated_at_utc = Utc::now().to_rfc3339();
             self.flush()?;
         }
@@ -452,6 +509,7 @@ mod tests {
             message: None,
             owner: None,
             execution_attempts: Some(1),
+            confirmation: None,
         };
         ledger.record_outcome(&caller_a, &done).unwrap();
 
@@ -500,6 +558,7 @@ mod tests {
                         message: None,
                         owner: None,
                         execution_attempts: Some(1),
+                        confirmation: None,
                     },
                 )
                 .unwrap();

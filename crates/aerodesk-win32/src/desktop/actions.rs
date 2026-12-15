@@ -1,0 +1,344 @@
+mod physical;
+
+#[cfg(test)]
+mod tests;
+
+use super::*;
+use crate::target;
+use aerodesk_protocol::MouseButton;
+
+const CONTROL_BUDGET: Duration = Duration::from_millis(900);
+
+fn reject(reason: String) -> ResultStep {
+    if reason.starts_with("hard_forbidden:") {
+        ResultStep::HardForbidden { reason }
+    } else if reason.starts_with("stale_ref:") {
+        ResultStep::StaleRef { reason }
+    } else if reason.starts_with("unknown:") {
+        ResultStep::UnknownInFlight { reason }
+    } else if reason.starts_with("precondition_failed:") {
+        ResultStep::PreconditionFailed {
+            actual_preview: reason,
+        }
+    } else if reason.starts_with("unsupported:") {
+        ResultStep::Unsupported { reason }
+    } else {
+        ResultStep::FailedNoEffect { reason }
+    }
+}
+
+fn stale() -> ResultStep {
+    ResultStep::StaleRef {
+        reason: "请重新观察后再操作，原目标或控制已改变".into(),
+    }
+}
+
+fn uncertain() -> ResultStep {
+    ResultStep::UnknownInFlight {
+        reason: "操作可能已经发生，未能核实结果。请查原操作号和目标，不重复操作".into(),
+    }
+}
+
+fn submitted(check: &str) -> ResultStep {
+    ResultStep::SubmittedUnverified {
+        evidence: Evidence {
+            check: Some(check.into()),
+            ..Evidence::default()
+        },
+        reason: "动作已交给目标，但还没核实目标结果，请先观察，不重复执行".into(),
+    }
+}
+
+fn handed_off_before_input() -> ResultStep {
+    ResultStep::UserTakeover {
+        verified_prefix_chars: Some(0),
+    }
+}
+
+fn stopped(handoff: &Handoff) -> ResultStep {
+    if handoff.detected() {
+        ResultStep::UserTakeover {
+            verified_prefix_chars: None,
+        }
+    } else {
+        uncertain()
+    }
+}
+
+fn evidence(check: &str) -> Evidence {
+    Evidence {
+        check: Some(check.into()),
+        matched: Some(true),
+        note: None,
+        verified_prefix_chars: None,
+    }
+}
+
+fn element_condition(condition: &ExpectCondition) -> bool {
+    condition.element_selected.is_some()
+        || condition.value_contains.is_some()
+        || condition.value_equals.is_some()
+}
+
+fn valid_focus(expect: Option<&ExpectCondition>, window_id: &str) -> bool {
+    expect.is_none_or(|condition| {
+        !element_condition(condition)
+            && condition
+                .window_focused
+                .as_deref()
+                .is_none_or(|name| name == window_id)
+    })
+}
+
+fn window_matches(expected: Option<&str>) -> bool {
+    expected
+        .is_none_or(|name| Target::foreground().is_ok_and(|target| target.window.window_id == name))
+}
+
+struct ControlAction<'step> {
+    reference: &'step ElementRef,
+    action: &'static str,
+    value: Option<&'step str>,
+    before: Option<&'step BeforeCondition>,
+    expect: Option<&'step ExpectCondition>,
+}
+
+fn as_control(step: &Step) -> Result<Option<ControlAction<'_>>, ResultStep> {
+    let (reference, action, value, before, expect) = match step {
+        Step::Invoke {
+            target,
+            before,
+            expect,
+        } => (target, "invoke", None, before, expect),
+        Step::SetValue {
+            target,
+            value,
+            before,
+            expect,
+        } => (target, "set_value", Some(value.as_str()), before, expect),
+        Step::Select {
+            target,
+            before,
+            expect,
+        } => (target, "select", None, before, expect),
+        Step::Click {
+            target: ResolvedTarget::Element(reference),
+            prefer_control: true,
+            button: MouseButton::Left,
+            count: 1,
+            before,
+            expect,
+        } => (reference, "invoke", None, before, expect),
+        Step::Click {
+            prefer_control: true,
+            ..
+        } => {
+            return Err(ResultStep::Unsupported {
+                reason: "控件操作只支持控件引用和单次主键调用，不转换为鼠标操作".into(),
+            })
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(ControlAction {
+        reference,
+        action,
+        value,
+        before: before.as_ref(),
+        expect: expect.as_ref(),
+    }))
+}
+
+fn perform_control(
+    reader: &mut impl Accessibility,
+    action: ControlAction<'_>,
+    ready: impl Fn() -> bool,
+) -> ResultStep {
+    if !window_matches(
+        action
+            .before
+            .and_then(|condition| condition.window_focused.as_deref()),
+    ) {
+        return ResultStep::PreconditionFailed {
+            actual_preview: "前台窗口不符合预期".into(),
+        };
+    }
+    if !ready() {
+        return stale();
+    }
+    let focus_change = action
+        .expect
+        .and_then(|condition| condition.window_focused.as_deref())
+        .filter(|window| !window_matches(Some(window)));
+    let result = reader.control(
+        action.reference,
+        (action.action, action.value),
+        action.before,
+        action.expect,
+        CONTROL_BUDGET,
+        &ready,
+    );
+    match result {
+        Ok(submission) if submission.check.as_deref() == Some("uia_invoke_submitted") => {
+            if let Some(window) = focus_change {
+                let deadline = Instant::now() + Duration::from_millis(600);
+                while ready() && Instant::now() < deadline {
+                    if window_matches(Some(window)) {
+                        return ResultStep::Confirmed {
+                            evidence: evidence("window_focused"),
+                        };
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            if action.expect.is_none_or(|condition| {
+                !element_condition(condition) && condition.window_focused.is_none()
+            }) {
+                submitted("uia_invoke_submitted")
+            } else {
+                uncertain()
+            }
+        }
+        Ok(evidence)
+            if evidence.matched == Some(true)
+                && window_matches(
+                    action
+                        .expect
+                        .and_then(|condition| condition.window_focused.as_deref()),
+                ) =>
+        {
+            ResultStep::Confirmed { evidence }
+        }
+        Err(reason)
+            if [
+                "unsupported:",
+                "hard_forbidden:",
+                "stale_ref:",
+                "precondition_failed:",
+            ]
+            .iter()
+            .any(|prefix| reason.starts_with(prefix)) =>
+        {
+            reject(reason)
+        }
+        _ => uncertain(),
+    }
+}
+
+impl<Reader: Accessibility> WindowsDesktop<Reader> {
+    pub(super) fn perform(
+        &self,
+        step: &Step,
+        epoch: u64,
+        disconnect: &DisconnectSignal,
+    ) -> ResultStep {
+        if !self.current(epoch) || disconnect.is_triggered() {
+            return stale();
+        }
+        if let Step::TypeText {
+            target,
+            text,
+            before,
+            expect,
+        } = step
+        {
+            let ResolvedTarget::Element(reference) = target else {
+                return ResultStep::Unsupported {
+                    reason: "输入文字请使用已核焦的编辑框引用".into(),
+                };
+            };
+            let outcome = self.execute_type_text(
+                reference,
+                text,
+                before.as_ref(),
+                expect.as_ref(),
+                epoch,
+                disconnect,
+            );
+            return ResultStep::from_type_text(
+                outcome,
+                expect
+                    .as_ref()
+                    .is_some_and(|condition| condition.value_equals.is_some()),
+            );
+        }
+        let Ok(mut work) = self.work.try_lock() else {
+            return ResultStep::FailedNoEffect {
+                reason: "已有桌面动作正在执行".into(),
+            };
+        };
+        let inspected = work.inspected.take();
+        let current = match self.facts(&mut work, step) {
+            Ok(current) => current,
+            Err(reason) => return reject(reason),
+        };
+        if current.info.context.is_live_payment_action {
+            return ResultStep::HardForbidden {
+                reason: "实际付款或转账交给本人操作".into(),
+            };
+        }
+        if inspected.as_ref() != Some(&current) {
+            return stale();
+        }
+        let (cancel, handoff) = match self.activate(epoch) {
+            Ok(signals) => signals,
+            Err(reason) if reason.starts_with("user_control:") => return handed_off_before_input(),
+            Err(reason) => return reject(reason),
+        };
+        let active =
+            || !cancel.load(Ordering::Acquire) && self.current(epoch) && !disconnect.is_triggered();
+        if !active() {
+            return if handoff.detected() {
+                handed_off_before_input()
+            } else {
+                stale()
+            };
+        }
+        if let Step::Focus { window_id, expect } = step {
+            if !valid_focus(expect.as_ref(), window_id) {
+                return ResultStep::FailedNoEffect {
+                    reason: "切窗只能验证指定窗口已经位于前台".into(),
+                };
+            }
+            work.snapshot = None;
+            let result = target::focus(window_id, active);
+            return if active() { result } else { stopped(&handoff) };
+        }
+        let Work {
+            snapshot, reader, ..
+        } = &mut *work;
+        let Some(known) = snapshot.as_mut().filter(|known| known.epoch == epoch) else {
+            return stale();
+        };
+        if !known.target.current(false) {
+            return stale();
+        }
+        let outcome = match as_control(step) {
+            Ok(Some(control)) => perform_control(reader, control, active),
+            Err(failure) => failure,
+            Ok(None) => physical::perform(
+                reader,
+                known,
+                step,
+                &cancel,
+                active,
+                &current,
+                &self.pictures,
+            ),
+        };
+        if !active() {
+            if handoff.detected()
+                && matches!(
+                    outcome,
+                    ResultStep::StaleRef { .. }
+                        | ResultStep::PreconditionFailed { .. }
+                        | ResultStep::FailedNoEffect { .. }
+                        | ResultStep::Unsupported { .. }
+                )
+            {
+                return handed_off_before_input();
+            }
+            return stopped(&handoff);
+        }
+        outcome
+    }
+}

@@ -60,18 +60,79 @@ pub struct PublicOwnerSummary {
     pub since_utc: Option<String>,
 }
 
+/// Categories of irreversible or outward-facing critical actions that require confirmation
+/// ONLY when not already covered by the task's authorized scope/grants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CriticalActionKind {
+    SendMessage,
+    PermanentDelete,
+    ExternalUpload,
+    IrreversibleSubmit,
+}
+
+/// Lightweight task-level pre-authorization entry (no per-agent secrets or key ceremonies).
+/// When the user already authorized a critical action in chat or Winter (e.g., sending messages
+/// to a named recipient), repeated matching executions proceed with ZERO extra popups.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AuthorizedCriticalGrant {
+    pub action_kind: CriticalActionKind,
+    /// Optional recipient/target name (case-insensitive trimmed match). `None` allows any target for this kind in the task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient_or_target: Option<String>,
+    /// Optional application basename/label restriction (case-insensitive trimmed match).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+}
+
+impl AuthorizedCriticalGrant {
+    pub fn matches(
+        &self,
+        kind: CriticalActionKind,
+        recipient_or_target: Option<&str>,
+        app: Option<&str>,
+    ) -> bool {
+        if self.action_kind != kind {
+            return false;
+        }
+        if let Some(allowed_target) = self.recipient_or_target.as_deref() {
+            let expected = allowed_target.trim().to_ascii_lowercase();
+            let actual = recipient_or_target
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            if expected.is_empty() || actual != expected {
+                return false;
+            }
+        }
+        if let Some(allowed_app) = self.app.as_deref() {
+            let expected = crate::constants::normalize_executable_name(allowed_app);
+            let actual = app
+                .map(crate::constants::normalize_executable_name)
+                .unwrap_or_default();
+            if expected.is_empty() || actual != expected {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 /// Authorization scope attached to a task/session.
 /// Default for direct local personal use is full-desktop blacklist mode (no whitelist friction).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum AuthorizationScope {
     /// Default local personal mode: everything allowed except minimal hard-forbidden safety boundaries.
-    /// When the user already authorized the action in chat or Winter, no second confirmation popup is raised.
+    /// When the user already authorized critical actions in chat or Winter, matching entries in
+    /// `allowed_critical_actions` execute with zero secondary confirmation popups.
     FullDesktopBlacklist {
         #[serde(default)]
         owner_preauthorized: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allowed_critical_actions: Vec<AuthorizedCriticalGrant>,
     },
     /// Read-only observation only (e.g. authorized read-only chat viewing).
+    /// Blocks all writes and app launches across every path and fallback.
     ReadOnly,
     /// Narrowed scope explicitly supplied by a host/caller (can only restrict, never widen hard bans).
     Restricted {
@@ -79,13 +140,54 @@ pub enum AuthorizationScope {
         allow_write: bool,
         #[serde(default)]
         owner_preauthorized: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allowed_apps: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allowed_critical_actions: Vec<AuthorizedCriticalGrant>,
     },
+}
+
+impl AuthorizationScope {
+    pub fn full_desktop_with_grants(grants: Vec<AuthorizedCriticalGrant>) -> Self {
+        Self::FullDesktopBlacklist {
+            owner_preauthorized: true,
+            allowed_critical_actions: grants,
+        }
+    }
+
+    pub fn allows_critical_action(
+        &self,
+        kind: CriticalActionKind,
+        recipient_or_target: Option<&str>,
+        app: Option<&str>,
+    ) -> bool {
+        match self {
+            Self::ReadOnly => false,
+            Self::FullDesktopBlacklist {
+                allowed_critical_actions,
+                ..
+            } => allowed_critical_actions
+                .iter()
+                .any(|g| g.matches(kind, recipient_or_target, app)),
+            Self::Restricted {
+                allow_write: true,
+                allowed_critical_actions,
+                ..
+            } => allowed_critical_actions
+                .iter()
+                .any(|g| g.matches(kind, recipient_or_target, app)),
+            Self::Restricted {
+                allow_write: false, ..
+            } => false,
+        }
+    }
 }
 
 impl Default for AuthorizationScope {
     fn default() -> Self {
         Self::FullDesktopBlacklist {
             owner_preauthorized: true,
+            allowed_critical_actions: Vec::new(),
         }
     }
 }

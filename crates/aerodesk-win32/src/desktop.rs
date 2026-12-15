@@ -1,10 +1,17 @@
+mod actions;
+mod intent;
+mod views;
+
 use crate::input;
 use crate::session::{Active, Control, Handoff, Pictures};
 use crate::target::Target;
 use aerodesk_protocol::{
     BeforeCondition, DesktopBackend, DetailLevel, DisconnectSignal, ElementRef, ErrorCode,
-    ExpectCondition, GlowVisualState, NextHint, ObserveRequest, ObserveResult, ObserveView,
-    OperationTarget, TypeTextExecutionOutcome as Outcome, UiElementSummary, WindowSummary,
+    Evidence, ExpectCondition, GlowVisualState, LaunchAppRequest, LaunchAppResult, NextHint,
+    ObserveRequest, ObserveResult, ObserveView, OperationTarget, ResolvedActStep as Step,
+    ResolvedTarget, StepExecutionOutcome as ResultStep, StepTargetInfo,
+    TypeTextExecutionOutcome as Outcome, UiElementSummary, WindowSummary, WindowsRequest,
+    WindowsResult, ZoomRequest, ZoomResult, PHASE1B_FULL_CAPABILITIES,
 };
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
@@ -26,6 +33,20 @@ pub trait Accessibility: Send {
         require_focus: bool,
         timeout: Duration,
     ) -> Result<String, String>;
+    fn control(
+        &mut self,
+        target: &ElementRef,
+        operation: (&str, Option<&str>),
+        before: Option<&BeforeCondition>,
+        expect: Option<&ExpectCondition>,
+        timeout: Duration,
+        active: &dyn Fn() -> bool,
+    ) -> Result<Evidence, String>;
+    fn probe(
+        &mut self,
+        point: Option<[i32; 2]>,
+        timeout: Duration,
+    ) -> Result<UiElementSummary, String>;
     fn reset(&mut self);
 }
 
@@ -33,12 +54,14 @@ struct Snapshot {
     epoch: u64,
     id: String,
     target: Target,
-    editable: Vec<ElementRef>,
+    elements: Vec<UiElementSummary>,
+    image_at: Option<Instant>,
 }
 
 struct Work<Reader> {
     reader: Reader,
     snapshot: Option<Snapshot>,
+    inspected: Option<intent::Inspection>,
     cooling_down: HashMap<u32, Instant>,
 }
 
@@ -108,10 +131,16 @@ fn validate_write(
             reason: "当前只支持不含控制符的单行文字".into(),
         });
     }
-    if before
-        .and_then(|value| value.value_equals.as_deref())
-        .is_some_and(|expected| expected != initial)
-    {
+    if before.is_some_and(|condition| {
+        condition
+            .value_equals
+            .as_deref()
+            .is_some_and(|expected| expected != initial)
+            || condition
+                .value_contains
+                .as_deref()
+                .is_some_and(|part| !initial.contains(part))
+    }) {
         return Err(Outcome::PreconditionFailed {
             actual_preview: "编辑框内容已改变".into(),
         });
@@ -136,6 +165,14 @@ fn validate_write(
             })
         }
     };
+    if expect
+        .and_then(|condition| condition.value_contains.as_deref())
+        .is_some_and(|part| !expected.contains(part))
+    {
+        return Err(Outcome::FailedNoEffect {
+            reason: "预期的内容与核对全文不一致".into(),
+        });
+    }
     Ok(expected)
 }
 
@@ -146,6 +183,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
             work: Mutex::new(Work {
                 reader,
                 snapshot: None,
+                inspected: None,
                 cooling_down: HashMap::new(),
             }),
             active: Mutex::new(None),
@@ -212,8 +250,51 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
         false
     }
 
+    fn capabilities(&self) -> Vec<String> {
+        PHASE1B_FULL_CAPABILITIES
+            .iter()
+            .filter(|name| **name != "observe_root")
+            .map(|name| name.to_string())
+            .collect()
+    }
+
+    fn list_windows(&self, request: &WindowsRequest, epoch: u64) -> WindowsResult {
+        self.windows(request, epoch)
+    }
+
+    fn zoom(&self, request: &ZoomRequest, epoch: u64) -> ZoomResult {
+        self.zoom_original(request, epoch)
+    }
+
+    fn launch_app(
+        &self,
+        request: &LaunchAppRequest,
+        epoch: u64,
+        disconnect: &DisconnectSignal,
+    ) -> LaunchAppResult {
+        self.launch_verified(request, epoch, disconnect)
+    }
+
+    fn inspect_step_target(&self, step: &Step) -> Option<StepTargetInfo> {
+        match self.inspect_action(step) {
+            aerodesk_protocol::TargetInspection::Target(info) => Some(info),
+            _ => None,
+        }
+    }
+
+    fn inspect_step_checked(&self, step: &Step) -> aerodesk_protocol::TargetInspection {
+        self.inspect_action(step)
+    }
+
+    fn execute_step(&self, step: &Step, epoch: u64, disconnect: &DisconnectSignal) -> ResultStep {
+        self.perform(step, epoch, disconnect)
+    }
+
     fn observe(&self, request: &ObserveRequest, epoch: u64) -> ObserveResult {
         let stale = |message: &str| failure(epoch, ErrorCode::StaleRef, message);
+        if request.ocr {
+            return failure(epoch, ErrorCode::InvalidParams, "当前没有文字识别能力");
+        }
         if request.root.is_some() {
             return failure(epoch, ErrorCode::InvalidParams, "暂不支持指定子树");
         }
@@ -221,6 +302,7 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
             return failure(epoch, ErrorCode::Busy, "另一项桌面操作正在执行");
         };
         work.snapshot = None;
+        work.inspected = None;
         let target = match Target::foreground() {
             Ok(target) => target,
             Err(error) if error.starts_with("hard_forbidden:") => {
@@ -310,7 +392,7 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
         let image = if elements.is_empty()
             || (elements.len() <= 2 && !elements.iter().any(|item| item.editable))
         {
-            match self.pictures.get(epoch, &snapshot, bounds) {
+            match self.pictures.get(epoch, &snapshot, bounds, None) {
                 Ok(picture) => Some(picture),
                 Err(error) if elements.is_empty() => {
                     return failure(epoch, ErrorCode::InternalError, error)
@@ -331,15 +413,15 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
             return stale("获取结果时前台或输入焦点已改变");
         }
         let window = target.window.clone();
+        if image.is_none() {
+            self.pictures.forget_before(epoch);
+        }
         work.snapshot = Some(Snapshot {
             epoch,
             target,
             id: snapshot.clone(),
-            editable: elements
-                .iter()
-                .filter(|item| item.editable && item.focused)
-                .map(|item| item.element_ref.clone())
-                .collect(),
+            elements: elements.clone(),
+            image_at: image.as_ref().map(|_| Instant::now()),
         });
         ObserveResult {
             ok: true,
@@ -402,17 +484,28 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
             Ok(work) => work,
             Err(_) => return failed("已有操作在执行"),
         };
+        if !work
+            .inspected
+            .take()
+            .is_some_and(|check| check.permits_text(reference))
+        {
+            return stale();
+        }
         let Work {
             reader,
             snapshot,
             cooling_down,
+            ..
         } = &mut *work;
-        let Some(known) = snapshot.as_ref() else {
+        let Some(known) = snapshot.as_mut() else {
             return stale();
         };
         if known.epoch != epoch
             || known.id != reference.snapshot_id
-            || !known.editable.contains(reference)
+            || !known
+                .elements
+                .iter()
+                .any(|item| item.editable && item.focused && &item.element_ref == reference)
         {
             return stale();
         }
@@ -428,11 +521,55 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
         let interrupted = || interrupted_write(handoff.detected(), disconnect.is_triggered());
         let current =
             || self.current(epoch) && !disconnect.is_triggered() && !cancel.load(Ordering::Acquire);
+        let before_input = || Outcome::UserTakeover {
+            verified_prefix_chars: Some(0),
+        };
         if handoff.detected() {
-            return interrupted();
+            return before_input();
         }
         if !current() || !known.target.current(true) {
             return stale();
+        }
+        let window_id = &known.target.window.window_id;
+        if before
+            .and_then(|condition| condition.window_focused.as_ref())
+            .is_some_and(|name| name != window_id)
+        {
+            return Outcome::PreconditionFailed {
+                actual_preview: "当前不是指定的前台窗口".into(),
+            };
+        }
+        if expect
+            .and_then(|condition| condition.window_focused.as_ref())
+            .is_some_and(|name| name != window_id)
+        {
+            return failed("文字输入期间必须保持同一个前台窗口");
+        }
+        if before
+            .and_then(|condition| condition.element_selected)
+            .is_some()
+        {
+            if let Err(reason) = reader.control(
+                reference,
+                ("check", None),
+                before,
+                None,
+                Duration::from_millis(650),
+                &current,
+            ) {
+                if handoff.detected() {
+                    return before_input();
+                }
+                if reason.starts_with("hard_forbidden:") {
+                    return Outcome::HardForbidden { reason };
+                }
+                if reason.starts_with("stale_ref:") {
+                    return Outcome::StaleRef { reason };
+                }
+                return Outcome::PreconditionFailed {
+                    actual_preview: reason,
+                };
+            }
         }
         let read_started = Instant::now();
         let read_budget = Duration::from_millis(650);
@@ -444,7 +581,7 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
             );
         }
         if handoff.detected() {
-            return interrupted();
+            return before_input();
         }
         let initial = match read {
             Ok(initial) => initial,
@@ -479,7 +616,24 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
                 value
             },
         );
-        if completed && current() && known.target.current(true) {
+        let mut verified = completed && current() && known.target.current(true);
+        if verified
+            && expect
+                .and_then(|condition| condition.element_selected)
+                .is_some()
+        {
+            verified = reader
+                .control(
+                    reference,
+                    ("check", None),
+                    None,
+                    expect,
+                    Duration::from_millis(650),
+                    &current,
+                )
+                .is_ok_and(|evidence| evidence.matched == Some(true));
+        }
+        if verified && current() && known.target.current(true) {
             Outcome::Confirmed {
                 matched_text_len: expected.chars().count(),
             }
@@ -505,6 +659,7 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
                 .is_none_or(|item| item.epoch < new_epoch)
             {
                 work.snapshot = None;
+                work.inspected = None;
                 work.reader.reset();
             }
         }
@@ -693,9 +848,11 @@ mod tests {
     fn precondition_and_already_matching_editor_prevent_new_input() {
         let empty = BeforeCondition {
             value_equals: Some(String::new()),
+            ..Default::default()
         };
         let expected = ExpectCondition {
             value_equals: Some("春天来了".into()),
+            ..Default::default()
         };
         assert_eq!(
             validate_write("", "春天来了", Some(&empty), Some(&expected)).unwrap(),

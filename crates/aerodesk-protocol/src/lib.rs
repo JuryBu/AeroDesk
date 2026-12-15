@@ -6,11 +6,15 @@ pub mod ipc;
 pub mod transport;
 pub mod types;
 
-pub use caller::{AuthorizationScope, CallerCard, PublicOwnerSummary};
+pub use caller::{
+    AuthorizationScope, AuthorizedCriticalGrant, CallerCard, CriticalActionKind, PublicOwnerSummary,
+};
 pub use constants::{
-    data_dir, is_hard_forbidden_process_name, normalize_process_basename, pipe_name_for_session,
-    DataPaths, DEFAULT_EMERGENCY_HOTKEY, GLOBAL_ACTIVE_MUTEX_NAME, HARD_FORBIDDEN_PROCESSES,
-    MCP_SERVER_NAME, PIPE_NAME_PREFIX, PROTOCOL_VERSION, YOGO_GLOW_CORE_HEX, YOGO_GLOW_FEATHER_HEX,
+    data_dir, is_hard_forbidden_hotkey, is_hard_forbidden_process_name, normalize_executable_name,
+    normalize_hotkey_chord, normalize_process_basename, pipe_name_for_session, DataPaths,
+    DEFAULT_EMERGENCY_HOTKEY, GLOBAL_ACTIVE_MUTEX_NAME, HARD_FORBIDDEN_PROCESSES, MCP_SERVER_NAME,
+    PHASE1A_BASE_CAPABILITIES, PHASE1B_FULL_CAPABILITIES, PIPE_NAME_PREFIX, PROTOCOL_VERSION,
+    YOGO_GLOW_CORE_HEX, YOGO_GLOW_FEATHER_HEX,
 };
 pub use ipc::{
     decode_jsonl_line, encode_jsonl_line, HelloParams, HelloResult, IpcChannelKind, IpcError,
@@ -18,12 +22,15 @@ pub use ipc::{
 };
 pub use transport::{
     DesktopBackend, DisconnectSignal, GlowVisualState, PipeClientFactory, PipeConnection,
-    PipeError, TypeTextExecutionOutcome,
+    PipeError, ResolvedActStep, ResolvedScreenPoint, ResolvedTarget, StepExecutionOutcome,
+    TargetInspection, TypeTextExecutionOutcome,
 };
 pub use types::{
     ActBatchRequest, ActBatchResult, ActStep, ActionEffect, ActionPhase, BeforeCondition,
-    ControlAction, ControlRequest, ControlResult, DetailLevel, ElementRef, ErrorCode, Evidence,
-    ExpectCondition, ImagePayload, NextHint, ObserveRequest, ObserveResult, ObserveView,
+    ConfirmationPrompt, ControlAction, ControlRequest, ControlResult, CriticalActionIntent,
+    DetailLevel, ElementRef, ErrorCode, Evidence, ExpectCondition, ImagePayload, LaunchAppRequest,
+    LaunchAppResult, MouseButton, NextHint, ObserveRequest, ObserveResult, ObserveView,
     OperationRecordSummary, OperationTarget, PixelPointTarget, StatusRequest, StatusResult,
-    TargetContext, UiElementSummary, WindowSummary,
+    StepTargetInfo, TargetContext, UiElementSummary, WindowSummary, WindowsRequest, WindowsResult,
+    ZoomRequest, ZoomResult,
 };

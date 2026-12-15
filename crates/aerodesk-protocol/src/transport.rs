@@ -5,9 +5,12 @@ use std::time::Duration;
 
 use thiserror::Error;
 
+use crate::constants::PHASE1A_BASE_CAPABILITIES;
 use crate::types::{
-    BeforeCondition, ElementRef, ExpectCondition, ObserveRequest, ObserveResult, OperationTarget,
-    TargetContext,
+    ActionEffect, ActionPhase, BeforeCondition, ElementRef, ErrorCode, Evidence, ExpectCondition,
+    LaunchAppRequest, LaunchAppResult, MouseButton, NextHint, ObserveRequest, ObserveResult,
+    OperationTarget, StepTargetInfo, TargetContext, WindowsRequest, WindowsResult, ZoomRequest,
+    ZoomResult,
 };
 
 type DisconnectProbe = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -131,11 +134,326 @@ pub enum TypeTextExecutionOutcome {
     FailedNoEffect { reason: String },
 }
 
+/// Virtual-desktop physical pixel point resolved by the daemon from an epoch-bound `ImagePayload`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedScreenPoint {
+    pub x: i32,
+    pub y: i32,
+    pub image_id: String,
+    pub snapshot_id: String,
+}
+
+/// Action target after daemon-side epoch/snapshot/image coordinate resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedTarget {
+    Element(ElementRef),
+    ScreenPoint(ResolvedScreenPoint),
+    Window { window_id: String },
+}
+
+impl ResolvedTarget {
+    pub fn hint_label(&self) -> String {
+        match self {
+            ResolvedTarget::Element(e) => e.format_ref(),
+            ResolvedTarget::ScreenPoint(pt) => {
+                format!("img:{}@({},{})", pt.image_id, pt.x, pt.y)
+            }
+            ResolvedTarget::Window { window_id } => format!("win:{window_id}"),
+        }
+    }
+
+    pub fn to_operation_target(&self) -> Option<OperationTarget> {
+        match self {
+            ResolvedTarget::Element(e) => Some(OperationTarget::Element {
+                element_ref: e.clone(),
+            }),
+            ResolvedTarget::Window { window_id } => Some(OperationTarget::Window {
+                window_id: window_id.clone(),
+            }),
+            ResolvedTarget::ScreenPoint(_) => None,
+        }
+    }
+}
+
+/// Fully validated & coordinate-resolved action step handed to `DesktopBackend::execute_step`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedActStep {
+    TypeText {
+        target: ResolvedTarget,
+        text: String,
+        before: Option<BeforeCondition>,
+        expect: Option<ExpectCondition>,
+    },
+    Focus {
+        window_id: String,
+        expect: Option<ExpectCondition>,
+    },
+    Click {
+        target: ResolvedTarget,
+        button: MouseButton,
+        count: u8,
+        prefer_control: bool,
+        before: Option<BeforeCondition>,
+        expect: Option<ExpectCondition>,
+    },
+    Hotkey {
+        keys: Vec<String>,
+        target: Option<ResolvedTarget>,
+        before: Option<BeforeCondition>,
+        expect: Option<ExpectCondition>,
+    },
+    Scroll {
+        target: Option<ResolvedTarget>,
+        delta_x: i32,
+        delta_y: i32,
+        before: Option<BeforeCondition>,
+        expect: Option<ExpectCondition>,
+    },
+    Drag {
+        from: ResolvedTarget,
+        to: ResolvedTarget,
+        button: MouseButton,
+        steps: Option<u16>,
+        before: Option<BeforeCondition>,
+        expect: Option<ExpectCondition>,
+    },
+    Invoke {
+        target: ElementRef,
+        before: Option<BeforeCondition>,
+        expect: Option<ExpectCondition>,
+    },
+    SetValue {
+        target: ElementRef,
+        value: String,
+        before: Option<BeforeCondition>,
+        expect: Option<ExpectCondition>,
+    },
+    Select {
+        target: ElementRef,
+        before: Option<BeforeCondition>,
+        expect: Option<ExpectCondition>,
+    },
+}
+
+impl ResolvedActStep {
+    pub fn action_name(&self) -> &'static str {
+        match self {
+            ResolvedActStep::TypeText { .. } => "type_text",
+            ResolvedActStep::Focus { .. } => "focus",
+            ResolvedActStep::Click { .. } => "click",
+            ResolvedActStep::Hotkey { .. } => "hotkey",
+            ResolvedActStep::Scroll { .. } => "scroll",
+            ResolvedActStep::Drag { .. } => "drag",
+            ResolvedActStep::Invoke { .. } => "invoke",
+            ResolvedActStep::SetValue { .. } => "set_value",
+            ResolvedActStep::Select { .. } => "select",
+        }
+    }
+
+    pub fn primary_target(&self) -> Option<ResolvedTarget> {
+        match self {
+            ResolvedActStep::TypeText { target, .. }
+            | ResolvedActStep::Click { target, .. } => Some(target.clone()),
+            ResolvedActStep::Focus { window_id, .. } => Some(ResolvedTarget::Window {
+                window_id: window_id.clone(),
+            }),
+            ResolvedActStep::Hotkey { target, .. } | ResolvedActStep::Scroll { target, .. } => {
+                target.clone()
+            }
+            ResolvedActStep::Drag { from, .. } => Some(from.clone()),
+            ResolvedActStep::Invoke { target, .. }
+            | ResolvedActStep::SetValue { target, .. }
+            | ResolvedActStep::Select { target, .. } => {
+                Some(ResolvedTarget::Element(target.clone()))
+            }
+        }
+    }
+
+    pub fn summary_payload(&self) -> String {
+        match self {
+            ResolvedActStep::TypeText { text, .. } => {
+                format!("type_text(len={})", text.chars().count())
+            }
+            ResolvedActStep::Focus { window_id, .. } => format!("focus({window_id})"),
+            ResolvedActStep::Click {
+                button,
+                count,
+                prefer_control,
+                ..
+            } => format!("click({button:?},x{count},ctrl={prefer_control})"),
+            ResolvedActStep::Hotkey { keys, .. } => format!("hotkey({})", keys.join("+")),
+            ResolvedActStep::Scroll {
+                delta_x, delta_y, ..
+            } => format!("scroll({delta_x},{delta_y})"),
+            ResolvedActStep::Drag { from, to, .. } => {
+                format!("drag({}->{})", from.hint_label(), to.hint_label())
+            }
+            ResolvedActStep::Invoke { target, .. } => format!("invoke({})", target.format_ref()),
+            ResolvedActStep::SetValue { target, value, .. } => {
+                format!(
+                    "set_value({},len={})",
+                    target.format_ref(),
+                    value.chars().count()
+                )
+            }
+            ResolvedActStep::Select { target, .. } => format!("select({})", target.format_ref()),
+        }
+    }
+}
+
+/// Explicit inspection outcome distinguishing genuine absence of target context from
+/// failed/stale live probing so backends NEVER silently return `None` and bypass safety policy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetInspection {
+    Target(StepTargetInfo),
+    NotApplicable,
+    Unavailable {
+        code: ErrorCode,
+        next: NextHint,
+        reason: String,
+    },
+}
+
+/// Execution result returned by the OS desktop backend for any Phase 1A/1B step.
+/// Rule: control-first actions (`prefer_control`, `invoke`, `set_value`, `select`) MUST NEVER silently
+/// fall back to raw mouse click / typing on failure or uncertainty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepExecutionOutcome {
+    Confirmed { evidence: Evidence },
+    /// Action was cleanly submitted to the OS without disconnect or takeover, but lacks objective
+    /// target-effect proof (e.g. an action without explicit `expect`). Stops the current batch at this
+    /// step WITHOUT marking the session lost, WITHOUT bumping `control_epoch`, and WITHOUT replaying.
+    SubmittedUnverified { evidence: Evidence, reason: String },
+    PreconditionFailed { actual_preview: String },
+    StaleRef { reason: String },
+    AmbiguousTarget { reason: String },
+    HardForbidden { reason: String },
+    /// Human moved mouse, pressed key, or triggered emergency stop.
+    /// - `Some(0)`: verified zero side effects (stopped BEFORE submitting any input or window switch) -> `Cancelled / None / UserControl`.
+    /// - `Some(n)`: verified partial progress of `n` chars -> `Cancelled / Partial / UserControl`.
+    /// - `None`: input was already in flight and outcome cannot be verified -> `Unknown / Unverified / OutcomeUnknown`.
+    UserTakeover { verified_prefix_chars: Option<usize> },
+    UnknownInFlight { reason: String },
+    FailedNoEffect { reason: String },
+    Unsupported { reason: String },
+}
+
+impl StepExecutionOutcome {
+    pub fn from_type_text(
+        outcome: TypeTextExecutionOutcome,
+        has_expect_value_equals: bool,
+    ) -> Self {
+        match outcome {
+            TypeTextExecutionOutcome::Confirmed { matched_text_len } => {
+                let evidence = if has_expect_value_equals {
+                    Evidence {
+                        check: Some("value_equals".into()),
+                        matched: Some(true),
+                        verified_prefix_chars: None,
+                        note: None,
+                    }
+                } else {
+                    Evidence {
+                        check: Some("readback_len".into()),
+                        matched: Some(true),
+                        verified_prefix_chars: Some(matched_text_len),
+                        note: None,
+                    }
+                };
+                StepExecutionOutcome::Confirmed { evidence }
+            }
+            TypeTextExecutionOutcome::PreconditionFailed { actual_preview } => {
+                StepExecutionOutcome::PreconditionFailed { actual_preview }
+            }
+            TypeTextExecutionOutcome::StaleRef { reason } => {
+                StepExecutionOutcome::StaleRef { reason }
+            }
+            TypeTextExecutionOutcome::AmbiguousTarget { reason } => {
+                StepExecutionOutcome::AmbiguousTarget { reason }
+            }
+            TypeTextExecutionOutcome::HardForbidden { reason } => {
+                StepExecutionOutcome::HardForbidden { reason }
+            }
+            TypeTextExecutionOutcome::UserTakeover {
+                verified_prefix_chars,
+            } => StepExecutionOutcome::UserTakeover {
+                verified_prefix_chars,
+            },
+            TypeTextExecutionOutcome::UnknownInFlight { reason } => {
+                StepExecutionOutcome::UnknownInFlight { reason }
+            }
+            TypeTextExecutionOutcome::FailedNoEffect { reason } => {
+                StepExecutionOutcome::FailedNoEffect { reason }
+            }
+        }
+    }
+}
+
 /// Abstraction bridging daemon state/policy (`aerodesk-state`) to the Windows engine (`aerodesk-win32` + `aerodesk-uia`).
 pub trait DesktopBackend: Send + Sync {
     fn ocr_available(&self) -> bool;
 
+    /// Returns the truthful list of currently implemented capabilities advertised in `hello` and `desktop_status`.
+    /// Unimplemented tools (and `desktop_skill` until Phase 3) MUST NOT be listed.
+    fn capabilities(&self) -> Vec<String> {
+        PHASE1A_BASE_CAPABILITIES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    }
+
     fn observe(&self, req: &ObserveRequest, control_epoch: u64) -> ObserveResult;
+
+    /// Enumerates candidate top-level windows (Phase 1B `desktop_windows`).
+    fn list_windows(&self, _req: &WindowsRequest, control_epoch: u64) -> WindowsResult {
+        WindowsResult {
+            ok: false,
+            windows: Vec::new(),
+            control_epoch: Some(control_epoch),
+            code: Some(ErrorCode::ProtocolError),
+            message: Some("desktop_windows is not implemented by this backend.".into()),
+            next: Some(NextHint::FixRequest),
+            owner: None,
+        }
+    }
+
+    /// Crops a cached original frame by `snapshot_id` + `region` (Phase 1B `desktop_zoom`).
+    /// Must return `stale_ref` if the original frame is missing or evicted; never silently swaps a newer frame.
+    fn zoom(&self, _req: &ZoomRequest, control_epoch: u64) -> ZoomResult {
+        ZoomResult {
+            ok: false,
+            snapshot_id: None,
+            control_epoch: Some(control_epoch),
+            image: None,
+            ocr_text: None,
+            code: Some(ErrorCode::ProtocolError),
+            message: Some("desktop_zoom is not implemented by this backend.".into()),
+            next: Some(NextHint::FixRequest),
+            owner: None,
+        }
+    }
+
+    /// Launches or reuses an application/document window and verifies real window readiness (Phase 1B `desktop_launch_app`).
+    /// Must never steal focus back if human input occurred or control_epoch changed.
+    fn launch_app(
+        &self,
+        _req: &LaunchAppRequest,
+        control_epoch: u64,
+        _disconnect: &DisconnectSignal,
+    ) -> LaunchAppResult {
+        LaunchAppResult {
+            ok: false,
+            phase: ActionPhase::Failed,
+            effect: ActionEffect::None,
+            window: None,
+            reused: false,
+            control_epoch: Some(control_epoch),
+            code: Some(ErrorCode::ProtocolError),
+            message: Some("desktop_launch_app is not implemented by this backend.".into()),
+            next: Some(NextHint::FixRequest),
+            owner: None,
+        }
+    }
 
     /// Checks whether a target is currently hard-forbidden before writing (legacy convenience hook).
     fn check_hard_forbidden(&self, target: &OperationTarget) -> Option<String>;
@@ -143,6 +461,27 @@ pub trait DesktopBackend: Send + Sync {
     /// Inspects objective target process/window facts so the daemon's single `MinimalPolicy` can adjudicate.
     fn inspect_target_context(&self, _target: &OperationTarget) -> Option<TargetContext> {
         None
+    }
+
+    /// Inspects objective target process/window facts AND optional irreversible critical-action intent
+    /// for a resolved Phase 1B step. Defaults to delegating to `inspect_target_context` for compatibility.
+    fn inspect_step_target(&self, step: &ResolvedActStep) -> Option<StepTargetInfo> {
+        let op_target = step.primary_target()?.to_operation_target()?;
+        let context = self.inspect_target_context(&op_target)?;
+        Some(StepTargetInfo {
+            context,
+            critical_action: None,
+        })
+    }
+
+    /// Fail-closed target inspection entry point used by `DaemonDispatcher`.
+    /// Real OS backends SHOULD override this so failed/stale/forbidden probes return `Unavailable`
+    /// instead of silently falling back to `NotApplicable` and bypassing policy checks.
+    fn inspect_step_checked(&self, step: &ResolvedActStep) -> TargetInspection {
+        match self.inspect_step_target(step) {
+            Some(info) => TargetInspection::Target(info),
+            None => TargetInspection::NotApplicable,
+        }
     }
 
     /// Executes `type_text`: UIA locates/verifies/reads back, Win32 emits segmented Unicode SendInput
@@ -156,6 +495,45 @@ pub trait DesktopBackend: Send + Sync {
         control_epoch: u64,
         disconnect: &DisconnectSignal,
     ) -> TypeTextExecutionOutcome;
+
+    /// Executes any resolved Phase 1A/1B action step. Defaults to delegating `TypeText` on `Element`
+    /// to `execute_type_text` so existing Phase 1A backends remain 100% compatible without edits.
+    fn execute_step(
+        &self,
+        step: &ResolvedActStep,
+        control_epoch: u64,
+        disconnect: &DisconnectSignal,
+    ) -> StepExecutionOutcome {
+        match step {
+            ResolvedActStep::TypeText {
+                target: ResolvedTarget::Element(element_ref),
+                text,
+                before,
+                expect,
+            } => {
+                let has_expect_val = expect
+                    .as_ref()
+                    .and_then(|e| e.value_equals.as_ref())
+                    .is_some();
+                let res = self.execute_type_text(
+                    element_ref,
+                    text,
+                    before.as_ref(),
+                    expect.as_ref(),
+                    control_epoch,
+                    disconnect,
+                );
+                StepExecutionOutcome::from_type_text(res, has_expect_val)
+            }
+            other => StepExecutionOutcome::Unsupported {
+                reason: format!(
+                    "Action '{}' with target {:?} is not implemented by this backend.",
+                    other.action_name(),
+                    other.primary_target()
+                ),
+            },
+        }
+    }
 
     /// Immediately aborts any in-flight input and releases only keys/buttons pressed by AeroDesk.
     fn emergency_stop_and_release_keys(&self, new_epoch: u64);

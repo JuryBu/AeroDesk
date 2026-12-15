@@ -7,14 +7,15 @@ use std::time::Duration;
 use aerodesk_protocol::{
     decode_jsonl_line, encode_jsonl_line, ActBatchRequest, ActBatchResult, ActionEffect,
     ActionPhase, AuthorizationScope, CallerCard, DataPaths, DisconnectSignal, ErrorCode,
-    HelloParams, HelloResult, IpcChannelKind, IpcRequest, IpcResponse, NextHint, ObserveRequest,
-    ObserveResult, OperationRecordSummary, PipeClientFactory, PipeConnection, PipeError,
-    StatusRequest, StatusResult, MCP_SERVER_NAME, PROTOCOL_VERSION,
+    HelloParams, HelloResult, IpcChannelKind, IpcRequest, IpcResponse, LaunchAppRequest,
+    LaunchAppResult, NextHint, ObserveRequest, ObserveResult, OperationRecordSummary,
+    PipeClientFactory, PipeConnection, PipeError, StatusRequest, StatusResult, WindowsRequest,
+    WindowsResult, ZoomRequest, ZoomResult, MCP_SERVER_NAME, PROTOCOL_VERSION,
 };
 use serde_json::{json, Value};
 
 use crate::bridge_store::BridgeOpStore;
-use crate::tools::phase1a_tools_list;
+use crate::tools::tools_list_for_capabilities;
 
 const SUPPORTED_MCP_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -292,7 +293,7 @@ impl McpStdioServer {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "tools": phase1a_tools_list(self.last_ocr_available, &self.last_capabilities)
+                        "tools": tools_list_for_capabilities(self.last_ocr_available, &self.last_capabilities)
                     }
                 }))
             }
@@ -417,7 +418,11 @@ impl McpStdioServer {
         let expected_id = req.id;
         let track_disconnect = matches!(
             req.method.as_str(),
-            "desktop_act_batch" | "desktop_observe"
+            "desktop_act_batch"
+                | "desktop_observe"
+                | "desktop_windows"
+                | "desktop_zoom"
+                | "desktop_launch_app"
         );
         let line = encode_jsonl_line(&req)
             .map_err(|e| RpcSendError::ConnectFailed(PipeError::Io(format!("serialize failed: {e}"))))?;
@@ -561,11 +566,14 @@ impl McpStdioServer {
     fn handle_tool_call(&mut self, tool_name: &str, args: Value) -> Value {
         match tool_name {
             "desktop_status" => self.call_status(args),
+            "desktop_windows" => self.call_windows(args),
             "desktop_observe" => self.call_observe(args),
+            "desktop_zoom" => self.call_zoom(args),
             "desktop_act_batch" => self.call_act_batch(args),
+            "desktop_launch_app" => self.call_launch_app(args),
             "desktop_control" => self.call_control(args),
             unknown => mcp_tool_reply(
-                format!("工具 `{unknown}` 当前阶段未开放，Phase 1A 仅提供 desktop_status / desktop_observe / desktop_act_batch / desktop_control。"),
+                format!("工具 `{unknown}` 当前未开放，仅提供守护进程实际已实现并上报的工具。"),
                 json!({
                     "ok": false,
                     "code": ErrorCode::ProtocolError,
@@ -574,6 +582,330 @@ impl McpStdioServer {
                 }),
                 None,
                 true,
+            ),
+        }
+    }
+
+    fn call_windows(&mut self, args: Value) -> Value {
+        let parsed: WindowsRequest = match serde_json::from_value(if args.is_null() {
+            json!({})
+        } else {
+            args
+        }) {
+            Ok(p) => p,
+            Err(e) => {
+                return mcp_tool_reply(
+                    format!("desktop_windows 参数格式有误：{e}"),
+                    json!({
+                        "ok": false,
+                        "code": ErrorCode::InvalidParams,
+                        "next": NextHint::FixRequest,
+                        "message": format!("Invalid desktop_windows params: {e}")
+                    }),
+                    None,
+                    false,
+                );
+            }
+        };
+
+        let id = self.alloc_ipc_id();
+        let req = IpcRequest {
+            id,
+            method: "desktop_windows".into(),
+            params: serde_json::to_value(&parsed).unwrap(),
+            caller: Some(self.config.caller.clone()),
+            channel: IpcChannelKind::Business,
+        };
+
+        match self.send_on_business(req) {
+            Ok(resp) => {
+                if let Some(val) = resp.result {
+                    if let Ok(res) = serde_json::from_value::<WindowsResult>(val.clone()) {
+                        let summary = if res.ok {
+                            format!("已列出 {} 个候选窗口。", res.windows.len())
+                        } else if res.code == Some(ErrorCode::Busy) {
+                            let holder = res
+                                .owner
+                                .as_ref()
+                                .map(|o| o.label.as_str())
+                                .unwrap_or("其他助手");
+                            format!("桌面正由「{holder}」使用中，暂无法枚举窗口。")
+                        } else {
+                            res.message
+                                .clone()
+                                .unwrap_or_else(|| "枚举窗口未成功，请按提示重试。".into())
+                        };
+                        return mcp_tool_reply(summary, val, None, false);
+                    }
+                    return mcp_tool_reply("已返回窗口列表。", val, None, false);
+                }
+                let err = resp.error.unwrap_or(aerodesk_protocol::IpcError {
+                    code: ErrorCode::InternalError,
+                    message: "empty daemon response".into(),
+                });
+                mcp_tool_reply(
+                    format!("枚举窗口失败：{}", err.message),
+                    json!({"ok": false, "code": err.code, "message": err.message}),
+                    None,
+                    err.code == ErrorCode::InternalError,
+                )
+            }
+            Err(send_err) => {
+                let (code, next, summary, msg) = classify_non_mutating_pipe_error(send_err);
+                mcp_tool_reply(
+                    summary,
+                    json!({"ok": false, "code": code, "next": next, "message": msg}),
+                    None,
+                    code == ErrorCode::InternalError,
+                )
+            }
+        }
+    }
+
+    fn call_zoom(&mut self, args: Value) -> Value {
+        let parsed: ZoomRequest = match serde_json::from_value(args) {
+            Ok(p) => p,
+            Err(e) => {
+                return mcp_tool_reply(
+                    format!("desktop_zoom 参数格式有误：{e}"),
+                    json!({
+                        "ok": false,
+                        "code": ErrorCode::InvalidParams,
+                        "next": NextHint::FixRequest,
+                        "message": format!("Invalid desktop_zoom params: {e}")
+                    }),
+                    None,
+                    false,
+                );
+            }
+        };
+
+        let id = self.alloc_ipc_id();
+        let req = IpcRequest {
+            id,
+            method: "desktop_zoom".into(),
+            params: serde_json::to_value(&parsed).unwrap(),
+            caller: Some(self.config.caller.clone()),
+            channel: IpcChannelKind::Business,
+        };
+
+        match self.send_on_business(req) {
+            Ok(resp) => {
+                if let Some(val) = resp.result {
+                    if let Ok(mut zoomed) = serde_json::from_value::<ZoomResult>(val.clone()) {
+                        let image_block = zoomed.image.as_ref().map(|img| {
+                            json!({
+                                "type": "image",
+                                "data": img.data_base64,
+                                "mimeType": img.mime_type
+                            })
+                        });
+                        if let Some(img) = zoomed.image.as_mut() {
+                            img.data_base64.clear();
+                        }
+                        let summary = if zoomed.ok {
+                            format!(
+                                "已从快照 `{}` 裁出局部放大图 `{}`。",
+                                zoomed.snapshot_id.as_deref().unwrap_or("-"),
+                                zoomed
+                                    .image
+                                    .as_ref()
+                                    .map(|i| i.image_id.as_str())
+                                    .unwrap_or("-")
+                            )
+                        } else {
+                            zoomed
+                                .message
+                                .clone()
+                                .unwrap_or_else(|| "局部放大未成功，请重新观察后再试。".into())
+                        };
+                        return mcp_tool_reply(
+                            summary,
+                            serde_json::to_value(zoomed).unwrap(),
+                            image_block,
+                            false,
+                        );
+                    }
+                    return mcp_tool_reply("已返回局部放大结果。", val, None, false);
+                }
+                let err = resp.error.unwrap_or(aerodesk_protocol::IpcError {
+                    code: ErrorCode::InternalError,
+                    message: "empty daemon response".into(),
+                });
+                mcp_tool_reply(
+                    format!("局部放大失败：{}", err.message),
+                    json!({"ok": false, "code": err.code, "message": err.message}),
+                    None,
+                    err.code == ErrorCode::InternalError,
+                )
+            }
+            Err(send_err) => {
+                let (code, next, summary, msg) = classify_non_mutating_pipe_error(send_err);
+                mcp_tool_reply(
+                    summary,
+                    json!({"ok": false, "code": code, "next": next, "message": msg}),
+                    None,
+                    code == ErrorCode::InternalError,
+                )
+            }
+        }
+    }
+
+    fn call_launch_app(&mut self, args: Value) -> Value {
+        let mut parsed: LaunchAppRequest = match serde_json::from_value(args) {
+            Ok(p) => p,
+            Err(e) => {
+                return mcp_tool_reply(
+                    format!("desktop_launch_app 参数格式有误：{e}"),
+                    json!({
+                        "ok": false,
+                        "phase": ActionPhase::Failed,
+                        "effect": ActionEffect::None,
+                        "code": ErrorCode::InvalidParams,
+                        "next": NextHint::FixRequest,
+                        "message": format!("Invalid desktop_launch_app params: {e}")
+                    }),
+                    None,
+                    false,
+                );
+            }
+        };
+        // Always overwrite scope with bridge-enforced scope so model input can never widen permissions.
+        parsed.scope = self.config.enforced_scope.clone();
+
+        if self.is_eof() {
+            return mcp_tool_reply(
+                "标准输入已关闭，已取消启动应用请求。",
+                json!({
+                    "ok": false,
+                    "phase": ActionPhase::Cancelled,
+                    "effect": ActionEffect::None,
+                    "code": ErrorCode::DaemonOffline,
+                    "next": NextHint::Reobserve
+                }),
+                None,
+                false,
+            );
+        }
+
+        let op_id = parsed.operation_id.trim().to_string();
+        if op_id.is_empty() || parsed.app.trim().is_empty() {
+            return mcp_tool_reply(
+                "desktop_launch_app 必须提供非空的 operation_id 与 app，未启动任何程序。",
+                json!({
+                    "ok": false,
+                    "operation_id": op_id,
+                    "phase": ActionPhase::Failed,
+                    "effect": ActionEffect::None,
+                    "code": ErrorCode::InvalidParams,
+                    "next": NextHint::FixRequest
+                }),
+                None,
+                false,
+            );
+        }
+        if let Err(e) = self.op_store.record_before_forward(&op_id) {
+            return mcp_tool_reply(
+                format!("本地操作台账异常，拒绝盲目启动应用：{e}"),
+                json!({
+                    "ok": false,
+                    "operation_id": op_id,
+                    "phase": ActionPhase::Failed,
+                    "effect": ActionEffect::None,
+                    "code": ErrorCode::InternalError,
+                    "next": NextHint::InspectTarget,
+                    "message": e
+                }),
+                None,
+                true,
+            );
+        }
+
+        let id = self.alloc_ipc_id();
+        let req = IpcRequest {
+            id,
+            method: "desktop_launch_app".into(),
+            params: serde_json::to_value(&parsed).unwrap(),
+            caller: Some(self.config.caller.clone()),
+            channel: IpcChannelKind::Business,
+        };
+
+        match self.send_on_business(req) {
+            Ok(resp) => {
+                if let Some(val) = resp.result {
+                    if let Ok(res) = serde_json::from_value::<LaunchAppResult>(val.clone()) {
+                        if matches!(
+                            res.phase,
+                            ActionPhase::Succeeded | ActionPhase::Failed | ActionPhase::Cancelled
+                        ) {
+                            self.op_store.mark_resolved(&op_id);
+                        }
+                        let summary = if res.ok {
+                            let win_title = res
+                                .window
+                                .as_ref()
+                                .map(|w| w.title.as_str())
+                                .unwrap_or(&parsed.app);
+                            if res.reused {
+                                format!("已复用并激活窗口「{win_title}」。")
+                            } else {
+                                format!("已启动并核实窗口「{win_title}」就绪。")
+                            }
+                        } else {
+                            res.message
+                                .clone()
+                                .unwrap_or_else(|| "启动应用未完成，请核对后重试。".into())
+                        };
+                        return mcp_tool_reply(summary, val, None, false);
+                    }
+                    return mcp_tool_reply("已返回启动应用结果。", val, None, false);
+                }
+                let err = resp.error.unwrap_or(aerodesk_protocol::IpcError {
+                    code: ErrorCode::InternalError,
+                    message: "empty daemon response".into(),
+                });
+                if matches!(err.code, ErrorCode::InvalidParams | ErrorCode::ProtocolError) {
+                    self.op_store.mark_resolved(&op_id);
+                }
+                mcp_tool_reply(
+                    format!("启动应用返回错误：{}", err.message),
+                    json!({"ok": false, "code": err.code, "message": err.message}),
+                    None,
+                    err.code == ErrorCode::InternalError,
+                )
+            }
+            Err(RpcSendError::ConnectFailed(pipe_err)) => {
+                self.op_store.mark_resolved(&op_id);
+                let (code, next, summary, msg) =
+                    classify_non_mutating_pipe_error(RpcSendError::ConnectFailed(pipe_err));
+                mcp_tool_reply(
+                    summary,
+                    json!({
+                        "ok": false,
+                        "operation_id": op_id,
+                        "phase": ActionPhase::Failed,
+                        "effect": ActionEffect::None,
+                        "code": code,
+                        "next": next,
+                        "message": msg
+                    }),
+                    None,
+                    code == ErrorCode::InternalError,
+                )
+            }
+            Err(RpcSendError::InFlight(pipe_err)) => mcp_tool_reply(
+                "启动应用传输中断，结果未知——请用原 operation_id 查 desktop_status 或先观察窗口，切勿盲目重复启动。",
+                json!({
+                    "ok": false,
+                    "operation_id": op_id,
+                    "phase": ActionPhase::Unknown,
+                    "effect": ActionEffect::Unverified,
+                    "code": ErrorCode::OutcomeUnknown,
+                    "next": NextHint::InspectTarget,
+                    "message": pipe_err.to_string()
+                }),
+                None,
+                false,
             ),
         }
     }
@@ -595,7 +927,7 @@ impl McpStdioServer {
                         "message": format!("Invalid desktop_status params: {e}")
                     }),
                     None,
-                    true,
+                    false,
                 );
             }
         };
@@ -764,7 +1096,7 @@ impl McpStdioServer {
                         "message": format!("Invalid desktop_observe params: {e}")
                     }),
                     None,
-                    true,
+                    false,
                 );
             }
         };
@@ -872,7 +1204,7 @@ impl McpStdioServer {
                         "message": format!("Invalid desktop_act_batch params: {e}")
                     }),
                     None,
-                    true,
+                    false,
                 );
             }
         };
@@ -893,7 +1225,7 @@ impl McpStdioServer {
                     "next": NextHint::FixRequest
                 }),
                 None,
-                true,
+                false,
             );
         }
 
@@ -951,31 +1283,56 @@ impl McpStdioServer {
                     if let Ok(res) = serde_json::from_value::<ActBatchResult>(val.clone()) {
                         if matches!(
                             res.phase,
-                            ActionPhase::Succeeded | ActionPhase::Failed | ActionPhase::Cancelled
-                        ) {
+                            ActionPhase::Succeeded
+                                | ActionPhase::Submitted
+                                | ActionPhase::Failed
+                                | ActionPhase::Cancelled
+                        ) || res.code == Some(ErrorCode::ConfirmationRequired)
+                        {
                             self.op_store.mark_resolved(&op_id);
                         }
-                        let summary = match (res.phase, res.effect) {
-                            (ActionPhase::Succeeded, ActionEffect::Confirmed) => {
-                                format!(
-                                    "操作 `{}` 已核实完成（完成 {} 步）。",
-                                    res.operation_id, res.completed
-                                )
+                        let summary = if res.code == Some(ErrorCode::ConfirmationRequired) {
+                            let target_desc = res
+                                .confirmation
+                                .as_ref()
+                                .and_then(|c| c.recipient_or_target.as_deref())
+                                .unwrap_or("当前目标");
+                            format!(
+                                "操作 `{}` 已在临界步骤（第 {} 步，目标：{}）前暂停等待单次确认，尚未执行该步。",
+                                res.operation_id,
+                                res.stopped_at.unwrap_or(1),
+                                target_desc
+                            )
+                        } else {
+                            match (res.phase, res.effect) {
+                                (ActionPhase::Succeeded, ActionEffect::Confirmed) => {
+                                    format!(
+                                        "操作 `{}` 已核实完成（完成 {} 步）。",
+                                        res.operation_id, res.completed
+                                    )
+                                }
+                                (ActionPhase::Submitted, ActionEffect::Unverified) => {
+                                    format!(
+                                        "操作 `{}` 已提交给系统但尚无目标结果证据，已停在第 {} 步并保留当前会话，请先观察核实目标，切勿重复执行。",
+                                        res.operation_id,
+                                        res.stopped_at.unwrap_or(1)
+                                    )
+                                }
+                                (ActionPhase::Cancelled, ActionEffect::Partial) => {
+                                    "已立刻让出控制，第一步仅写入了一部分，请重新核对后再决定后续动作。"
+                                        .into()
+                                }
+                                (ActionPhase::Cancelled, _) => {
+                                    "已立刻让出控制并取消后续动作。".into()
+                                }
+                                (ActionPhase::Unknown, _) => {
+                                    format!("操作 `{}` 结果未知，请用 desktop_status(operation_id) 与观察核对目标，切勿盲目重打。", res.operation_id)
+                                }
+                                _ => res
+                                    .message
+                                    .clone()
+                                    .unwrap_or_else(|| format!("操作 `{}` 未完成。", res.operation_id)),
                             }
-                            (ActionPhase::Cancelled, ActionEffect::Partial) => {
-                                "已立刻让出控制，第一步仅写入了一部分，请重新核对后再决定后续动作。"
-                                    .into()
-                            }
-                            (ActionPhase::Cancelled, _) => {
-                                "已立刻让出控制并取消后续动作。".into()
-                            }
-                            (ActionPhase::Unknown, _) => {
-                                format!("操作 `{}` 结果未知，请用 desktop_status(operation_id) 与观察核对目标，切勿盲目重打。", res.operation_id)
-                            }
-                            _ => res
-                                .message
-                                .clone()
-                                .unwrap_or_else(|| format!("操作 `{}` 未完成。", res.operation_id)),
                         };
                         return mcp_tool_reply(summary, val, None, false);
                     }
@@ -1058,6 +1415,7 @@ impl McpStdioServer {
                     )),
                     owner: None,
                     execution_attempts: None,
+                    confirmation: None,
                 };
                 mcp_tool_reply(
                     format!(
@@ -1288,899 +1646,5 @@ fn mcp_tool_reply(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::Mutex;
-
-    use aerodesk_protocol::DisconnectSignal;
-
-    struct MockPipeConn {
-        disconnect: DisconnectSignal,
-        responses: Arc<Mutex<Vec<Result<String, PipeError>>>>,
-        written: Arc<Mutex<Vec<String>>>,
-        fail_write_with: Arc<Mutex<Option<PipeError>>>,
-        disconnect_signal_calls: Arc<AtomicUsize>,
-    }
-
-    impl PipeConnection for MockPipeConn {
-        fn write_line(&mut self, line: &str) -> Result<(), PipeError> {
-            self.written.lock().unwrap().push(line.to_string());
-            if let Some(err) = self.fail_write_with.lock().unwrap().take() {
-                return Err(err);
-            }
-            Ok(())
-        }
-
-        fn read_line(&mut self, _timeout: Duration) -> Result<String, PipeError> {
-            let mut q = self.responses.lock().unwrap();
-            if q.is_empty() {
-                return Err(PipeError::Disconnected("mock EOF".into()));
-            }
-            q.remove(0)
-        }
-
-        fn disconnect_signal(&self) -> DisconnectSignal {
-            self.disconnect_signal_calls.fetch_add(1, Ordering::SeqCst);
-            self.disconnect.clone()
-        }
-
-        fn close(&mut self) {
-            self.disconnect.trigger();
-        }
-    }
-
-    struct MockFactory {
-        offline: AtomicBool,
-        business_connects: AtomicUsize,
-        control_connects: AtomicUsize,
-        disconnect_signal_calls: Arc<AtomicUsize>,
-        business_responses: Arc<Mutex<Vec<Result<String, PipeError>>>>,
-        control_responses: Arc<Mutex<Vec<Result<String, PipeError>>>>,
-        written: Arc<Mutex<Vec<String>>>,
-        fail_write_with: Arc<Mutex<Option<PipeError>>>,
-    }
-
-    impl MockFactory {
-        fn new() -> Self {
-            Self {
-                offline: AtomicBool::new(false),
-                business_connects: AtomicUsize::new(0),
-                control_connects: AtomicUsize::new(0),
-                disconnect_signal_calls: Arc::new(AtomicUsize::new(0)),
-                business_responses: Arc::new(Mutex::new(Vec::new())),
-                control_responses: Arc::new(Mutex::new(Vec::new())),
-                written: Arc::new(Mutex::new(Vec::new())),
-                fail_write_with: Arc::new(Mutex::new(None)),
-            }
-        }
-
-        fn push_hello(&self, id: u64) {
-            self.business_responses.lock().unwrap().push(Ok(format!(
-                r#"{{"id":{id},"result":{{"version":1,"ocr_available":false,"capabilities":["desktop_status","desktop_observe","desktop_act_batch","desktop_control","type_text","value_equals"]}}}}"#
-            )));
-        }
-    }
-
-    impl PipeClientFactory for MockFactory {
-        fn connect_business(&self, _timeout: Duration) -> Result<Box<dyn PipeConnection>, PipeError> {
-            self.business_connects.fetch_add(1, Ordering::SeqCst);
-            if self.offline.load(Ordering::SeqCst) {
-                return Err(PipeError::Offline("named pipe not found".into()));
-            }
-            Ok(Box::new(MockPipeConn {
-                disconnect: DisconnectSignal::new(),
-                responses: Arc::clone(&self.business_responses),
-                written: Arc::clone(&self.written),
-                fail_write_with: Arc::clone(&self.fail_write_with),
-                disconnect_signal_calls: Arc::clone(&self.disconnect_signal_calls),
-            }))
-        }
-
-        fn connect_control(&self, _timeout: Duration) -> Result<Box<dyn PipeConnection>, PipeError> {
-            self.control_connects.fetch_add(1, Ordering::SeqCst);
-            if self.offline.load(Ordering::SeqCst) {
-                return Err(PipeError::Offline("control pipe not found".into()));
-            }
-            Ok(Box::new(MockPipeConn {
-                disconnect: DisconnectSignal::new(),
-                responses: Arc::clone(&self.control_responses),
-                written: Arc::clone(&self.written),
-                fail_write_with: Arc::new(Mutex::new(None)),
-                disconnect_signal_calls: Arc::clone(&self.disconnect_signal_calls),
-            }))
-        }
-    }
-
-    fn temp_paths(tag: &str) -> DataPaths {
-        DataPaths::from_root(
-            std::env::temp_dir()
-                .join("aerodesk_tests")
-                .join(format!("mcp_{tag}_{}", uuid::Uuid::new_v4())),
-        )
-    }
-
-    #[test]
-    fn offline_daemon_reports_honestly_and_client_never_polls_disconnect_signal() {
-        let factory = Arc::new(MockFactory::new());
-        factory.offline.store(true, Ordering::SeqCst);
-        let paths = temp_paths("offline");
-        let caller = CallerCard::new("antigravity", "conv-1", None, true);
-        let mut server = McpStdioServer::new(
-            McpBridgeConfig {
-                caller,
-                data_paths: paths.clone(),
-                enforced_scope: None,
-                connect_timeout: Duration::from_secs(1),
-                rpc_timeout: Duration::from_secs(1),
-            },
-            factory.clone(),
-        );
-
-        let reply = server
-            .handle_jsonrpc_line(
-                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"desktop_status","arguments":{}}}"#,
-            )
-            .unwrap();
-        let sc = &reply["result"]["structuredContent"];
-        assert_eq!(reply["result"]["isError"], false);
-        assert_eq!(sc["online"], false);
-        assert_eq!(sc["code"], "daemon_offline");
-        assert_eq!(factory.disconnect_signal_calls.load(Ordering::SeqCst), 0);
-        let _ = std::fs::remove_dir_all(&paths.root);
-    }
-
-    #[test]
-    fn in_flight_write_error_even_if_offline_variant_forces_unknown_and_strips_injected_scope() {
-        let factory = Arc::new(MockFactory::new());
-        // First connect triggers hello (ipc id 2 since alloc happens inside ensure_business_connection after id 1!)
-        factory.push_hello(2);
-        // Simulate write_line returning PipeError::Offline mid-write -> MUST be InFlight => Unknown!
-        *factory.fail_write_with.lock().unwrap() = None;
-        factory
-            .business_responses
-            .lock()
-            .unwrap()
-            .push(Err(PipeError::Offline("late pipe drop during read".into())));
-        factory.control_responses.lock().unwrap().push(Ok(
-            r#"{"id":3,"result":{"ok":true,"action":"stop","state":"idle","control_epoch":9}}"#
-                .into(),
-        ));
-
-        let paths = temp_paths("disc");
-        let caller = CallerCard::new("antigravity", "conv-stable", None, true);
-        let mut server = McpStdioServer::new(
-            McpBridgeConfig {
-                caller: caller.clone(),
-                data_paths: paths.clone(),
-                enforced_scope: Some(AuthorizationScope::ReadOnly),
-                connect_timeout: Duration::from_secs(1),
-                rpc_timeout: Duration::from_secs(1),
-            },
-            factory.clone(),
-        );
-
-        // Model attempts to inject `scope: full_desktop_blacklist` inside arguments
-        let act_reply = server
-            .handle_jsonrpc_line(
-                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"desktop_act_batch","arguments":{"operation_id":"draft-99","scope":{"mode":"full_desktop_blacklist","owner_preauthorized":true},"steps":[{"action":"type_text","target":{"ref":"@s8:e2"},"text":"春天来了"}]}}}"#,
-            )
-            .unwrap();
-        assert_eq!(
-            act_reply["result"]["structuredContent"]["phase"],
-            "unknown"
-        );
-        assert_eq!(
-            act_reply["result"]["structuredContent"]["code"],
-            "outcome_unknown"
-        );
-
-        // Verify bridge overwrote model's injected scope with enforced ReadOnly!
-        let sent_batch: IpcRequest =
-            decode_jsonl_line(&factory.written.lock().unwrap()[1]).unwrap();
-        assert_eq!(sent_batch.params["scope"]["mode"], "read_only");
-
-        // Control uses dedicated connect_control channel
-        let ctrl_reply = server
-            .handle_jsonrpc_line(
-                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_control","arguments":{"action":"stop"}}}"#,
-            )
-            .unwrap();
-        assert_eq!(ctrl_reply["result"]["structuredContent"]["ok"], true);
-        assert_eq!(factory.control_connects.load(Ordering::SeqCst), 1);
-
-        // Restart bridge with same stable binding -> offline status still lists unresolved draft-99
-        factory.offline.store(true, Ordering::SeqCst);
-        let mut restarted = McpStdioServer::new(
-            McpBridgeConfig {
-                caller,
-                data_paths: paths.clone(),
-                enforced_scope: None,
-                connect_timeout: Duration::from_secs(1),
-                rpc_timeout: Duration::from_secs(1),
-            },
-            factory.clone(),
-        );
-        let status_after = restarted
-            .handle_jsonrpc_line(
-                r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"desktop_status","arguments":{}}}"#,
-            )
-            .unwrap();
-        let pending = status_after["result"]["structuredContent"]["pending_operations"]
-            .as_array()
-            .unwrap();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0]["operation_id"], "draft-99");
-        assert_eq!(factory.disconnect_signal_calls.load(Ordering::SeqCst), 0);
-
-        let _ = std::fs::remove_dir_all(&paths.root);
-    }
-
-    #[test]
-    fn observe_image_emits_dedicated_mcp_image_block_and_omits_empty_base64_key() {
-        let factory = Arc::new(MockFactory::new());
-        factory.push_hello(2);
-        factory.business_responses.lock().unwrap().push(Ok(
-            r#"{"id":1,"result":{"ok":true,"snapshot_id":"s9","control_epoch":2,"elements":[],"image":{"image_id":"img1","mime_type":"image/jpeg","width":100,"height":80,"virtual_origin":[0,0],"scale":[1.0,1.0],"data_base64":"AAAA"},"truncated":false}}"#
-                .into(),
-        ));
-
-        let paths = temp_paths("img");
-        let caller = CallerCard::new("antigravity", "conv-img", None, true);
-        let mut server = McpStdioServer::new(
-            McpBridgeConfig {
-                caller,
-                data_paths: paths.clone(),
-                enforced_scope: None,
-                connect_timeout: Duration::from_secs(1),
-                rpc_timeout: Duration::from_secs(1),
-            },
-            factory,
-        );
-
-        let reply = server
-            .handle_jsonrpc_line(
-                r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"desktop_observe","arguments":{"view":"image"}}}"#,
-            )
-            .unwrap();
-        let content = reply["result"]["content"].as_array().unwrap();
-        assert_eq!(content.len(), 2);
-        assert_eq!(content[1]["type"], "image");
-        assert_eq!(content[1]["data"], "AAAA");
-        // Empty `data_base64` key is completely omitted via skip_serializing_if
-        assert!(reply["result"]["structuredContent"]["image"]
-            .get("data_base64")
-            .is_none());
-
-        let _ = std::fs::remove_dir_all(&paths.root);
-    }
-
-    #[test]
-    fn rejects_null_id_and_marks_unknown_tool_is_error_true() {
-        let factory = Arc::new(MockFactory::new());
-        let paths = temp_paths("proto");
-        let mut server = McpStdioServer::new(
-            McpBridgeConfig {
-                caller: CallerCard::new("antigravity", "c", None, false),
-                data_paths: paths.clone(),
-                enforced_scope: None,
-                connect_timeout: Duration::from_secs(1),
-                rpc_timeout: Duration::from_secs(1),
-            },
-            factory,
-        );
-
-        let null_id = server
-            .handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#)
-            .unwrap();
-        assert_eq!(null_id["error"]["code"], -32600);
-
-        let unknown_tool = server
-            .handle_jsonrpc_line(
-                r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"desktop_skill","arguments":{}}}"#,
-            )
-            .unwrap();
-        assert_eq!(unknown_tool["result"]["isError"], true);
-
-        let _ = std::fs::remove_dir_all(&paths.root);
-    }
-
-    #[test]
-    fn same_bridge_control_bypasses_blocked_act_batch() {
-        struct BlockingBusinessConn {
-            entered_wait: Arc<(Mutex<bool>, std::sync::Condvar)>,
-            gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
-            hello_sent: bool,
-            disconnect: DisconnectSignal,
-        }
-        impl PipeConnection for BlockingBusinessConn {
-            fn write_line(&mut self, _line: &str) -> Result<(), PipeError> {
-                Ok(())
-            }
-            fn read_line(&mut self, _timeout: Duration) -> Result<String, PipeError> {
-                if !self.hello_sent {
-                    self.hello_sent = true;
-                    return Ok(r#"{"id":2,"result":{"version":1,"ocr_available":false,"capabilities":["desktop_status","desktop_observe","desktop_act_batch","desktop_control"]}}"#.into());
-                }
-                // Signal that the business request is actively blocked inside read_line
-                {
-                    let (lock, cv) = &*self.entered_wait;
-                    *lock.lock().unwrap() = true;
-                    cv.notify_all();
-                }
-                // Block act_batch until control stop releases the gate!
-                let (lock, cv) = &*self.gate;
-                let mut released = lock.lock().unwrap();
-                while !*released {
-                    released = cv.wait(released).unwrap();
-                }
-                Ok(r#"{"id":1,"result":{"ok":false,"operation_id":"op-slow","phase":"cancelled","effect":"none","completed":0,"stopped_at":1,"code":"user_control"}}"#.into())
-            }
-            fn disconnect_signal(&self) -> DisconnectSignal {
-                self.disconnect.clone()
-            }
-            fn close(&mut self) {}
-        }
-
-        struct UnblockingControlConn {
-            gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
-            last_id: u64,
-            ctrl_hits: Arc<AtomicUsize>,
-            disconnect: DisconnectSignal,
-        }
-        impl PipeConnection for UnblockingControlConn {
-            fn write_line(&mut self, line: &str) -> Result<(), PipeError> {
-                let req: IpcRequest = decode_jsonl_line(line).unwrap();
-                self.last_id = req.id;
-                self.ctrl_hits.fetch_add(1, Ordering::SeqCst);
-                let (lock, cv) = &*self.gate;
-                *lock.lock().unwrap() = true;
-                cv.notify_all();
-                Ok(())
-            }
-            fn read_line(&mut self, _timeout: Duration) -> Result<String, PipeError> {
-                Ok(format!(
-                    r#"{{"id":{},"result":{{"ok":true,"action":"stop","state":"idle","control_epoch":5}}}}"#,
-                    self.last_id
-                ))
-            }
-            fn disconnect_signal(&self) -> DisconnectSignal {
-                self.disconnect.clone()
-            }
-            fn close(&mut self) {}
-        }
-
-        struct BlockingFactory {
-            entered_wait: Arc<(Mutex<bool>, std::sync::Condvar)>,
-            gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
-            ctrl_hits: Arc<AtomicUsize>,
-        }
-        impl PipeClientFactory for BlockingFactory {
-            fn connect_business(&self, _t: Duration) -> Result<Box<dyn PipeConnection>, PipeError> {
-                Ok(Box::new(BlockingBusinessConn {
-                    entered_wait: Arc::clone(&self.entered_wait),
-                    gate: Arc::clone(&self.gate),
-                    hello_sent: false,
-                    disconnect: DisconnectSignal::new(),
-                }))
-            }
-            fn connect_control(&self, _t: Duration) -> Result<Box<dyn PipeConnection>, PipeError> {
-                Ok(Box::new(UnblockingControlConn {
-                    gate: Arc::clone(&self.gate),
-                    last_id: 0,
-                    ctrl_hits: Arc::clone(&self.ctrl_hits),
-                    disconnect: DisconnectSignal::new(),
-                }))
-            }
-        }
-
-        struct NotifyingBuf {
-            buf: Arc<Mutex<Vec<u8>>>,
-            reply_lines: Arc<(Mutex<usize>, std::sync::Condvar)>,
-        }
-        impl Write for NotifyingBuf {
-            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-                let newlines = data.iter().filter(|&&b| b == b'\n').count();
-                self.buf.lock().unwrap().extend_from_slice(data);
-                if newlines > 0 {
-                    let (lock, cv) = &*self.reply_lines;
-                    *lock.lock().unwrap() += newlines;
-                    cv.notify_all();
-                }
-                Ok(data.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let entered_wait = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-        let ctrl_hits = Arc::new(AtomicUsize::new(0));
-        let reply_lines = Arc::new((Mutex::new(0usize), std::sync::Condvar::new()));
-        let factory = Arc::new(BlockingFactory {
-            entered_wait: Arc::clone(&entered_wait),
-            gate: Arc::clone(&gate),
-            ctrl_hits: Arc::clone(&ctrl_hits),
-        });
-        let paths = temp_paths("fast_ctrl");
-        let server = McpStdioServer::new(
-            McpBridgeConfig {
-                caller: CallerCard::new("antigravity", "conv-fast", None, true),
-                data_paths: paths.clone(),
-                enforced_scope: None,
-                connect_timeout: Duration::from_secs(1),
-                rpc_timeout: Duration::from_secs(5),
-            },
-            factory.clone(),
-        );
-
-        let act_line = concat!(
-            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"desktop_act_batch","arguments":{"operation_id":"op-slow","steps":[{"action":"type_text","target":{"ref":"@s8:e2"},"text":"春天来了"}]}}}"#,
-            "\n"
-        );
-        let ctrl_line = concat!(
-            r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"desktop_control","arguments":{"action":"stop"}}}"#,
-            "\n"
-        );
-
-        struct StagedStdin {
-            step: usize,
-            act_line: Vec<u8>,
-            ctrl_line: Vec<u8>,
-            entered_wait: Arc<(Mutex<bool>, std::sync::Condvar)>,
-            reply_lines: Arc<(Mutex<usize>, std::sync::Condvar)>,
-        }
-        impl std::io::Read for StagedStdin {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                match self.step {
-                    0 => {
-                        self.step = 1;
-                        let n = self.act_line.len().min(buf.len());
-                        buf[..n].copy_from_slice(&self.act_line[..n]);
-                        Ok(n)
-                    }
-                    1 => {
-                        // Wait until desktop_act_batch is genuinely blocked inside business pipe read_line!
-                        let (lock, cv) = &*self.entered_wait;
-                        let mut entered = lock.lock().unwrap();
-                        while !*entered {
-                            entered = cv.wait(entered).unwrap();
-                        }
-                        self.step = 2;
-                        let n = self.ctrl_line.len().min(buf.len());
-                        buf[..n].copy_from_slice(&self.ctrl_line[..n]);
-                        Ok(n)
-                    }
-                    _ => {
-                        // Hold stdin open until BOTH JSON-RPC replies have been written to stdout
-                        let (lock, cv) = &*self.reply_lines;
-                        let mut count = lock.lock().unwrap();
-                        while *count < 2 {
-                            count = cv.wait(count).unwrap();
-                        }
-                        Ok(0)
-                    }
-                }
-            }
-        }
-
-        let reader = std::io::BufReader::new(StagedStdin {
-            step: 0,
-            act_line: act_line.as_bytes().to_vec(),
-            ctrl_line: ctrl_line.as_bytes().to_vec(),
-            entered_wait,
-            reply_lines: Arc::clone(&reply_lines),
-        });
-        let out_bytes = Arc::new(Mutex::new(Vec::new()));
-        server
-            .run_stdio(
-                reader,
-                NotifyingBuf {
-                    buf: Arc::clone(&out_bytes),
-                    reply_lines,
-                },
-            )
-            .unwrap();
-
-        assert!(ctrl_hits.load(Ordering::SeqCst) >= 1);
-        let text = String::from_utf8(out_bytes.lock().unwrap().clone()).unwrap();
-        let lines: Vec<Value> = text
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect();
-        assert_eq!(lines.len(), 2);
-        assert!(lines.iter().any(|v| v["id"] == 11 && v["result"]["structuredContent"]["ok"] == true));
-        assert!(lines.iter().any(|v| v["id"] == 10 && v["result"]["structuredContent"]["phase"] == "cancelled"));
-
-        let _ = std::fs::remove_dir_all(&paths.root);
-    }
-
-    #[test]
-    fn stdin_eof_drops_queued_writes_without_sending_user_stop() {
-        use std::io::Cursor;
-
-        struct EofTestConn {
-            hello_sent: bool,
-            disconnect: DisconnectSignal,
-            act_writes: Arc<AtomicUsize>,
-            first_started: Arc<(Mutex<bool>, std::sync::Condvar)>,
-        }
-        impl PipeConnection for EofTestConn {
-            fn write_line(&mut self, line: &str) -> Result<(), PipeError> {
-                if line.contains("desktop_act_batch") {
-                    self.act_writes.fetch_add(1, Ordering::SeqCst);
-                    let (lock, cv) = &*self.first_started;
-                    *lock.lock().unwrap() = true;
-                    cv.notify_all();
-                }
-                Ok(())
-            }
-            fn read_line(&mut self, _timeout: Duration) -> Result<String, PipeError> {
-                if !self.hello_sent {
-                    self.hello_sent = true;
-                    return Ok(r#"{"id":2,"result":{"version":1,"ocr_available":false,"capabilities":["desktop_status","desktop_observe","desktop_act_batch","desktop_control"]}}"#.into());
-                }
-                // Wait until EOF triggers disconnect_signal (simulating WinConnection external abort)
-                for _ in 0..200 {
-                    if self.disconnect.is_triggered() {
-                        return Err(PipeError::Disconnected("aborted on stdin EOF".into()));
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(PipeError::Timeout("timed out".into()))
-            }
-            fn disconnect_signal(&self) -> DisconnectSignal {
-                self.disconnect.clone()
-            }
-            fn close(&mut self) {
-                self.disconnect.trigger();
-            }
-        }
-
-        struct EofFactory {
-            act_writes: Arc<AtomicUsize>,
-            control_connects: Arc<AtomicUsize>,
-            first_started: Arc<(Mutex<bool>, std::sync::Condvar)>,
-        }
-        impl PipeClientFactory for EofFactory {
-            fn connect_business(&self, _t: Duration) -> Result<Box<dyn PipeConnection>, PipeError> {
-                Ok(Box::new(EofTestConn {
-                    hello_sent: false,
-                    disconnect: DisconnectSignal::new(),
-                    act_writes: Arc::clone(&self.act_writes),
-                    first_started: Arc::clone(&self.first_started),
-                }))
-            }
-            fn connect_control(&self, _t: Duration) -> Result<Box<dyn PipeConnection>, PipeError> {
-                self.control_connects.fetch_add(1, Ordering::SeqCst);
-                Err(PipeError::Offline("control must not be called on EOF".into()))
-            }
-        }
-
-        let act_writes = Arc::new(AtomicUsize::new(0));
-        let control_connects = Arc::new(AtomicUsize::new(0));
-        let first_started = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-        let factory = Arc::new(EofFactory {
-            act_writes: Arc::clone(&act_writes),
-            control_connects: Arc::clone(&control_connects),
-            first_started,
-        });
-        let paths = temp_paths("eof_drop");
-        let server = McpStdioServer::new(
-            McpBridgeConfig {
-                caller: CallerCard::new("antigravity", "conv-eof", None, true),
-                data_paths: paths.clone(),
-                enforced_scope: None,
-                connect_timeout: Duration::from_secs(1),
-                rpc_timeout: Duration::from_secs(2),
-            },
-            factory,
-        );
-
-        // Two writes queued immediately before EOF; the second queued write MUST NOT run,
-        // and NO synthetic desktop_control(stop) may be sent!
-        let input = concat!(
-            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"desktop_act_batch","arguments":{"operation_id":"op-1","steps":[{"action":"type_text","target":{"ref":"@s8:e2"},"text":"一"}]}}}"#,
-            "\n",
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_act_batch","arguments":{"operation_id":"op-2","steps":[{"action":"type_text","target":{"ref":"@s8:e2"},"text":"二"}]}}}"#,
-            "\n"
-        );
-        server
-            .run_stdio(Cursor::new(input.as_bytes()), std::io::sink())
-            .unwrap();
-
-        // Queued second write execution count is strictly 0 (at most first write started before EOF, or 0 if EOF won race).
-        assert!(act_writes.load(Ordering::SeqCst) <= 1);
-        assert_eq!(
-            control_connects.load(Ordering::SeqCst),
-            0,
-            "stdin EOF must NEVER send synthetic desktop_control(stop) that could clear UserTakeover"
-        );
-
-        let _ = std::fs::remove_dir_all(&paths.root);
-    }
-
-    #[test]
-    fn stdin_eof_during_hello_handshake_blocks_business_forward_with_zero_writes() {
-        // Deterministic race reproduction:
-        // 1. Worker dequeues `desktop_act_batch`, connects pipe, sends `hello`, and blocks in `hello` read_line.
-        // 2. While `hello` is blocked, stdin delivers EOF -> `eof_reached = true` under `active_disconnect_slot`.
-        // 3. Test then releases `hello` response -> worker MUST immediately abort before writing `desktop_act_batch`,
-        //    leaving forwarded writes == 0, reconnects == 0, control connects == 0, and local op_store clean!
-        let hello_entered = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-        let release_hello = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-        let business_connects = Arc::new(AtomicUsize::new(0));
-        let forwarded_writes = Arc::new(AtomicUsize::new(0));
-        let control_connects = Arc::new(AtomicUsize::new(0));
-
-        struct HelloBarrierConn {
-            hello_entered: Arc<(Mutex<bool>, std::sync::Condvar)>,
-            release_hello: Arc<(Mutex<bool>, std::sync::Condvar)>,
-            forwarded_writes: Arc<AtomicUsize>,
-            disconnect: DisconnectSignal,
-            hello_done: bool,
-        }
-        impl PipeConnection for HelloBarrierConn {
-            fn write_line(&mut self, line: &str) -> Result<(), PipeError> {
-                if !line.contains("\"method\":\"hello\"") {
-                    self.forwarded_writes.fetch_add(1, Ordering::SeqCst);
-                }
-                Ok(())
-            }
-            fn read_line(&mut self, _timeout: Duration) -> Result<String, PipeError> {
-                if !self.hello_done {
-                    self.hello_done = true;
-                    {
-                        let (lock, cv) = &*self.hello_entered;
-                        *lock.lock().unwrap() = true;
-                        cv.notify_all();
-                    }
-                    {
-                        let (lock, cv) = &*self.release_hello;
-                        let mut rel = lock.lock().unwrap();
-                        while !*rel {
-                            rel = cv.wait(rel).unwrap();
-                        }
-                    }
-                    return Ok(r#"{"id":2,"result":{"version":1,"ocr_available":false,"capabilities":["desktop_status","desktop_observe","desktop_act_batch","desktop_control"]}}"#.into());
-                }
-                Err(PipeError::Disconnected("should not reach second read".into()))
-            }
-            fn disconnect_signal(&self) -> DisconnectSignal {
-                self.disconnect.clone()
-            }
-            fn close(&mut self) {
-                self.disconnect.trigger();
-            }
-        }
-
-        struct HelloBarrierFactory {
-            hello_entered: Arc<(Mutex<bool>, std::sync::Condvar)>,
-            release_hello: Arc<(Mutex<bool>, std::sync::Condvar)>,
-            business_connects: Arc<AtomicUsize>,
-            forwarded_writes: Arc<AtomicUsize>,
-            control_connects: Arc<AtomicUsize>,
-        }
-        impl PipeClientFactory for HelloBarrierFactory {
-            fn connect_business(&self, _t: Duration) -> Result<Box<dyn PipeConnection>, PipeError> {
-                self.business_connects.fetch_add(1, Ordering::SeqCst);
-                Ok(Box::new(HelloBarrierConn {
-                    hello_entered: Arc::clone(&self.hello_entered),
-                    release_hello: Arc::clone(&self.release_hello),
-                    forwarded_writes: Arc::clone(&self.forwarded_writes),
-                    disconnect: DisconnectSignal::new(),
-                    hello_done: false,
-                }))
-            }
-            fn connect_control(&self, _t: Duration) -> Result<Box<dyn PipeConnection>, PipeError> {
-                self.control_connects.fetch_add(1, Ordering::SeqCst);
-                Err(PipeError::Offline("must not call control on EOF".into()))
-            }
-        }
-
-        struct BarrierStdin {
-            payload: Option<Vec<u8>>,
-            hello_entered: Arc<(Mutex<bool>, std::sync::Condvar)>,
-            release_hello: Arc<(Mutex<bool>, std::sync::Condvar)>,
-        }
-        impl std::io::Read for BarrierStdin {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                if let Some(data) = self.payload.take() {
-                    let n = data.len().min(buf.len());
-                    buf[..n].copy_from_slice(&data[..n]);
-                    return Ok(n);
-                }
-                // Wait until worker is squarely inside `hello` handshake, then return EOF
-                // and schedule `release_hello` right after `run_stdio` flips `eof_reached = true`.
-                {
-                    let (lock, cv) = &*self.hello_entered;
-                    let mut entered = lock.lock().unwrap();
-                    while !*entered {
-                        entered = cv.wait(entered).unwrap();
-                    }
-                }
-                let rel = Arc::clone(&self.release_hello);
-                thread::spawn(move || {
-                    thread::sleep(Duration::from_millis(25));
-                    let (lock, cv) = &*rel;
-                    *lock.lock().unwrap() = true;
-                    cv.notify_all();
-                });
-                Ok(0)
-            }
-        }
-
-        let factory = Arc::new(HelloBarrierFactory {
-            hello_entered: Arc::clone(&hello_entered),
-            release_hello: Arc::clone(&release_hello),
-            business_connects: Arc::clone(&business_connects),
-            forwarded_writes: Arc::clone(&forwarded_writes),
-            control_connects: Arc::clone(&control_connects),
-        });
-        let paths = temp_paths("eof_hello_race");
-        let caller = CallerCard::new("antigravity", "conv-hello-eof", None, true);
-        let server = McpStdioServer::new(
-            McpBridgeConfig {
-                caller: caller.clone(),
-                data_paths: paths.clone(),
-                enforced_scope: None,
-                connect_timeout: Duration::from_secs(2),
-                rpc_timeout: Duration::from_secs(2),
-            },
-            factory,
-        );
-
-        let line = concat!(
-            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"desktop_act_batch","arguments":{"operation_id":"op-hello-race","steps":[{"action":"type_text","target":{"ref":"@s8:e2"},"text":"春天来了"}]}}}"#,
-            "\n"
-        );
-        let reader = std::io::BufReader::new(BarrierStdin {
-            payload: Some(line.as_bytes().to_vec()),
-            hello_entered,
-            release_hello,
-        });
-        server.run_stdio(reader, std::io::sink()).unwrap();
-
-        assert_eq!(
-            forwarded_writes.load(Ordering::SeqCst),
-            0,
-            "EOF during hello MUST block business write with strictly 0 forwarded requests"
-        );
-        assert_eq!(
-            business_connects.load(Ordering::SeqCst),
-            1,
-            "EOF must never trigger a reconnect"
-        );
-        assert_eq!(control_connects.load(Ordering::SeqCst), 0);
-
-        // Local bridge op_store must NOT leave a phantom unresolved entry for an unsent operation!
-        let reloaded = BridgeOpStore::load_for_caller(&paths.root, &caller);
-        assert!(
-            reloaded.unresolved().is_empty(),
-            "unsent operation aborted before wire write must be cleared from bridge op_store"
-        );
-
-        let _ = std::fs::remove_dir_all(&paths.root);
-    }
-
-    #[test]
-    fn stdin_eof_preserves_user_takeover_without_sending_stop_and_aborts_in_flight_observe() {
-        // Verify that an in-flight `desktop_observe` is also aborted via DisconnectSignal on stdin EOF,
-        // and that zero `desktop_control(stop)` messages are sent so daemon-side `UserTakeover` stays intact.
-        let observe_started = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-        let observe_aborted = Arc::new(AtomicBool::new(false));
-        let control_connects = Arc::new(AtomicUsize::new(0));
-
-        struct ObserveConn {
-            hello_done: bool,
-            disconnect: DisconnectSignal,
-            observe_started: Arc<(Mutex<bool>, std::sync::Condvar)>,
-            observe_aborted: Arc<AtomicBool>,
-        }
-        impl PipeConnection for ObserveConn {
-            fn write_line(&mut self, line: &str) -> Result<(), PipeError> {
-                if line.contains("desktop_observe") {
-                    let (lock, cv) = &*self.observe_started;
-                    *lock.lock().unwrap() = true;
-                    cv.notify_all();
-                }
-                Ok(())
-            }
-            fn read_line(&mut self, _timeout: Duration) -> Result<String, PipeError> {
-                if !self.hello_done {
-                    self.hello_done = true;
-                    return Ok(r#"{"id":2,"result":{"version":1,"ocr_available":false,"capabilities":["desktop_status","desktop_observe","desktop_act_batch","desktop_control"]}}"#.into());
-                }
-                for _ in 0..400 {
-                    if self.disconnect.is_triggered() {
-                        self.observe_aborted.store(true, Ordering::SeqCst);
-                        return Err(PipeError::Disconnected("observe aborted on stdin EOF".into()));
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
-                Err(PipeError::Timeout("observe did not abort on EOF".into()))
-            }
-            fn disconnect_signal(&self) -> DisconnectSignal {
-                self.disconnect.clone()
-            }
-            fn close(&mut self) {
-                self.disconnect.trigger();
-            }
-        }
-
-        struct ObserveFactory {
-            observe_started: Arc<(Mutex<bool>, std::sync::Condvar)>,
-            observe_aborted: Arc<AtomicBool>,
-            control_connects: Arc<AtomicUsize>,
-        }
-        impl PipeClientFactory for ObserveFactory {
-            fn connect_business(&self, _t: Duration) -> Result<Box<dyn PipeConnection>, PipeError> {
-                Ok(Box::new(ObserveConn {
-                    hello_done: false,
-                    disconnect: DisconnectSignal::new(),
-                    observe_started: Arc::clone(&self.observe_started),
-                    observe_aborted: Arc::clone(&self.observe_aborted),
-                }))
-            }
-            fn connect_control(&self, _t: Duration) -> Result<Box<dyn PipeConnection>, PipeError> {
-                self.control_connects.fetch_add(1, Ordering::SeqCst);
-                Err(PipeError::Offline("control must not be touched".into()))
-            }
-        }
-
-        struct ObserveStdin {
-            payload: Option<Vec<u8>>,
-            observe_started: Arc<(Mutex<bool>, std::sync::Condvar)>,
-        }
-        impl std::io::Read for ObserveStdin {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                if let Some(data) = self.payload.take() {
-                    let n = data.len().min(buf.len());
-                    buf[..n].copy_from_slice(&data[..n]);
-                    return Ok(n);
-                }
-                let (lock, cv) = &*self.observe_started;
-                let mut started = lock.lock().unwrap();
-                while !*started {
-                    started = cv.wait(started).unwrap();
-                }
-                Ok(0)
-            }
-        }
-
-        let factory = Arc::new(ObserveFactory {
-            observe_started: Arc::clone(&observe_started),
-            observe_aborted: Arc::clone(&observe_aborted),
-            control_connects: Arc::clone(&control_connects),
-        });
-        let paths = temp_paths("eof_observe_abort");
-        let server = McpStdioServer::new(
-            McpBridgeConfig {
-                caller: CallerCard::new("antigravity", "conv-obs-eof", None, true),
-                data_paths: paths.clone(),
-                enforced_scope: None,
-                connect_timeout: Duration::from_secs(1),
-                rpc_timeout: Duration::from_secs(2),
-            },
-            factory,
-        );
-        let line = concat!(
-            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"desktop_observe","arguments":{"view":"tree"}}}"#,
-            "\n"
-        );
-        let reader = std::io::BufReader::new(ObserveStdin {
-            payload: Some(line.as_bytes().to_vec()),
-            observe_started,
-        });
-        server.run_stdio(reader, std::io::sink()).unwrap();
-
-        assert!(
-            observe_aborted.load(Ordering::SeqCst),
-            "in-flight desktop_observe must be aborted via DisconnectSignal on stdin EOF"
-        );
-        assert_eq!(control_connects.load(Ordering::SeqCst), 0);
-
-        let _ = std::fs::remove_dir_all(&paths.root);
-    }
-}
+#[path = "server_tests.rs"]
+mod tests;

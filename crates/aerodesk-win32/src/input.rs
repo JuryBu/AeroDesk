@@ -28,8 +28,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, GetRegisteredRawInputDevices, RegisterRawInputDevices, HRAWINPUT, RAWINPUT,
-    RAWINPUTDEVICE, RAWINPUTDEVICE_FLAGS, RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT,
-    RIM_TYPEKEYBOARD,
+    RAWINPUTDEVICE, RAWINPUTDEVICE_FLAGS, RAWINPUTHEADER, RAWKEYBOARD, RAWMOUSE, RIDEV_INPUTSINK,
+    RIDEV_REMOVE, RID_INPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -39,6 +39,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     QS_ALLINPUT, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_HOTKEY, WM_INPUT,
     WM_NCDESTROY, WM_QUIT, WNDCLASSW,
 };
+
+mod gestures;
+pub(crate) use gestures::{gesture, Gesture};
 
 const DEFAULT_HOTKEY: &str = "Ctrl+Alt+Shift+Esc";
 const HOTKEY_ID: i32 = 1;
@@ -63,6 +66,7 @@ struct Monitor {
     stopped: AtomicBool,
     ready: AtomicBool,
     marker: usize,
+    emergency: Hotkey,
     started: Instant,
     pulses: [AtomicU64; 2],
     writer: Mutex<()>,
@@ -150,6 +154,7 @@ impl InputGuard {
                 stopped: AtomicBool::new(false),
                 ready: AtomicBool::new(false),
                 marker: next_marker(),
+                emergency: hotkey,
                 started: Instant::now(),
                 pulses: [AtomicU64::new(0), AtomicU64::new(0)],
                 writer: Mutex::new(()),
@@ -210,12 +215,7 @@ pub fn type_text(
     target_is_current: impl FnMut() -> bool,
     connected: impl Fn() -> bool,
 ) -> Result<(), String> {
-    let monitor = ACTIVE
-        .lock()
-        .map_err(|_| "无法读取键鼠监视占用")?
-        .upgrade()
-        .filter(|monitor| eq(monitor.cancel.as_ref(), cancel))
-        .ok_or("没有本次操控的键鼠接管监视")?;
+    let monitor = active_monitor(cancel)?;
     let _writer = monitor
         .writer
         .try_lock()
@@ -240,6 +240,15 @@ pub fn type_text(
             })
         },
     )
+}
+
+fn active_monitor(cancel: &AtomicBool) -> Result<Arc<Monitor>, String> {
+    ACTIVE
+        .lock()
+        .map_err(|_| "无法读取键鼠监视占用")?
+        .upgrade()
+        .filter(|monitor| eq(monitor.cancel.as_ref(), cancel))
+        .ok_or_else(|| "没有本次操控的键鼠接管监视".into())
 }
 
 fn guarded_send(
@@ -623,7 +632,7 @@ impl Drop for RawMonitor {
 }
 
 fn requires_handoff(header: &RAWINPUTHEADER, extra: u32, marker: usize) -> bool {
-    header.dwType != RIM_TYPEKEYBOARD.0
+    (header.dwType != RIM_TYPEKEYBOARD.0 && header.dwType != RIM_TYPEMOUSE.0)
         || !header.hDevice.0.is_null()
         || marker == 0
         || extra as usize != marker
@@ -641,20 +650,27 @@ fn physical_input(message_data: LPARAM) -> bool {
             size_of::<RAWINPUTHEADER>() as u32,
         )
     };
-    if read == u32::MAX || read < packet.header.dwSize || packet.header.dwType != RIM_TYPEKEYBOARD.0
-    {
+    if read == u32::MAX || read < packet.header.dwSize {
         return true;
     }
+    let Some(payload) = (packet.header.dwSize as usize).checked_sub(size_of::<RAWINPUTHEADER>())
+    else {
+        return true;
+    };
+    let extra = if packet.header.dwType == RIM_TYPEKEYBOARD.0 && payload >= size_of::<RAWKEYBOARD>()
+    {
+        unsafe { packet.data.keyboard.ExtraInformation }
+    } else if packet.header.dwType == RIM_TYPEMOUSE.0 && payload >= size_of::<RAWMOUSE>() {
+        unsafe { packet.data.mouse.ulExtraInformation }
+    } else {
+        return true;
+    };
     let marker = CALLBACK_MONITOR
         .try_with(|slot| slot.get().map(|monitor| monitor.marker))
         .ok()
         .flatten()
         .unwrap_or_default();
-    requires_handoff(
-        &packet.header,
-        unsafe { packet.data.keyboard.ExtraInformation },
-        marker,
-    )
+    requires_handoff(&packet.header, extra, marker)
 }
 
 unsafe extern "system" fn raw_window_proc(
@@ -723,6 +739,7 @@ fn raw_registrations<Value>(
     ))
 }
 
+#[derive(Clone, Copy)]
 struct Hotkey {
     modifiers: HOT_KEY_MODIFIERS,
     key: u32,
@@ -780,7 +797,7 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
-    fn only_our_tagged_device_less_keyboard_events_are_exempt() {
+    fn only_our_tagged_device_less_keyboard_and_mouse_events_are_exempt() {
         let marker = next_marker();
         assert_ne!(marker, 0);
         assert_eq!(marker, marker as u32 as usize);
@@ -794,8 +811,15 @@ mod tests {
         header.hDevice = HANDLE(std::ptr::dangling_mut());
         assert!(requires_handoff(&header, marker as u32, marker));
         header.hDevice = HANDLE::default();
-        header.dwType = windows::Win32::UI::Input::RIM_TYPEMOUSE.0;
+        header.dwType = RIM_TYPEMOUSE.0;
         assert!(requires_handoff(&header, 0, marker));
+        assert!(!requires_handoff(&header, marker as u32, marker));
+        assert!(requires_handoff(&header, marker as u32 ^ 1, marker));
+        assert!(requires_handoff(&header, 0, 0));
+        header.hDevice = HANDLE(std::ptr::dangling_mut());
+        assert!(requires_handoff(&header, marker as u32, marker));
+        header.hDevice = HANDLE::default();
+        header.dwType = u32::MAX;
         assert!(requires_handoff(&header, marker as u32, marker));
     }
 

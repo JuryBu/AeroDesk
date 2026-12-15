@@ -3,9 +3,10 @@
 面向 Windows 的轻量、高速、人类绝对优先的原生常驻桌面操控引擎（Rust 优先）。
 
 - **一核双用**：单一常驻本地守护进程，既对外提供极简薄 MCP 接口（服务名 `aero-desk`，供 Antigravity / Codex / Claude Code 共享），也作为「AI 虚拟助手（冬）」活体大脑（`winter-kernel`）的唯一桌面操控执行器。
-- **当前状态（2026-12-16 · Phase 1A 实机通关，Phase 1B 纯后台推进中）**：
-  - **已实现并实机通过（Phase 1A）**：单一原生 Rust 二进制 `aerodesk.exe`（`daemon` / `mcp` / `uia-worker` / `shutdown`），同会话受限命名管道 + 全机互斥锁 + 持久化幂等台账 + 极薄 4 工具 stdio MCP 桥（`desktop_status` / `desktop_observe` / `desktop_act_batch` / `desktop_control`）+ DXGI 抓帧 + 无窗 MTA UIA3 + 逐字读回背压与 Yogo 淡粉无自污染边缘荧光（`WDA_EXCLUDEFROMCAPTURE`）；84/84 自动化测试与记事本写读回、两类断线零重打、真人物理晃鼠 310→310 零余字秒停（单次观测 ~55 ms 熄灯）及四维清场全部通过。
-  - **尚未实现 / 保持冻结**：Phase 1B（`desktop_windows` / `desktop_zoom` / `desktop_launch_app` / 扩展动作与零额外弹窗授权范围）正在纯后台开发中；未实现的 `desktop_skill` 绝不挂空工具；尚未接入 `winter-kernel`、尚未注册宿主 MCP、旧插件目录保持原地只读冻结。
+- **当前状态（2026-12-16 · Phase 1A 核心真机通关，Phase 1B 纯后台与无窗复核已通过）**：
+  - **Phase 1A（已实现并完成核心前台实机验证）**：单一原生 Rust 二进制 `aerodesk.exe`（`daemon` / `mcp` / `uia-worker` / `shutdown`），同会话受限命名管道 + 全机互斥锁 + 持久化幂等台账 + 极薄 stdio MCP 桥（服务名 `aero-desk`）+ DXGI 抓帧 + 无窗 MTA UIA3 + 逐字读回背压与 Yogo 淡粉无自污染边缘荧光（`WDA_EXCLUDEFROMCAPTURE`）；记事本写读回、真人物理晃鼠 310→310 零余字秒停（单次观测 ~55 ms 熄灯，非停止发事件延迟分布）及四维清场已在新版实机通过（两类断线零重打已在逐字读回调整前实测通过，新版同版断线、最新加厚粉边截屏穿透与资源复采留待后续前台窗口顺手补齐）。
+  - **Phase 1B（纯后台实现与隔离/无窗复核已通过，真实前台待约验证）**：补齐 7 个现役能力驱动 MCP 工具（新增 `desktop_windows` / `desktop_zoom` / `desktop_launch_app`）、9 类动作批处理与 `Submitted / Unverified` 诚实回执、控件优先执行（结果不明不隐式退回鼠标重打）、绑定原图与控制代次的局部放大裁切、基于调用者名片与已授范围的零额外弹窗确认机制（支持宿主侧 `--read-only` / `--scope-file` 严格约束），以及现代第三方输入框兼容修复。全仓 152/152 项自动化测试（含真实隔离命名管道启动回执丢失恢复、模拟收件箱已授权连发零弹窗 / 错收件人拦截 / 断线零重放）与同版无窗二进制黑盒验证全部通过；真实跨应用切窗、真实第三方目标识别与操作效果待后续约定前台窗口时真机验收。
+  - **尚未实现 / 保持冻结**：未实现的 `desktop_skill` 绝不挂空工具；尚未接入 `winter-kernel`、尚未注册宿主 MCP、旧插件目录保持原地只读冻结。
 
 ## 新对话阅读顺序（无需翻阅历史旧对话）
 

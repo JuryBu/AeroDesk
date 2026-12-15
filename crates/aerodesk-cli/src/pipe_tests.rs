@@ -8,6 +8,9 @@ use serde_json::json;
 use std::io::{self, BufReader, Cursor, Read, Write};
 use std::sync::mpsc;
 
+#[path = "pipe_tests/phase1b.rs"]
+mod phase1b;
+
 const WAIT: Duration = Duration::from_secs(5);
 
 struct Lines {
@@ -80,8 +83,10 @@ impl PipeClientFactory for Fault {
 
 impl PipeConnection for Droppable {
     fn write_line(&mut self, line: &str) -> Result<(), PipeError> {
-        self.writing =
-            serde_json::from_str::<Value>(line).unwrap()["method"] == "desktop_act_batch";
+        self.writing = matches!(
+            serde_json::from_str::<Value>(line).unwrap()["method"].as_str(),
+            Some("desktop_act_batch" | "desktop_launch_app")
+        );
         if self.writing {
             self.forwarded.fetch_add(1, Ordering::SeqCst);
         }
@@ -95,7 +100,9 @@ impl PipeConnection for Droppable {
                     Cut::AfterRead => {
                         let line = self.conn.read_line(timeout)?;
                         let reply = serde_json::from_str::<Value>(&line).unwrap();
+                        assert_eq!(reply["result"]["ok"], true);
                         assert_eq!(reply["result"]["phase"], "succeeded");
+                        assert_eq!(reply["result"]["effect"], "confirmed");
                     }
                     Cut::Halfway(midpoint) => midpoint.recv_timeout(WAIT).unwrap(),
                 }
@@ -162,9 +169,13 @@ impl Bridge {
     }
 
     fn call(&mut self, name: &str, arguments: Value) -> Value {
-        self.exchange(2, "tools/call", json!({"name":name, "arguments":arguments}))
-            ["structuredContent"]
-            .clone()
+        self.call_reply(name, arguments)["structuredContent"].clone()
+    }
+
+    fn call_reply(&mut self, name: &str, arguments: Value) -> Value {
+        let reply = self.exchange(2, "tools/call", json!({"name":name, "arguments":arguments}));
+        assert_eq!(reply["isError"], false, "{name}: {reply}");
+        reply
     }
 
     fn end(self) {

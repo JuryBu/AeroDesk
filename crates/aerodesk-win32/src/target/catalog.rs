@@ -1,0 +1,227 @@
+use super::process::Process;
+use super::{thread_and_pid, visible, Target, STALE};
+use aerodesk_protocol::{ErrorCode, NextHint, WindowSummary, WindowsRequest, WindowsResult};
+use windows::core::BOOL;
+use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetShellWindow,
+    GetWindowLongW, IsIconic, IsWindowVisible, GWL_EXSTYLE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW,
+};
+
+pub(super) enum ScanError {
+    Stopped,
+    Windows(String),
+}
+
+unsafe extern "system" fn save_window(handle: HWND, data: LPARAM) -> BOOL {
+    unsafe { &mut *(data.0 as *mut Vec<HWND>) }.push(handle);
+    true.into()
+}
+
+fn enumerate() -> Result<Vec<HWND>, String> {
+    let mut windows = Vec::new();
+    unsafe {
+        EnumWindows(
+            Some(save_window),
+            LPARAM(&mut windows as *mut Vec<HWND> as isize),
+        )
+    }
+    .map_err(|error| format!("Windows 枚举窗口失败：{error}"))?;
+    Ok(windows)
+}
+
+fn offered(handle: HWND) -> bool {
+    if !visible(handle) || unsafe { GetShellWindow() } == handle {
+        return false;
+    }
+    let mut name = [0u16; 64];
+    let count = unsafe { GetClassNameW(handle, &mut name) }.max(0) as usize;
+    if matches!(
+        String::from_utf16_lossy(&name[..count]).as_str(),
+        "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    ) {
+        return false;
+    }
+    let style = unsafe { GetWindowLongW(handle, GWL_EXSTYLE) } as u32;
+    style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) == 0
+        || style & WS_EX_APPWINDOW.0 != 0
+        || unsafe { GetForegroundWindow() } == handle
+}
+
+pub(super) fn verify_hosted_app(handle: HWND, owner: &Process) -> Result<(), String> {
+    if !owner.app.eq_ignore_ascii_case("ApplicationFrameHost.exe") {
+        return Ok(());
+    }
+    let mut children = Vec::new();
+    unsafe {
+        let _ = EnumChildWindows(
+            Some(handle),
+            Some(save_window),
+            LPARAM(&mut children as *mut Vec<HWND> as isize),
+        );
+    }
+    let mut pids = Vec::new();
+    for child in children {
+        if unsafe { IsWindowVisible(child) }.as_bool() {
+            let (_, pid) = thread_and_pid(child);
+            if pid != 0 && pid != owner.pid && !pids.contains(&pid) {
+                Process::open(pid)?;
+                pids.push(pid);
+            }
+        }
+    }
+    if pids.is_empty() && !unsafe { IsIconic(handle) }.as_bool() {
+        return Err(STALE.into());
+    }
+    Ok(())
+}
+
+pub(super) fn scan(
+    allowed: &impl Fn() -> bool,
+    filter: impl Fn(HWND) -> bool,
+) -> Result<Vec<Target>, ScanError> {
+    if !allowed() {
+        return Err(ScanError::Stopped);
+    }
+    let enumerated = enumerate();
+    if !allowed() {
+        return Err(ScanError::Stopped);
+    }
+    let mut targets = Vec::new();
+    for handle in enumerated.map_err(ScanError::Windows)? {
+        if !allowed() {
+            return Err(ScanError::Stopped);
+        }
+        let candidate = if filter(handle) && offered(handle) {
+            Target::from_handle(handle).ok()
+        } else {
+            None
+        };
+        if !allowed() {
+            return Err(ScanError::Stopped);
+        }
+        targets.extend(candidate);
+    }
+    Ok(targets)
+}
+
+fn matches_query(window: &WindowSummary, query: &str) -> bool {
+    query.is_empty()
+        || window.title.to_lowercase().contains(query)
+        || window.app.to_lowercase().contains(query)
+        || window.window_id == query
+}
+
+pub(crate) fn list_windows(
+    request: &WindowsRequest,
+    epoch: u64,
+    allowed: impl Fn() -> bool,
+) -> WindowsResult {
+    let query = request
+        .query
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    let mut result = WindowsResult {
+        ok: false,
+        windows: Vec::new(),
+        control_epoch: Some(epoch),
+        code: None,
+        message: None,
+        next: None,
+        owner: None,
+    };
+    match scan(&allowed, |_| true) {
+        Ok(targets) => {
+            let foreground = unsafe { GetForegroundWindow() };
+            result.windows = targets
+                .into_iter()
+                .filter(|target| target.same_instance() && matches_query(&target.window, &query))
+                .map(|target| {
+                    let focused = target.handle() == foreground;
+                    WindowSummary {
+                        focused,
+                        ..target.window
+                    }
+                })
+                .collect();
+            result.ok = true;
+        }
+        Err(ScanError::Windows(message)) => {
+            result.code = Some(ErrorCode::InternalError);
+            result.message = Some(message);
+            result.next = Some(NextHint::Reobserve);
+        }
+        Err(ScanError::Stopped) => {
+            result.code = Some(ErrorCode::UserControl);
+            result.next = Some(NextHint::ObserveAfterResume);
+        }
+    }
+    result
+}
+
+fn reference_parts(window_id: &str) -> Option<(u32, usize)> {
+    let mut parts = window_id.strip_prefix('w')?.split('-');
+    let pid = u32::from_str_radix(parts.next()?, 16).ok()?;
+    let hwnd = usize::from_str_radix(parts.next()?, 16).ok()?;
+    let thread_id = u32::from_str_radix(parts.next()?, 16).ok()?;
+    let started = u64::from_str_radix(parts.next()?, 16).ok()?;
+    let class_atom = u32::from_str_radix(parts.next()?, 16).ok()?;
+    (pid != 0
+        && hwnd != 0
+        && thread_id != 0
+        && started != 0
+        && class_atom != 0
+        && parts.next().is_none())
+    .then_some((pid, hwnd))
+}
+
+pub(crate) fn lookup(window_id: &str) -> Result<Target, String> {
+    let (pid, hwnd) = reference_parts(window_id).ok_or(STALE)?;
+    let handle = enumerate()?
+        .into_iter()
+        .find(|handle| handle.0 as usize == hwnd && thread_and_pid(*handle).1 == pid)
+        .ok_or(STALE)?;
+    let target = Target::from_handle(handle)?;
+    if target.window.window_id != window_id {
+        return Err(STALE.into());
+    }
+    Ok(target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reference_parsing_requires_window_and_process_identity() {
+        assert_eq!(reference_parts("wff-ab-cd-ef-13"), Some((255, 171)));
+        assert!(reference_parts("wff-ab").is_none());
+        assert!(reference_parts("wff-ab-cd-0-13").is_none());
+        assert!(reference_parts("wff-ab-cd-ef-13-extra").is_none());
+    }
+
+    #[test]
+    fn query_keeps_distinct_duplicate_titles() {
+        let first = WindowSummary {
+            window_id: "w11-12-13-14-15".into(),
+            hwnd: 18,
+            pid: 17,
+            app: "Editor.exe".into(),
+            title: "支付功能说明".into(),
+            focused: true,
+            bounds: [0, 0, 100, 100],
+        };
+        let second = WindowSummary {
+            window_id: "w11-16-13-14-15".into(),
+            hwnd: 22,
+            focused: false,
+            ..first.clone()
+        };
+        assert!(matches_query(&first, "支付功能"));
+        assert!(matches_query(&second, "editor"));
+        assert!(!matches_query(&second, &first.window_id));
+    }
+}

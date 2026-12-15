@@ -68,10 +68,24 @@ pub fn normalize_process_basename(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Checks whether a process name or full path hits the single-source-of-truth hard-forbidden list.
+/// Normalizes an application/process identifier into a lowercase executable basename,
+/// appending `.exe` when no extension is present (e.g. `"codex"` -> `"codex.exe"`, `"regedit"` -> `"regedit.exe"`).
+pub fn normalize_executable_name(raw: &str) -> String {
+    let base = normalize_process_basename(raw);
+    if base.is_empty() || base.contains('.') {
+        base
+    } else {
+        format!("{base}.exe")
+    }
+}
+
+/// Checks whether a process name, extensionless alias, or full path hits the single-source-of-truth hard-forbidden list.
 pub fn is_hard_forbidden_process_name(raw: &str) -> bool {
     let basename = normalize_process_basename(raw);
-    HARD_FORBIDDEN_PROCESSES.iter().any(|p| *p == basename)
+    let with_exe = normalize_executable_name(raw);
+    HARD_FORBIDDEN_PROCESSES
+        .iter()
+        .any(|p| *p == basename || *p == with_exe)
 }
 
 /// Phase 1A advertised capability list (only implemented capabilities are exposed).
@@ -83,6 +97,69 @@ pub const PHASE1A_BASE_CAPABILITIES: &[&str] = &[
     "type_text",
     "value_equals",
 ];
+
+/// Full Phase 1B capability identifiers advertised once the backend implements them.
+/// Note: `desktop_skill` is strictly omitted until Phase 3 implementation exists.
+pub const PHASE1B_FULL_CAPABILITIES: &[&str] = &[
+    "desktop_status",
+    "desktop_windows",
+    "desktop_observe",
+    "desktop_zoom",
+    "desktop_act_batch",
+    "desktop_launch_app",
+    "desktop_control",
+    "observe_window_id",
+    "observe_region",
+    "observe_root",
+    "type_text",
+    "focus",
+    "click",
+    "hotkey",
+    "scroll",
+    "drag",
+    "invoke",
+    "set_value",
+    "select",
+    "image_point",
+    "value_equals",
+    "confirmation_required",
+];
+
+/// Normalizes a hotkey chord into sorted lowercase canonical tokens (e.g. `["ctrl", "alt", "delete"]`)
+/// so permutation order cannot bypass forbidden system-hotkey checks.
+pub fn normalize_hotkey_chord(keys: &[String]) -> Vec<String> {
+    let mut normalized: Vec<String> = keys
+        .iter()
+        .map(|k| match k.trim().to_ascii_lowercase().as_str() {
+            "control" | "lctrl" | "rctrl" | "lcontrol" | "rcontrol" => "ctrl".to_string(),
+            "menu" | "lalt" | "ralt" => "alt".to_string(),
+            "lshift" | "rshift" => "shift".to_string(),
+            "lwin" | "rwin" | "meta" | "super" | "windows" => "win".to_string(),
+            "del" => "delete".to_string(),
+            "escape" => "esc".to_string(),
+            "return" => "enter".to_string(),
+            other => other.to_string(),
+        })
+        .filter(|k| !k.is_empty())
+        .collect();
+    normalized.sort();
+    normalized.dedup();
+    normalized
+}
+
+/// Checks whether a hotkey chord hits minimal hard-forbidden system or self-kill combinations
+/// (e.g. Ctrl+Alt+Del, Win+L lock screen, or AeroDesk's own default emergency stop hotkey).
+pub fn is_hard_forbidden_hotkey(keys: &[String]) -> bool {
+    let norm = normalize_hotkey_chord(keys);
+    let as_refs: Vec<&str> = norm.iter().map(String::as_str).collect();
+    matches!(
+        as_refs.as_slice(),
+        ["alt", "ctrl", "delete"]
+            | ["alt", "ctrl", "esc", "shift"]
+            | ["l", "win"]
+            | ["ctrl", "esc", "shift"]
+    )
+}
 
 /// Formats the interactive logon-session scoped Named Pipe path.
 pub fn pipe_name_for_session(session_id: u32) -> String {

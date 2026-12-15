@@ -1,7 +1,10 @@
 use crate::daemon_loop::{
     clear_stopped_marker, serve_connection_with_slot, ConnectionSlots, MAX_CONNECTION_THREADS,
 };
-use aerodesk_protocol::{DataPaths, ElementRef, PipeError, DEFAULT_EMERGENCY_HOTKEY};
+use aerodesk_protocol::{
+    BeforeCondition, DataPaths, ElementRef, Evidence, ExpectCondition, PipeError, UiElementSummary,
+    DEFAULT_EMERGENCY_HOTKEY,
+};
 use aerodesk_state::{
     DaemonConfig, DaemonDispatcher, GlobalMutexHandle, GlobalMutexProvider, MinimalPolicy,
     OperationLedger,
@@ -45,6 +48,25 @@ impl Accessibility for Reader {
         timeout: Duration,
     ) -> Result<String, String> {
         self.0.read(target, require_focus, timeout)
+    }
+    fn control(
+        &mut self,
+        target: &ElementRef,
+        operation: (&str, Option<&str>),
+        before: Option<&BeforeCondition>,
+        expect: Option<&ExpectCondition>,
+        timeout: Duration,
+        active: &dyn Fn() -> bool,
+    ) -> Result<Evidence, String> {
+        self.0
+            .control(target, operation, before, expect, timeout, active)
+    }
+    fn probe(
+        &mut self,
+        point: Option<[i32; 2]>,
+        timeout: Duration,
+    ) -> Result<UiElementSummary, String> {
+        self.0.probe(point, timeout)
     }
     fn reset(&mut self) {
         self.0.reset();
