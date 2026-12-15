@@ -1,0 +1,32 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Runtime logs, captures, evidence & local state (prevent multi-GB bloat)
+/runs/
+/logs/
+/tmp/
+/scratch/
+*.log
+*.tmp
+*.bak
+*.jsonl
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.mp4
+
+# Local private config / credentials / tokens
+*.local.json
+*.local.toml
+*.private.json
+.env
+.env.*
+
+# IDE / host temp folders
+.claude/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
