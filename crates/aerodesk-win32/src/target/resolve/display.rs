@@ -174,11 +174,13 @@ pub(super) fn read_pe_display_names(path: &Path) -> Vec<String> {
                 && vlen > 0
                 && (vlen as usize) <= 512
             {
-                let units = unsafe {
-                    std::slice::from_raw_parts(vptr.cast::<u16>(), vlen as usize)
-                };
+                let units =
+                    unsafe { std::slice::from_raw_parts(vptr.cast::<u16>(), vlen as usize) };
                 let trimmed = units.split(|&u| u == 0).next().unwrap_or(&[]);
-                let text = OsString::from_wide(trimmed).to_string_lossy().trim().to_string();
+                let text = OsString::from_wide(trimmed)
+                    .to_string_lossy()
+                    .trim()
+                    .to_string();
                 if text.chars().count() >= 2 && !names.iter().any(|existing| existing == &text) {
                     names.push(text);
                 }
@@ -426,9 +428,10 @@ fn scan_shortcuts(
         if is_uninstall_or_helper_label(stem) {
             continue;
         }
-        let Some(rank) = query.rank(stem) else {
+        let rank = query.rank(stem);
+        if rank.is_none() && query.aliases.is_none() {
             continue;
-        };
+        }
         let Ok(file) = File::open(&path) else {
             continue;
         };
@@ -439,7 +442,18 @@ fn scan_shortcuts(
             .is_ok()
         {
             if let Some(target) = parse_no_arg_lnk_target(&bytes) {
-                out.push((rank, verify_program_origin(&path).map(|()| target)));
+                if query.aliases.is_some() {
+                    record_bilingual_image(
+                        &target,
+                        rank,
+                        query,
+                        &read_pe_display_names(&target),
+                        Some(&path),
+                        out,
+                    );
+                } else if let Some(rank) = rank {
+                    out.push((rank, verify_program_origin(&path).map(|()| target)));
+                }
             }
         }
     }
@@ -646,7 +660,7 @@ fn scan_uninstall_registry(
                                     .iter()
                                     .any(|label| matching::equal(label, &dn));
                             if pe_ok {
-                                matches.push((rank, Ok(exe)));
+                                record_image(exe, Some(rank), query, matches);
                             }
                         }
                     }
@@ -657,7 +671,40 @@ fn scan_uninstall_registry(
     }
 }
 
+fn record_bilingual_image(
+    path: &Path,
+    guess: Option<Rank>,
+    query: &Query,
+    names: &[String],
+    shortcut: Option<&Path>,
+    matches: &mut NativeMatches,
+) {
+    let stem_rank = path
+        .file_stem()
+        .and_then(OsStr::to_str)
+        .and_then(|stem| query.rank(stem));
+    for rank in guess
+        .into_iter()
+        .chain(stem_rank)
+        .chain(names.iter().filter_map(|label| query.rank(label)))
+    {
+        let verified = shortcut.map_or(Ok(()), verify_program_origin);
+        matches.push((rank, verified.map(|()| path.to_owned())));
+    }
+}
+
 fn record_image(path: PathBuf, guess: Option<Rank>, query: &Query, matches: &mut NativeMatches) {
+    if query.aliases.is_some() {
+        record_bilingual_image(
+            &path,
+            guess,
+            query,
+            &read_pe_display_names(&path),
+            None,
+            matches,
+        );
+        return;
+    }
     let name_rank = guess
         .into_iter()
         .chain(
@@ -683,19 +730,75 @@ fn record_image(path: PathBuf, guess: Option<Rank>, query: &Query, matches: &mut
     }
 }
 
+fn same_target(left: &LaunchTarget, right: &LaunchTarget) -> bool {
+    match (left, right) {
+        (LaunchTarget::Native(left), LaunchTarget::Native(right)) => {
+            left.file_id == right.file_id && (left.file_id.1 != 0 || left.path == right.path)
+        }
+        (LaunchTarget::Packaged(left), LaunchTarget::Packaged(right)) => {
+            left.id.eq_ignore_ascii_case(&right.id)
+        }
+        _ => false,
+    }
+}
+
 fn remember(choices: &mut Vec<LaunchTarget>, candidate: LaunchTarget) {
-    if choices.len() < 3
-        && !choices.iter().any(|existing| match (existing, &candidate) {
-            (LaunchTarget::Native(left), LaunchTarget::Native(right)) => {
-                left.path == right.path || (left.file_id.1 != 0 && left.file_id == right.file_id)
-            }
-            (LaunchTarget::Packaged(left), LaunchTarget::Packaged(right)) => {
-                left.id.eq_ignore_ascii_case(&right.id)
-            }
-            _ => false,
-        })
-    {
+    if choices.len() < 3 && !choices.iter().any(|other| same_target(other, &candidate)) {
         choices.push(candidate);
+    }
+}
+
+fn candidate_name(target: &LaunchTarget) -> String {
+    match target {
+        LaunchTarget::Native(exec) => exec.path.display().to_string(),
+        LaunchTarget::Packaged(app) => format!("{}（应用包 {}）", app.label, app.id),
+    }
+}
+
+fn resolve_pair(
+    aliases: &[String; 2],
+    native: &NativeMatches,
+    packaged: &[(Rank, &packages::PackagedApp)],
+    allowed: &impl Fn() -> bool,
+) -> Result<LaunchTarget, ResolveError> {
+    if aliases
+        .iter()
+        .any(|part| forbidden_image(&format!("{}.exe", matching::compact(part))))
+    {
+        return Err(ResolveError::forbidden(
+            "双语名称中包含受保护的程序，未启动",
+        ));
+    }
+    let first = resolve_tier(
+        &aliases[0],
+        Rank::FirstAlias,
+        native,
+        packaged,
+        false,
+        allowed,
+    )?;
+    let second = resolve_tier(
+        &aliases[1],
+        Rank::SecondAlias,
+        native,
+        packaged,
+        false,
+        allowed,
+    )?;
+    match (first, second) {
+        (Some(left), Some(right)) if same_target(&left, &right) => Ok(left),
+        (Some(left), Some(right)) => Err(ResolveError {
+            code: ErrorCode::AmbiguousTarget,
+            message: format!(
+                "两个名称指向不同的应用：{} / {}。请核对完整名称，未启动",
+                candidate_name(&left),
+                candidate_name(&right)
+            ),
+            next: NextHint::Disambiguate,
+        }),
+        _ => Err(ResolveError::invalid(
+            "无法确认两个名称指向同一应用，请使用准确的单个应用名或 .exe 路径，未启动",
+        )),
     }
 }
 
@@ -794,13 +897,7 @@ fn resolve_candidates(
         return Err(stopped());
     }
     if choices.len() > 1 {
-        let names: Vec<_> = choices
-            .iter()
-            .map(|target| match target {
-                LaunchTarget::Native(exec) => exec.path.display().to_string(),
-                LaunchTarget::Packaged(app) => format!("{}（应用包 {}）", app.label, app.id),
-            })
-            .collect();
+        let names: Vec<_> = choices.iter().map(candidate_name).collect();
         return Err(ResolveError {
             code: ErrorCode::AmbiguousTarget,
             message: format!(
@@ -908,6 +1005,17 @@ pub(super) fn resolve_by_display_name(
         if let Some(rank) = query.rank(&app.label) {
             packaged.push((rank, app));
         }
+        if query.aliases.is_some() {
+            if let Some(rank @ (Rank::FirstAlias | Rank::SecondAlias)) = app
+                .exe_name
+                .as_deref()
+                .and_then(|name| Path::new(name).file_stem())
+                .and_then(OsStr::to_str)
+                .and_then(|stem| query.rank(stem))
+            {
+                packaged.push((rank, app));
+            }
+        }
     }
     if let Some(target) = resolve_candidates(
         raw_query,
@@ -919,6 +1027,9 @@ pub(super) fn resolve_by_display_name(
         exact,
     )? {
         return Ok(target);
+    }
+    if let Some(aliases) = &query.aliases {
+        return resolve_pair(aliases, &native, &packaged, allowed);
     }
     if !with_document {
         for path in mui_cache::exact_paths(&query, allowed)? {
@@ -954,6 +1065,86 @@ mod tests {
             label: "Fable Field".to_owned(),
             exe_name: exe.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn both_labels_must_each_be_unique_and_prove_the_same_executable_or_package() {
+        let aliases = ["星舟阅读".to_owned(), "StarBook".to_owned()];
+        let target = example_package("Example.Reader_0123456789abc!Main", Some("starbook.exe"));
+        let other = example_package("Example.Reader_0123456789abc!Other", Some("starbook.exe"));
+        let good = [(Rank::FirstAlias, &target), (Rank::SecondAlias, &target)];
+        assert!(matches!(
+            resolve_pair(&aliases, &vec![], &good, &|| true),
+            Ok(LaunchTarget::Packaged(_))
+        ));
+        assert!(resolve_pair(&aliases, &vec![], &good, &|| false).is_err());
+        for incomplete in [&good[..1], &good[1..], &good[..0]] {
+            assert_eq!(
+                resolve_pair(&aliases, &vec![], incomplete, &|| true)
+                    .err()
+                    .unwrap()
+                    .code,
+                ErrorCode::InvalidParams
+            );
+        }
+        for conflict in [
+            vec![good[0], (Rank::SecondAlias, &other)],
+            vec![good[0], good[1], (Rank::FirstAlias, &other)],
+            vec![good[0], good[1], (Rank::SecondAlias, &other)],
+        ] {
+            assert_eq!(
+                resolve_pair(&aliases, &vec![], &conflict, &|| true)
+                    .err()
+                    .unwrap()
+                    .code,
+                ErrorCode::AmbiguousTarget
+            );
+        }
+        let forbidden = vec![(Rank::SecondAlias, Ok(PathBuf::from(r"C:\Example\cmd.exe")))];
+        assert_eq!(
+            resolve_pair(&aliases, &forbidden, &good, &|| true)
+                .err()
+                .unwrap()
+                .code,
+            ErrorCode::HardForbidden
+        );
+        let hard_name = ["星舟阅读".to_owned(), "powershell".to_owned()];
+        assert_eq!(
+            resolve_pair(&hard_name, &vec![], &good, &|| true)
+                .err()
+                .unwrap()
+                .code,
+            ErrorCode::HardForbidden
+        );
+    }
+
+    #[test]
+    fn bilingual_shortcut_name_and_file_stem_are_distinct_evidence() {
+        let query = Query::new("星舟阅读 StarBook", false);
+        let path = PathBuf::from(r"C:\Example\StarBook.exe");
+        let mut hits = vec![];
+        record_image(path, query.rank("星舟阅读"), &query, &mut hits);
+        assert!(hits.iter().any(|(rank, _)| *rank == Rank::FirstAlias));
+        assert!(hits.iter().any(|(rank, _)| *rank == Rank::SecondAlias));
+    }
+
+    #[test]
+    fn unrelated_shortcut_and_exe_stems_do_not_hide_a_product_name_collision() {
+        let query = Query::new("星舟阅读 StarBook", false);
+        let mut matches = vec![];
+        let link = std::env::current_exe().unwrap();
+        let target = Path::new(r"C:\Example\Unrelated.exe");
+        record_bilingual_image(
+            target,
+            query.rank("Another shortcut"),
+            &query,
+            &["星舟阅读".into(), "Unrelated product".into()],
+            Some(&link),
+            &mut matches,
+        );
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].0, Rank::FirstAlias);
+        assert_eq!(matches[0].1.as_deref().ok(), Some(target));
     }
 
     #[test]

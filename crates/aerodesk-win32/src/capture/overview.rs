@@ -27,6 +27,8 @@ use resample::downsample_bgr;
 pub(super) const DEFAULT_OVERVIEW_EDGE: u32 = 1_280;
 const JPEG_QUALITY: f32 = 0.82;
 const BGR_BYTES: usize = 3;
+const LOSSLESS_NATIVE_AREA: u64 = 256 * 256;
+const LOSSLESS_STRIP_EDGE: u32 = 64;
 const MAX_ENCODED_BYTES: u64 = ((MAX_JSONL_LINE_BYTES - 64 * 1024) / 4 * 3) as u64;
 
 impl Frame {
@@ -46,13 +48,20 @@ impl Frame {
             Some((size, cached)) if *size == [width, height] => cached.clone(),
             _ => {
                 let result = if [width, height] == original {
+                    let format = native_encoding(original, &self.pixels);
                     (
-                        Encoding::Png,
-                        encode_png(width, height, &self.pixels, width as usize * PIXEL_BYTES)?,
+                        format,
+                        encode_image(
+                            format,
+                            width,
+                            height,
+                            &self.pixels,
+                            width as usize * PIXEL_BYTES,
+                        )?,
                     )
                 } else {
                     let reduced = downsample_bgr(&self.pixels, original, [width, height])?;
-                    let format = if simple_background(&reduced) {
+                    let format = if simple_background::<BGR_BYTES>(&reduced) {
                         Encoding::Flat
                     } else {
                         Encoding::Jpeg
@@ -95,17 +104,30 @@ fn size_at(original: [u32; 2], max_edge: u32) -> [u32; 2] {
     })
 }
 
-fn simple_background(pixels: &[u8]) -> bool {
-    let count = pixels.len() / BGR_BYTES;
+fn native_encoding([width, height]: [u32; 2], pixels: &[u8]) -> Encoding {
+    if u64::from(width) * u64::from(height) <= LOSSLESS_NATIVE_AREA
+        || width.min(height) <= LOSSLESS_STRIP_EDGE
+        || simple_background::<PIXEL_BYTES>(pixels)
+        || pixels.chunks_exact(PIXEL_BYTES).any(|pixel| pixel[3] != 255)
+    {
+        Encoding::Png
+    } else {
+        Encoding::NativeJpeg
+    }
+}
+
+fn simple_background<const CHANNELS: usize>(pixels: &[u8]) -> bool {
+    let count = pixels.len() / CHANNELS;
     if count < 2 {
         return true;
     }
     let mut changes = 0;
     let mut sampled = 0;
     for index in (1..count).step_by((count / 1021).max(1)) {
-        let offset = index * BGR_BYTES;
+        let offset = index * CHANNELS;
+        let previous = offset - CHANNELS;
         sampled += 1;
-        if pixels[offset - BGR_BYTES..offset] != pixels[offset..offset + BGR_BYTES] {
+        if pixels[previous..previous + BGR_BYTES] != pixels[offset..offset + BGR_BYTES] {
             changes += 1;
         }
     }
@@ -117,20 +139,23 @@ pub(super) enum Encoding {
     Png,
     Flat,
     Jpeg,
+    NativeJpeg,
 }
 
 impl Encoding {
     fn mime_type(self) -> &'static str {
         match self {
             Self::Png | Self::Flat => "image/png",
-            Self::Jpeg => "image/jpeg",
+            Self::Jpeg | Self::NativeJpeg => "image/jpeg",
         }
     }
 
     fn matches(self, bytes: &[u8]) -> bool {
         match self {
             Self::Png | Self::Flat => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
-            Self::Jpeg => bytes.starts_with(&[0xff, 0xd8]) && bytes.ends_with(&[0xff, 0xd9]),
+            Self::Jpeg | Self::NativeJpeg => {
+                bytes.starts_with(&[0xff, 0xd8]) && bytes.ends_with(&[0xff, 0xd9])
+            }
         }
     }
 }
@@ -240,8 +265,13 @@ fn encoded_bytes(
             GUID_WICPixelFormat24bppBGR,
             BGR_BYTES,
         ),
+        Encoding::NativeJpeg => (
+            GUID_ContainerFormatJpeg,
+            GUID_WICPixelFormat24bppBGR,
+            PIXEL_BYTES,
+        ),
     };
-    let vendor: *const GUID = if encoding == Encoding::Jpeg {
+    let vendor: *const GUID = if container == GUID_ContainerFormatJpeg {
         &GUID_VendorMicrosoft
     } else {
         ptr::null()
@@ -261,7 +291,7 @@ fn encoded_bytes(
     let mut options = None;
     unsafe { encoder.CreateNewFrame(&mut frame, &mut options) }.map_err(wic_error)?;
     let frame = frame.ok_or("WIC 没有返回图像帧编码器")?;
-    if encoding == Encoding::Jpeg {
+    if container == GUID_ContainerFormatJpeg {
         let options = options.as_ref().ok_or("WIC 没有返回 JPEG 编码选项")?;
         set_jpeg_quality(options).map_err(wic_error)?;
     }
@@ -272,7 +302,27 @@ fn encoded_bytes(
     if actual_format != expected_format {
         return Err(format!("WIC {mime} 编码器不接受所需的像素格式"));
     }
-    if row_bytes == stride {
+    if encoding == Encoding::NativeJpeg {
+        let output_stride = width as usize * BGR_BYTES;
+        let rows_per_block = 32.min(height as usize);
+        let mut block = vec![0u8; rows_per_block * output_stride];
+        for start in (0..height as usize).step_by(rows_per_block) {
+            let rows = rows_per_block.min(height as usize - start);
+            let packed = &mut block[..rows * output_stride];
+            for (offset, output) in packed.chunks_exact_mut(output_stride).enumerate() {
+                let index = (start + offset) * stride;
+                let input = &source[index..index + row_bytes];
+                for (pixel, color) in input
+                    .chunks_exact(PIXEL_BYTES)
+                    .zip(output.chunks_exact_mut(BGR_BYTES))
+                {
+                    color.copy_from_slice(&pixel[..BGR_BYTES]);
+                }
+            }
+            unsafe { frame.WritePixels(rows as u32, output_stride as u32, packed) }
+                .map_err(wic_error)?;
+        }
+    } else if row_bytes == stride {
         unsafe { frame.WritePixels(height, row_bytes as u32, source) }.map_err(wic_error)?;
     } else {
         for row_index in 0..height as usize {
@@ -335,11 +385,15 @@ mod tests {
 
     fn decode_image(payload: &ImagePayload) -> (GUID, [u32; 2], Vec<u8>) {
         let bytes = STANDARD.decode(&payload.data_base64).unwrap();
+        decode_bytes(&bytes)
+    }
+
+    fn decode_bytes(bytes: &[u8]) -> (GUID, [u32; 2], Vec<u8>) {
         let _com = ComScope::enter().unwrap();
         let factory = wic_factory().unwrap();
         unsafe {
             let stream = factory.CreateStream().unwrap();
-            stream.InitializeFromMemory(&bytes).unwrap();
+            stream.InitializeFromMemory(bytes).unwrap();
             let decoder = factory
                 .CreateDecoderFromStream(&stream, ptr::null(), WICDecodeMetadataCacheOnLoad)
                 .unwrap();
@@ -506,6 +560,130 @@ mod tests {
                 previous[3], current[3],
             );
         }
+    }
+
+    #[test]
+    #[ignore = "requires a local non-sensitive PNG; only dimensions and counts are logged"]
+    fn compare_local_native_overview() {
+        let source = std::env::var_os("AERODESK_TEST_OVERVIEW_PNG").unwrap();
+        assert!(std::fs::metadata(&source).unwrap().len() <= MAX_ENCODED_BYTES);
+        let bytes = std::fs::read(source).unwrap();
+        assert!(Encoding::Png.matches(&bytes));
+        let width = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+        let height = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+        assert!((1..=2560).contains(&width) && (1..=2560).contains(&height));
+        let (_, size, pixels) = decode_bytes(&bytes);
+        assert_eq!(size, [width, height]);
+        let mut frame = Frame {
+            bounds: Rect::requested([0, 0, width as i32, height as i32]).unwrap(),
+            pixels: pixels.into(),
+            outputs: Vec::new(),
+            encoded: None,
+        };
+        let started = Instant::now();
+        let image = frame
+            .overview_at("native", width.max(height).max(1600))
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(image.scale, [1.0, 1.0]);
+        let encoded = STANDARD.decode(&image.data_base64).unwrap();
+        let (_, extent, decoded) = decode_bytes(&encoded);
+        assert_eq!(extent, size);
+        let absolute_error: u64 = decoded
+            .iter()
+            .zip(&*frame.pixels)
+            .enumerate()
+            .filter(|(index, _)| index % PIXEL_BYTES != 3)
+            .map(|(_, (left, right))| u64::from(left.abs_diff(*right)))
+            .sum();
+        let error =
+            absolute_error as f64 / (f64::from(width) * f64::from(height) * BGR_BYTES as f64);
+        println!("native={width}x{height} file_bytes={} mime={} bytes={} base64={} elapsed={elapsed:?} rgb_mae={error:.3}",
+            bytes.len(), image.mime_type, encoded.len(), image.data_base64.len());
+    }
+
+    #[test]
+    fn native_preview_keeps_strips_small_controls_flat_and_transparent_areas_lossless() {
+        for [width, height] in [[861, 48], [64, 1520], [256, 256], [801, 301], [413, 312]] {
+            let mut frame = synthetic_frame([0, 0, width, height], |column, row| {
+                if width == 801 {
+                    [30, 100, 20, 255]
+                } else if width == 413 && column == 201 && row == 41 {
+                    [0; PIXEL_BYTES]
+                } else {
+                    [column as u8, row as u8, (column ^ row) as u8, 255]
+                }
+            });
+            let image = frame.overview_at("strip", 1600).unwrap();
+            assert_eq!(image.mime_type, "image/png");
+            assert_eq!(decode_image(&image).2, *frame.pixels);
+        }
+    }
+
+    #[test]
+    fn native_photo_cache_zoom_and_clipboard_retain_original_pixels() {
+        let mut frame = synthetic_frame([-700, 13, 1575, 1512], |column, row| {
+            [
+                (column * 3 + row) as u8,
+                (row * 5) as u8,
+                (column ^ row) as u8,
+                255,
+            ]
+        });
+        let first = frame.overview_at("native", 1600).unwrap();
+        assert_eq!(first.mime_type, "image/jpeg");
+        assert_eq!(first.scale, [1.0, 1.0]);
+        assert_eq!(first.virtual_origin, [-700, 13]);
+        let (container, extent, decoded) = decode_image(&first);
+        assert_eq!(container, GUID_ContainerFormatJpeg);
+        assert_eq!(extent, [1575, 1512]);
+        let mean_error = decoded
+            .iter()
+            .zip(&*frame.pixels)
+            .map(|(left, right)| u64::from(left.abs_diff(*right)))
+            .sum::<u64>()
+            / decoded.len() as u64;
+        assert!(mean_error < 10);
+        let mut capture = Capture {
+            original: Some(("native".into(), Instant::now())),
+            frame: Some(frame),
+            ..Capture::default()
+        };
+        for (id, edge) in [("scaled", 960), ("again", 1600)] {
+            capture.archive_previous();
+            let image = capture
+                .frame
+                .as_mut()
+                .unwrap()
+                .overview_at(id, edge)
+                .unwrap();
+            assert_eq!(image.width, edge.min(1575));
+            if edge == 1600 {
+                assert_eq!(image.data_base64, first.data_base64);
+                assert_ne!(image.image_id, first.image_id);
+            }
+            capture.original = Some((id.into(), Instant::now()));
+        }
+        let region = [1571, 1510, 4, 2];
+        let expected: Vec<_> = capture
+            .frame
+            .as_ref()
+            .unwrap()
+            .pixels
+            .chunks_exact(1575 * PIXEL_BYTES)
+            .skip(1510)
+            .flat_map(|row| row[1571 * PIXEL_BYTES..].iter().copied())
+            .collect();
+        for id in ["native", "again"] {
+            let crop = capture.zoom(id, "crop".into(), region).unwrap();
+            assert_eq!(crop.virtual_origin, [871, 1523]);
+            assert_eq!(crop.mime_type, "image/png");
+            assert_eq!(decode_image(&crop).2, expected);
+        }
+        assert!(capture.zoom("scaled", "old".into(), region).is_err());
+        assert!(capture.clipboard_image("native", Some(region)).is_err());
+        let clipboard = capture.clipboard_image("again", Some(region)).unwrap();
+        assert_eq!(decode_bytes(&clipboard.png).2, expected);
     }
 
     #[test]

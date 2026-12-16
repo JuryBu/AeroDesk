@@ -3010,3 +3010,145 @@ fn mcp_forwards_optional_mode_turbo_without_overriding_enforced_scope_or_caller_
 
     let _ = std::fs::remove_dir_all(&paths.root);
 }
+
+#[test]
+fn status_treats_blank_operation_id_as_omitted_general_query() {
+    let factory = Arc::new(MockFactory::new());
+    factory.push_hello(2);
+    factory.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":1,"result":{"ok":true,"online":true,"version":1,"ocr_available":false,"capabilities":["desktop_status","desktop_observe"],"pending_operations":[]}}"#.into(),
+    ));
+    factory.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":3,"result":{"ok":true,"online":true,"version":1,"ocr_available":false,"capabilities":["desktop_status","desktop_observe"],"pending_operations":[]}}"#.into(),
+    ));
+    factory.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":4,"result":{"ok":true,"online":true,"version":1,"ocr_available":false,"capabilities":[],"operation":{"operation_id":" op-1 ","phase":"succeeded","effect":"confirmed","updated_at_utc":"2026-12-17T00:00:00Z"},"pending_operations":[]}}"#.into(),
+    ));
+
+    let paths = temp_paths("status_blank_op_id");
+    let mut server = McpStdioServer::new(
+        McpBridgeConfig {
+            caller: CallerCard::new("antigravity", "conv-status", None, true),
+            data_paths: paths.clone(),
+            enforced_scope: None,
+            connect_timeout: Duration::from_secs(1),
+            rpc_timeout: Duration::from_secs(1),
+        },
+        factory.clone(),
+    );
+
+    for (req_id, raw_op) in [(1, ""), (2, "   ")] {
+        let resp = server
+            .handle_jsonrpc_line(&format!(
+                r#"{{"jsonrpc":"2.0","id":{req_id},"method":"tools/call","params":{{"name":"desktop_status","arguments":{{"operation_id":"{raw_op}"}}}}}}"#
+            ))
+            .unwrap();
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("空闲待命"), "blank op id must not query missing op: {text}");
+        assert_eq!(
+            resp["result"]["structuredContent"]["capabilities"]
+                .as_array()
+                .map(|a| a.len()),
+            Some(2)
+        );
+    }
+
+    // Non-empty operation_id with surrounding whitespace MUST be forwarded verbatim without trimming.
+    let resp_padded = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"desktop_status","arguments":{"operation_id":" op-1 "}}}"#,
+        )
+        .unwrap();
+    assert_eq!(
+        resp_padded["result"]["structuredContent"]["operation"]["operation_id"],
+        " op-1 "
+    );
+
+    let sent = factory.written.lock().unwrap();
+    let v1: Value = serde_json::from_str(&sent[1]).unwrap();
+    let v2: Value = serde_json::from_str(&sent[2]).unwrap();
+    let v3: Value = serde_json::from_str(&sent[3]).unwrap();
+    assert!(v1["params"].get("operation_id").is_none(), "empty op id should be stripped: {v1}");
+    assert!(v2["params"].get("operation_id").is_none(), "whitespace-only op id should be stripped: {v2}");
+    assert_eq!(v3["params"]["operation_id"], " op-1 ", "non-empty op id must preserve raw string: {v3}");
+
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn skill_hints_dedup_across_windows_launch_observe_and_post_observe_until_release() {
+    let factory = Arc::new(MockFactory::new());
+    factory.push_hello(2);
+    // 1. desktop_windows surfaces hint once
+    factory.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":1,"result":{"ok":true,"windows":[],"tray_items":[],"control_epoch":2,"skill_hints":[{"skill_id":"desktop.paste","version":1,"title":"Paste","summary_hint":"粘贴前先核图","checkpoint":"已核对"}]}}"#.into(),
+    ));
+    // 2. desktop_launch_app carries same hint on both top-level and post_observe -> deduped
+    factory.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":3,"result":{"ok":true,"phase":"succeeded","effect":"confirmed","reused":true,"control_epoch":2,"window":{"window_id":"w1","hwnd":1,"pid":2,"app":"app.exe","title":"App","focused":true,"bounds":[0,0,800,600]},"skill_hints":[{"skill_id":"desktop.paste","version":1,"title":"Paste","summary_hint":"粘贴前先核图","checkpoint":"已核对"}],"post_observe":{"snapshot_id":"s1","elements":[],"skill_hints":[{"skill_id":"desktop.paste","version":1,"title":"Paste","summary_hint":"粘贴前先核图","checkpoint":"已核对"}]}}}"#.into(),
+    ));
+    // 3. desktop_act_batch post_observe carries same hint -> deduped
+    factory.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":4,"result":{"ok":true,"operation_id":"op-1","phase":"succeeded","effect":"confirmed","completed":1,"post_observe":{"snapshot_id":"s2","elements":[],"skill_hints":[{"skill_id":"desktop.paste","version":1,"title":"Paste","summary_hint":"粘贴前先核图","checkpoint":"已核对"}]}}}"#.into(),
+    ));
+    // 4. desktop_control(release) on control pipe resets dedup set
+    factory.control_responses.lock().unwrap().push(Ok(
+        r#"{"id":5,"result":{"ok":true,"state":"idle"}}"#.into(),
+    ));
+    // 5. desktop_observe in next session surfaces the hint again
+    factory.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":6,"result":{"ok":true,"snapshot_id":"s3","control_epoch":3,"window":{"window_id":"w1","hwnd":1,"pid":2,"app":"app.exe","title":"App","focused":true,"bounds":[0,0,800,600]},"elements":[],"skill_hints":[{"skill_id":"desktop.paste","version":1,"title":"Paste","summary_hint":"粘贴前先核图","checkpoint":"已核对"}],"truncated":false}}"#.into(),
+    ));
+
+    let paths = temp_paths("skill_hints_cross_tool_dedup");
+    let mut server = McpStdioServer::new(
+        McpBridgeConfig {
+            caller: CallerCard::new("antigravity", "conv-dedup", None, true),
+            data_paths: paths.clone(),
+            enforced_scope: None,
+            connect_timeout: Duration::from_secs(1),
+            rpc_timeout: Duration::from_secs(1),
+        },
+        factory,
+    );
+
+    let r_win = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"desktop_windows","arguments":{}}}"#,
+        )
+        .unwrap();
+    assert!(r_win["result"]["content"][0]["text"].as_str().unwrap().contains("粘贴前先核图"));
+    assert_eq!(r_win["result"]["structuredContent"]["skill_hints"].as_array().unwrap().len(), 1);
+
+    let r_launch = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_launch_app","arguments":{"operation_id":"l-1","app":"app.exe"}}}"#,
+        )
+        .unwrap();
+    assert!(!r_launch["result"]["content"][0]["text"].as_str().unwrap().contains("粘贴前先核图"));
+    assert!(r_launch["result"]["structuredContent"].get("skill_hints").is_none());
+    assert!(r_launch["result"]["structuredContent"]["post_observe"].get("skill_hints").is_none());
+
+    let r_act = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"desktop_act_batch","arguments":{"operation_id":"op-1","steps":[{"action":"focus","window_id":"w1"}]}}}"#,
+        )
+        .unwrap();
+    assert!(!r_act["result"]["content"][0]["text"].as_str().unwrap().contains("粘贴前先核图"));
+    assert!(r_act["result"]["structuredContent"]["post_observe"].get("skill_hints").is_none());
+
+    let _ = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"desktop_control","arguments":{"action":"release"}}}"#,
+        )
+        .unwrap();
+
+    let r_obs = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"desktop_observe","arguments":{"view":"tree"}}}"#,
+        )
+        .unwrap();
+    assert!(r_obs["result"]["content"][0]["text"].as_str().unwrap().contains("粘贴前先核图"));
+
+    let _ = std::fs::remove_dir_all(&paths.root);
+}

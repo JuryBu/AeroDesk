@@ -3,6 +3,8 @@ use super::normalize_alias;
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum Rank {
     Exact,
+    FirstAlias,
+    SecondAlias,
     Partial,
     Words,
 }
@@ -89,12 +91,52 @@ fn weak_text(name: &str) -> bool {
     .any(|prefix| name.starts_with(*prefix))
 }
 
+fn han(unit: char) -> bool {
+    matches!(unit, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{20000}'..='\u{323af}')
+}
+
+fn bilingual_aliases(normalized: &str) -> Option<[String; 2]> {
+    let first_han = normalized.find(han)?;
+    let first_latin = normalized.find(|unit: char| unit.is_ascii_alphabetic())?;
+    let (prefix, second) = normalized.split_at(first_han.max(first_latin));
+    let first = prefix.trim_end_matches([' ', '·', '•']);
+    if first.len() == prefix.len()
+        || prefix[first.len()..].matches(['·', '•']).count() > 1
+        || first.contains(['·', '•'])
+        || second.contains(['·', '•'])
+    {
+        return None;
+    }
+    for (part, chinese) in [
+        (first, first_han < first_latin),
+        (second, first_han > first_latin),
+    ] {
+        let letter = |unit: char| {
+            if chinese {
+                han(unit)
+            } else {
+                unit.is_ascii_alphabetic()
+            }
+        };
+        if part.chars().filter(|unit| letter(*unit)).count() < 2
+            || !part
+                .chars()
+                .all(|unit| letter(unit) || unit.is_ascii_digit() || separator(unit))
+            || !weak_text(part)
+        {
+            return None;
+        }
+    }
+    Some([first.to_owned(), second.to_owned()])
+}
+
 pub(super) struct Query {
     normalized: String,
     compact: String,
     terms: Vec<String>,
     weak: bool,
     explicit_initials: bool,
+    pub(super) aliases: Option<[String; 2]>,
 }
 
 impl Query {
@@ -108,12 +150,21 @@ impl Query {
             && parts[..parts.len() - 1]
                 .iter()
                 .all(|part| part.len() == 1 && part.bytes().all(|unit| unit.is_ascii_alphabetic()));
-        let compact = if explicit_initials {
+        let mixed_label = normalized.contains(han)
+            && normalized.contains(|unit: char| unit.is_ascii_alphabetic())
+            && normalized.contains(separator);
+        let compact = if mixed_label {
+            String::new()
+        } else if explicit_initials {
             parts.concat()
         } else {
             compact(name)
         };
+        let aliases = (!with_document)
+            .then(|| bilingual_aliases(&normalized))
+            .flatten();
         let weak = !with_document
+            && !mixed_label
             && (explicit_initials
                 || name
                     .chars()
@@ -125,6 +176,7 @@ impl Query {
             terms: words(name),
             weak,
             explicit_initials,
+            aliases,
         }
     }
 
@@ -132,7 +184,21 @@ impl Query {
         if label.len() > 2048 {
             return None;
         }
-        if self.normalized == normalize_alias(label)
+        let normalized = normalize_alias(label);
+        if let Some([first, second]) = &self.aliases {
+            return if first == &normalized {
+                Some(Rank::FirstAlias)
+            } else if second == &normalized {
+                Some(Rank::SecondAlias)
+            } else if self.normalized == normalized
+                || bilingual_aliases(&normalized) == self.aliases
+            {
+                Some(Rank::Exact)
+            } else {
+                None
+            };
+        }
+        if self.normalized == normalized
             || (!self.explicit_initials
                 && !self.compact.is_empty()
                 && self.compact == compact(label))
@@ -196,6 +262,59 @@ impl Query {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bilingual_segments_are_whole_labels_not_prefixes_or_titles() {
+        for name in [
+            "星舟阅读 Star Book",
+            "星舟阅读·Star Book",
+            "星舟阅读 • Star Book",
+        ] {
+            let query = Query::new(name, false);
+            assert_eq!(query.rank("星舟阅读"), Some(Rank::FirstAlias));
+            assert_eq!(query.rank("STAR  book"), Some(Rank::SecondAlias));
+            assert_eq!(query.rank("Star-Book"), None);
+            assert_eq!(query.rank("Star Book Pro"), None);
+            assert_eq!(query.rank("星舟阅读 Star Book Pro"), None);
+            assert_eq!(query.rank("星舟阅读 · Star Book"), Some(Rank::Exact));
+            assert_eq!(Query::new(name, true).rank("星舟阅读"), None);
+        }
+        let reverse = Query::new("Star Book 星舟阅读", false);
+        assert_eq!(reverse.rank("Star Book"), Some(Rank::FirstAlias));
+        assert_eq!(reverse.rank("星舟阅读"), Some(Rank::SecondAlias));
+        for name in [
+            "星舟PC版",
+            "星舟 · Star · Book",
+            "星舟 Book 阅读",
+            "Star Reader",
+            "星舟 书店",
+            "星舟 A",
+        ] {
+            assert!(Query::new(name, false).aliases.is_none());
+        }
+    }
+
+    #[test]
+    fn a_compacted_label_or_dashed_partial_does_not_prove_both_names() {
+        let pair = Query::new("星舟阅读 StarBook", false);
+        assert_eq!(pair.rank("星舟阅读StarBook"), None);
+        assert_eq!(pair.rank("星舟阅读 · StarBook"), Some(Rank::Exact));
+        for name in ["星舟阅读—Star", "星舟阅读-Star", "星舟阅读＿Star"] {
+            let query = Query::new(name, false);
+            assert_eq!(query.rank("星舟阅读StarBook"), None);
+            assert_eq!(query.rank(name), Some(Rank::Exact));
+        }
+        for with_document in [false, true] {
+            let name = "星舟阅读 3D Studio";
+            let query = Query::new(name, with_document);
+            assert_eq!(query.rank("星舟阅读3DStudio"), None);
+            assert_eq!(query.rank(name), Some(Rank::Exact));
+        }
+        assert_eq!(
+            Query::new("星舟阅读 StarBook", true).rank("星舟阅读StarBook"),
+            None
+        );
+    }
 
     #[test]
     fn complete_names_and_separators_outrank_partial_names() {

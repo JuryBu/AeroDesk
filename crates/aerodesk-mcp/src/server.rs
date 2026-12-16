@@ -67,9 +67,10 @@ pub struct McpStdioServer {
     next_ipc_id: u64,
     last_ocr_available: bool,
     last_capabilities: Vec<String>,
-    /// Session-level dedup of already-surfaced `(norm_app, skill_id, version)` hints so repeated
-    /// observations on the same app do not spam identical long hint paragraphs every turn.
-    surfaced_skills: HashSet<(String, String, u64)>,
+    /// Session-level dedup of already-surfaced `(skill_id, version)` hints across
+    /// `desktop_windows`, `desktop_launch_app`, `desktop_observe`, and `post_observe`
+    /// so repeated calls in one session do not spam identical long hint paragraphs.
+    surfaced_skills: HashSet<(String, u64)>,
 }
 
 impl McpStdioServer {
@@ -89,15 +90,11 @@ impl McpStdioServer {
         }
     }
 
-    fn dedup_skill_hints(&mut self, app_key: &str, hints: &mut Vec<SkillHint>) {
+    fn dedup_skill_hints(&mut self, hints: &mut Vec<SkillHint>) {
         if hints.is_empty() {
             return;
         }
-        let norm_app = app_key.trim().to_ascii_lowercase();
-        hints.retain(|h| {
-            self.surfaced_skills
-                .insert((norm_app.clone(), h.skill_id.clone(), h.version))
-        });
+        hints.retain(|h| self.surfaced_skills.insert((h.skill_id.clone(), h.version)));
     }
 
     fn is_eof(&self) -> bool {
@@ -645,8 +642,9 @@ impl McpStdioServer {
         ) {
             Ok(resp) => {
                 if let Some(val) = resp.result {
-                    if let Ok(res) = serde_json::from_value::<WindowsResult>(val.clone()) {
+                    if let Ok(mut res) = serde_json::from_value::<WindowsResult>(val.clone()) {
                         let summary = if res.ok {
+                            self.dedup_skill_hints(&mut res.skill_hints);
                             let mut text = if res.tray_items.is_empty() {
                                 format!("已列出 {} 个窗口。", res.windows.len())
                             } else {
@@ -686,7 +684,12 @@ impl McpStdioServer {
                                 .clone()
                                 .unwrap_or_else(|| "枚举窗口未成功，请按提示重试。".into())
                         };
-                        return mcp_tool_reply(summary, val, None, false);
+                        return mcp_tool_reply(
+                            summary,
+                            serde_json::to_value(res).unwrap(),
+                            None,
+                            false,
+                        );
                     }
                     return mcp_tool_reply("已返回窗口列表。", val, None, false);
                 }
@@ -935,6 +938,7 @@ impl McpStdioServer {
                         }
                         let image_block = take_post_observe_image(&mut res.post_observe);
                         let mut summary = if res.ok {
+                            self.dedup_skill_hints(&mut res.skill_hints);
                             let win_title = res
                                 .window
                                 .as_ref()
@@ -956,6 +960,9 @@ impl McpStdioServer {
                                 .clone()
                                 .unwrap_or_else(|| "启动应用未完成，请核对后重试。".into())
                         };
+                        if let Some(po) = res.post_observe.as_mut() {
+                            self.dedup_skill_hints(&mut po.skill_hints);
+                        }
                         append_post_observe_summary(&mut summary, res.post_observe.as_ref());
                         return mcp_tool_reply(
                             summary,
@@ -1017,7 +1024,7 @@ impl McpStdioServer {
     }
 
     fn call_status(&mut self, args: Value) -> Value {
-        let parsed: StatusRequest = match serde_json::from_value(if args.is_null() {
+        let mut parsed: StatusRequest = match serde_json::from_value(if args.is_null() {
             json!({})
         } else {
             args
@@ -1038,6 +1045,7 @@ impl McpStdioServer {
             }
         };
 
+        parsed.operation_id = parsed.operation_id.filter(|s| !s.trim().is_empty());
         let queried_op_id = parsed.operation_id.clone();
         let params_val = serde_json::to_value(&parsed).unwrap();
 
@@ -1264,12 +1272,7 @@ impl McpStdioServer {
                             img.data_base64.clear();
                         }
                         let summary = if obs.ok {
-                            let win_app = obs
-                                .window
-                                .as_ref()
-                                .map(|w| w.app.clone())
-                                .unwrap_or_default();
-                            self.dedup_skill_hints(&win_app, &mut obs.skill_hints);
+                            self.dedup_skill_hints(&mut obs.skill_hints);
                             let win_title = obs
                                 .window
                                 .as_ref()
@@ -1610,6 +1613,9 @@ impl McpStdioServer {
                                     .unwrap_or_else(|| format!("操作 `{}` 未完成。", res.operation_id)),
                             }
                         };
+                        if let Some(po) = res.post_observe.as_mut() {
+                            self.dedup_skill_hints(&mut po.skill_hints);
+                        }
                         append_post_observe_summary(&mut summary, res.post_observe.as_ref());
                         return mcp_tool_reply(
                             summary,
@@ -1825,7 +1831,12 @@ impl McpStdioServer {
                                 .clone()
                                 .unwrap_or_else(|| "桌面经验操作未成功，请按提示核对后重试。".into())
                         };
-                        return mcp_tool_reply(summary, val, None, false);
+                        return mcp_tool_reply(
+                            summary,
+                            serde_json::to_value(res).unwrap(),
+                            None,
+                            false,
+                        );
                     }
                     return mcp_tool_reply("已返回桌面经验结果。", val, None, false);
                 }
