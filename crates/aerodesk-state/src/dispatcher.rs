@@ -263,6 +263,10 @@ impl DaemonDispatcher {
             }
         };
         if let Some(ep) = stop_epoch {
+            eprintln!(
+                "[aerodesk daemon] remote_hold engaged via poller (epoch={ep}): {}",
+                self.remote_guard.active_reason().unwrap_or_default()
+            );
             self.backend.emergency_stop_and_release_keys(ep);
             self.backend.set_glow_state(GlowVisualState::Hidden);
         }
@@ -357,7 +361,7 @@ impl DaemonDispatcher {
     fn emit_visual_banner(
         &self,
         epoch: u64,
-        caller: &CallerCard,
+        caller_label: String,
         task_summary: String,
         step_note: Option<String>,
         require_explicit_regrant: bool,
@@ -365,7 +369,7 @@ impl DaemonDispatcher {
     ) {
         self.backend.update_visual_banner(VisualBannerUpdate {
             epoch,
-            caller_label: caller.public_label(),
+            caller_label,
             task_summary,
             step_note,
             preauthorized: self.preauthorized_default,
@@ -899,12 +903,24 @@ impl DaemonDispatcher {
             }
         };
 
-        let (control_epoch, acquired_from_idle, require_explicit_regrant) = {
+        let (control_epoch, acquired_from_idle, require_explicit_regrant, visual_caller) = {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
             let was_idle = guard.session.state() == SessionState::Idle;
             match guard.session.ensure_active_for_caller(&caller, connection_id) {
-                Ok(epoch) => (epoch, was_idle, guard.session.requires_explicit_regrant()),
+                Ok(epoch) => {
+                    guard.session.apply_request_caller_label(
+                        &caller,
+                        connection_id,
+                        parsed.caller_label.as_deref(),
+                    );
+                    (
+                        epoch,
+                        was_idle,
+                        guard.session.requires_explicit_regrant(),
+                        guard.session.visual_caller_label(&caller),
+                    )
+                }
                 Err(err) => {
                     let res = WindowsResult {
                         ok: false,
@@ -927,7 +943,7 @@ impl DaemonDispatcher {
             .map(|q| format!("查找窗口：{q}"));
         self.emit_visual_banner(
             control_epoch,
-            &caller,
+            visual_caller,
             "列出桌面窗口".into(),
             step_note,
             require_explicit_regrant,
@@ -1131,12 +1147,24 @@ impl DaemonDispatcher {
             }
         }
 
-        let (control_epoch, acquired_from_idle, require_explicit_regrant) = {
+        let (control_epoch, acquired_from_idle, require_explicit_regrant, visual_caller) = {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
             let was_idle = guard.session.state() == SessionState::Idle;
             match guard.session.ensure_active_for_caller(&caller, connection_id) {
-                Ok(epoch) => (epoch, was_idle, guard.session.requires_explicit_regrant()),
+                Ok(epoch) => {
+                    guard.session.apply_request_caller_label(
+                        &caller,
+                        connection_id,
+                        parsed.caller_label.as_deref(),
+                    );
+                    (
+                        epoch,
+                        was_idle,
+                        guard.session.requires_explicit_regrant(),
+                        guard.session.visual_caller_label(&caller),
+                    )
+                }
                 Err(err) => {
                     let res = ObserveResult {
                         ok: false,
@@ -1159,7 +1187,7 @@ impl DaemonDispatcher {
         };
         self.emit_visual_banner(
             control_epoch,
-            &caller,
+            visual_caller,
             "观察桌面界面".into(),
             step_note,
             require_explicit_regrant,
@@ -1273,7 +1301,7 @@ impl DaemonDispatcher {
             return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
         }
 
-        let (control_epoch, register_zoom_coords) = {
+        let (control_epoch, register_zoom_coords, visual_caller) = {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
 
@@ -1371,12 +1399,13 @@ impl DaemonDispatcher {
                     return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
                 }
             }
-            (epoch, is_latest_snapshot)
+            let visual_caller = guard.session.visual_caller_label(&caller);
+            (epoch, is_latest_snapshot, visual_caller)
         };
 
         self.emit_visual_banner(
             control_epoch,
-            &caller,
+            visual_caller,
             "局部放大核验".into(),
             Some(if parsed.copy_to_clipboard {
                 "裁切原帧并写入剪贴板".into()
@@ -1560,7 +1589,7 @@ impl DaemonDispatcher {
             return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
         }
 
-        let (control_epoch, acquired_from_idle, require_explicit_regrant) = {
+        let (control_epoch, acquired_from_idle, require_explicit_regrant, visual_caller) = {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
 
@@ -1639,12 +1668,22 @@ impl DaemonDispatcher {
                 }
             }
 
-            (epoch, was_idle, guard.session.requires_explicit_regrant())
+            guard.session.apply_request_caller_label(
+                &caller,
+                connection_id,
+                parsed.caller_label.as_deref(),
+            );
+            (
+                epoch,
+                was_idle,
+                guard.session.requires_explicit_regrant(),
+                guard.session.visual_caller_label(&caller),
+            )
         };
 
         self.emit_visual_banner(
             control_epoch,
-            &caller,
+            visual_caller,
             format!("打开应用：{}", parsed.app.trim()),
             Some(format!("启动或唤醒 {}", parsed.app.trim())),
             require_explicit_regrant,
@@ -2068,7 +2107,7 @@ impl DaemonDispatcher {
         }
 
         // 6. Lock write slot & atomically register operation intent before first step executes.
-        let require_explicit_regrant = {
+        let (require_explicit_regrant, visual_caller) = {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
 
@@ -2127,7 +2166,15 @@ impl DaemonDispatcher {
                     );
                 }
             }
-            guard.session.requires_explicit_regrant()
+            guard.session.apply_request_caller_label(
+                &caller,
+                connection_id,
+                req.caller_label.as_deref(),
+            );
+            (
+                guard.session.requires_explicit_regrant(),
+                guard.session.visual_caller_label(&caller),
+            )
         };
 
         let first_action_summary = resolved_steps
@@ -2136,7 +2183,7 @@ impl DaemonDispatcher {
             .unwrap_or_else(|| "执行桌面操作".into());
         self.emit_visual_banner(
             control_epoch,
-            &caller,
+            visual_caller,
             "执行桌面动作".into(),
             Some(first_action_summary),
             require_explicit_regrant,
@@ -2985,6 +3032,10 @@ impl DaemonDispatcher {
                     let ep = guard.session.set_remote_hold(true, reason.clone());
                     (ep, guard.session.state())
                 };
+                eprintln!(
+                    "[aerodesk daemon] remote_hold engaged via control pipe (epoch={epoch}): {}",
+                    reason.as_deref().unwrap_or("explicit_remote_hold")
+                );
                 self.backend.emergency_stop_and_release_keys(epoch);
                 self.backend.set_glow_state(GlowVisualState::Hidden);
                 self.sync_backend_remote_hold();

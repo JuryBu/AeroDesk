@@ -675,6 +675,7 @@ mod tests {
     fn request(operation_id: &str, timeout_ms: Option<u64>) -> LaunchAppRequest {
         LaunchAppRequest {
             operation_id: operation_id.into(),
+            caller_label: None,
             app: "notepad.exe".into(),
             document: None,
             reuse_existing: true,

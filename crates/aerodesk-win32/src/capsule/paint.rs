@@ -5,7 +5,7 @@ use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateRoundRectRgn,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, ExtSelectClipRgn, FillRect, FillRgn,
     GetClipBox, RestoreDC, SaveDC, SelectObject, SetBkMode, SetTextColor, SetViewportOrgEx,
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CLR_INVALID, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CLR_INVALID, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CALCRECT, DT_CENTER,
     DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FW_NORMAL, FW_SEMIBOLD,
     HBRUSH, HDC, HGDIOBJ, HRGN, NULLREGION, OUT_DEFAULT_PRECIS, RGN_AND, RGN_ERROR, SRCCOPY,
     TRANSPARENT,
@@ -20,6 +20,7 @@ pub(super) struct Layout {
     dot: RECT,
     title: RECT,
     caller: Option<RECT>,
+    caller_lines: Vec<String>,
     summary: Option<RECT>,
     step: Option<RECT>,
     hint: Option<RECT>,
@@ -71,10 +72,12 @@ impl Layout {
         let scale = Scale::new(dpi);
         let expanded_active = view.phase == Phase::Active && view.expanded;
         let returned = matches!(view.phase, Phase::Released | Phase::Stopped);
+        let caller_space = view.caller.chars().take(48).count() as i32 * 15;
         let preferred_width = match view.phase {
-            Phase::Request => 650,
-            Phase::Active if expanded_active => 480,
-            Phase::Active | Phase::Released | Phase::Stopped => 272,
+            Phase::Request => 650.max(caller_space + 54),
+            Phase::Active if expanded_active => (caller_space + 112).clamp(480, 650),
+            Phase::Active => (caller_space + 112).clamp(272, 380),
+            Phase::Released | Phase::Stopped => 272,
             Phase::Settling => 300,
         };
         let width = available_width.clamp(0, scale.px(preferred_width));
@@ -103,8 +106,8 @@ impl Layout {
         let buttons_width =
             button_sizes.iter().map(|(_, width)| *width).sum::<i32>() + 2 * scale.px(8);
         let text_min = if view.takeover.any_input { 246 } else { 316 };
-        let beside =
-            view.phase == Phase::Request && right - left >= buttons_width + scale.px(text_min);
+        let beside = view.phase == Phase::Request
+            && right - left >= buttons_width + scale.px(text_min.max(caller_space + 164));
         let text_right = if beside {
             right - buttons_width - scale.px(12)
         } else {
@@ -122,7 +125,10 @@ impl Layout {
         let caller_gap = scale.px(6);
         let (title, caller) = if returned {
             (header, None)
-        } else if rect_width(header) >= status_width + caller_gap + scale.px(50) {
+        } else if rect_width(header) >= status_width + caller_gap + scale.px(50)
+            && (view.phase != Phase::Request
+                || rect_width(header) >= status_width + caller_gap + scale.px(caller_space))
+        {
             let status_right = left + status_width;
             (
                 RECT {
@@ -141,6 +147,15 @@ impl Layout {
             )
         };
 
+        let mut caller_lines = Vec::new();
+        let caller = caller.map(|mut bounds| {
+            let name = preview(&view.caller, "调用者未提供");
+            caller_lines = measure_caller(&name, scale, rect_width(bounds));
+            let added = caller_lines.len().saturating_sub(1) as i32 * line_height;
+            bounds.bottom += added;
+            next_y += added;
+            bounds
+        });
         let summary = (view.phase == Phase::Request || expanded_active)
             .then(|| take_row(left, text_right, &mut next_y, line_height));
         let step = expanded_active.then(|| take_row(left, text_right, &mut next_y, line_height));
@@ -195,6 +210,7 @@ impl Layout {
             dot,
             title,
             caller,
+            caller_lines,
             summary,
             step,
             hint,
@@ -203,7 +219,7 @@ impl Layout {
         }
     }
 
-    pub(super) fn request_points(&self) -> Option<[(i32, i32); 5]> {
+    pub(super) fn request_points(&self) -> Option<[(i32, i32); 6]> {
         let center = |bounds: RECT| {
             (
                 (bounds.left + bounds.right) / 2,
@@ -217,6 +233,7 @@ impl Layout {
             center(start.bounds),
             center(decline.bounds),
             center(toggle.bounds),
+            center(self.caller?),
         ])
     }
 
@@ -320,12 +337,14 @@ impl Layout {
                 TextStyle::Title,
             )?;
         }
-        if let Some(bounds) = self.caller {
-            painter.text(
-                bounds,
-                &preview(&view.caller, "调用者未提供"),
-                TextStyle::Body,
-            )?;
+        if let Some(mut bounds) = self.caller {
+            let line_height = self.scale.px(22);
+            bounds.bottom -= line_height * self.caller_lines.len().saturating_sub(1) as i32;
+            for line in &self.caller_lines {
+                painter.text(bounds, line, TextStyle::Body)?;
+                bounds.top += line_height;
+                bounds.bottom += line_height;
+            }
         }
         if let Some(bounds) = self.summary {
             let text = format!("摘要 · {}", preview(&view.summary, "未提供"));
@@ -457,6 +476,50 @@ fn contains_rounded(bounds: RECT, radius: i32, client_x: i32, client_y: i32) -> 
     let delta_x = pixel_x - nearest_x;
     let delta_y = pixel_y - nearest_y;
     delta_x * delta_x + delta_y * delta_y <= 4 * radius * radius
+}
+
+fn wrap_caller(mut name: &str, fits: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    while !name.is_empty() {
+        if fits(name) {
+            lines.push(name.to_owned());
+            break;
+        }
+        let limit = name.char_indices()
+            .map(|(offset, ch)| offset + ch.len_utf8())
+            .take_while(|offset| fits(&name[..*offset]))
+            .last()
+            .unwrap_or_else(|| name.chars().next().map_or(0, char::len_utf8));
+        let prefix = &name[..limit];
+        if let Some(cut) = name.match_indices(" · ").map(|(at, _)| at)
+            .take_while(|at| *at <= limit).last().filter(|at| *at > 0)
+        {
+            lines.push(name[..cut].to_owned());
+            name = &name[cut + " · ".len()..];
+        } else {
+            let cut = prefix.rfind(' ').filter(|at| *at > 0).unwrap_or(limit);
+            lines.push(name[..cut].to_owned());
+            name = name[cut..].trim_start();
+        }
+    }
+    lines
+}
+
+fn measure_caller(name: &str, scale: Scale, width: i32) -> Vec<String> {
+    let dc = MemoryDc(unsafe { CreateCompatibleDC(None) });
+    let font = make_font(scale.px(14), FW_NORMAL.0 as i32).ok();
+    let selected = font.as_ref().and_then(|font| Selected::new(dc.0, font).ok());
+    wrap_caller(name, |candidate| {
+        if selected.is_some() {
+            let mut wide: Vec<u16> = candidate.encode_utf16().collect();
+            let mut bounds = RECT::default();
+            let flags = DT_SINGLELINE | DT_CALCRECT | DT_NOPREFIX;
+            if unsafe { DrawTextW(dc.0, &mut wide, &mut bounds, flags) } > 0 {
+                return rect_width(bounds) <= width;
+            }
+        }
+        scale.px(candidate.chars().count() as i32 * 15) <= width
+    })
 }
 
 fn preview(value: &str, fallback: &str) -> String {
@@ -825,7 +888,34 @@ mod tests {
     }
 
     #[test]
-    fn visibility_probes_match_the_three_real_buttons_and_two_text_rows() {
+    fn compact_signature_wraps_without_losing_conversation_or_purpose() {
+        let mut current = view(Phase::Active, false);
+        current.caller = "Desktop Assistant · 周报整理对话 · 核对本周新增条目".into();
+        let compact = Layout::new(&current, 144, 1920);
+        assert_eq!(compact.caller_lines, ["Desktop Assistant · 周报整理对话", "核对本周新增条目"]);
+        assert!(compact.height > 60);
+        assert_eq!(wrap_caller("甲乙丙丁戊", |part| part.chars().count() <= 2), ["甲乙", "丙丁", "戊"]);
+        assert_eq!(wrap_caller("甲乙", |_| false), ["甲", "乙"]);
+        current.caller = "示例助手".into();
+        assert_eq!(Layout::new(&current, 144, 1920).height, 60);
+    }
+
+    #[test]
+    fn long_caller_keeps_the_identifying_end_and_clear_button_area() {
+        let mut current = view(Phase::Request, true);
+        current.caller = "甲".repeat(48);
+        for dpi in [96, 120, 144, 192] {
+            let layout = Layout::new(&current, dpi, 1800);
+            let bounds = layout.caller.unwrap();
+            assert!(rect_width(bounds) >= layout.scale.px(48 * 14));
+            for button in layout.buttons.unwrap() {
+                assert!(intersection(bounds, button.bounds).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn visibility_probes_match_the_three_real_buttons_and_three_text_areas() {
         for (dpi, width) in [(96, 2560), (144, 2560), (192, 800), (144, 480)] {
             let layout = Layout::new(&view(Phase::Request, true), dpi, width);
             let points = layout.request_points().unwrap();
@@ -836,7 +926,8 @@ mod tests {
                     None,
                     Some(Button::Start),
                     Some(Button::Decline),
-                    Some(Button::Toggle)
+                    Some(Button::Toggle),
+                    None,
                 ]
             );
             assert!(Layout::new(&view(Phase::Active, true), dpi, width)

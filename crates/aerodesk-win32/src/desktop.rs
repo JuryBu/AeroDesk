@@ -3,7 +3,7 @@ mod intent;
 mod observation;
 mod views;
 
-use crate::capsule::{OverlayHost, VisualOptions};
+use crate::capsule::{OverlayHost, VisualOptions, DECLINED};
 use crate::input;
 use crate::session::{Active, Control, Handoff, Pictures};
 use crate::target::Target;
@@ -100,13 +100,19 @@ fn crop(bounds: [i32; 4], region: Option<[i32; 4]>) -> Option<[i32; 4]> {
     ])
 }
 
-fn failure(epoch: u64, code: ErrorCode, note: impl Into<String>) -> ObserveResult {
-    let next = match code {
+fn observation_next(code: ErrorCode, note: &str) -> Option<NextHint> {
+    Some(match code {
+        ErrorCode::UserControl if note == DECLINED => return None,
         ErrorCode::HardForbidden => NextHint::HandoffToUser,
         ErrorCode::UserControl => NextHint::ObserveAfterResume,
         ErrorCode::InvalidParams => NextHint::FixRequest,
         _ => NextHint::Reobserve,
-    };
+    })
+}
+
+fn failure(epoch: u64, code: ErrorCode, note: impl Into<String>) -> ObserveResult {
+    let note = note.into();
+    let next = observation_next(code, &note);
     ObserveResult {
         ok: false,
         page_url: None,
@@ -119,8 +125,8 @@ fn failure(epoch: u64, code: ErrorCode, note: impl Into<String>) -> ObserveResul
         image: None,
         truncated: false,
         code: Some(code),
-        message: Some(note.into()),
-        next: Some(next),
+        message: Some(note),
+        next,
         owner: None,
     }
 }
@@ -281,8 +287,8 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
                 .approve(epoch, || {
                     self.current(epoch) && !cancel.load(Ordering::Acquire)
                 })
-                .inspect_err(|_| {
-                    if !cancel.load(Ordering::Acquire) {
+                .inspect_err(|reason| {
+                    if reason != DECLINED && !cancel.load(Ordering::Acquire) {
                         (control.retire)(epoch);
                     }
                 })

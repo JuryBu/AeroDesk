@@ -158,6 +158,9 @@ pub struct ObserveRequest {
     /// Optional authoritative scope forwarded by host/bridge (never widened by model args).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<AuthorizationScope>,
+    /// Optional short conversation display label for confirmation & status UI ONLY.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_label: Option<String>,
 }
 
 /// Objective target process/window facts inspected right before write execution.
@@ -297,6 +300,9 @@ pub struct WindowsRequest {
     /// Optional authoritative scope forwarded by host/bridge for ReadOnly/Restricted hint filtering.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<AuthorizationScope>,
+    /// Optional short conversation display label for confirmation & status UI ONLY.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -396,6 +402,10 @@ pub struct LaunchAppRequest {
     /// (excluded from idempotent request fingerprint).
     #[serde(default)]
     pub post_observe: PostObserveMode,
+    /// Optional short conversation display label for confirmation & status UI ONLY
+    /// (excluded from idempotent request fingerprint).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -797,6 +807,10 @@ pub struct ActBatchRequest {
     /// Optional post-action lightweight observation mode (excluded from idempotent request fingerprint).
     #[serde(default)]
     pub post_observe: PostObserveMode,
+    /// Optional short conversation display label for confirmation & status UI ONLY
+    /// (excluded from idempotent request fingerprint).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_label: Option<String>,
 }
 
 impl ActBatchRequest {

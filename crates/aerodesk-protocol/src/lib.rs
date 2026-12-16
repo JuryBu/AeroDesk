@@ -8,7 +8,8 @@ pub mod transport;
 pub mod types;
 
 pub use caller::{
-    AuthorizationScope, AuthorizedCriticalGrant, CallerCard, CriticalActionKind, PublicOwnerSummary,
+    sanitize_caller_label, AuthorizationScope, AuthorizedCriticalGrant, CallerCard,
+    CriticalActionKind, PublicOwnerSummary, MAX_SESSION_CALLER_LABEL_CHARS,
 };
 pub use constants::{
     data_dir, is_hard_forbidden_hotkey, is_hard_forbidden_process_name, normalize_executable_name,

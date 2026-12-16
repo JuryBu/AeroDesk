@@ -5309,3 +5309,166 @@ fn zoom_validates_authoritative_frame_bounds_diagnoses_scale_and_prevents_stale_
 
     let _ = std::fs::remove_file(&ledger_path);
 }
+
+#[test]
+fn session_caller_label_sanitizes_isolates_connections_and_clears_across_lifecycle() {
+    let backend = Arc::new(FakeBackend::new());
+    let ledger_path = test_ledger("session_caller_label_lifecycle");
+    let dispatcher = DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        Arc::new(LocalTestMutexProvider::new()),
+        OperationLedger::load_or_new(&ledger_path),
+        backend.clone(),
+    );
+    let owner = CallerCard::new("antigravity", "conv-shared", Some("Antigravity".into()), true);
+    let other = CallerCard::new("codex", "conv-other", Some("Codex".into()), true);
+    let disc = DisconnectSignal::new();
+
+    // 1. First claim on conn 10 with dirty control/bidi chars + long suffix -> sanitized & prefixed by trusted host
+    let dirty = "  \u{202e}写周报对话\n\t· 查表格123456789012345678901234567890  ";
+    let r1: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(1, "desktop_observe", json!({"view": "tree", "caller_label": dirty}), Some(owner.clone())),
+                Some(10),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(r1.ok);
+    let b1 = backend.banner_history.lock().unwrap().last().unwrap().caller_label.clone();
+    assert!(b1.starts_with("Antigravity · 写周报对话 · 查表格"), "got: {b1}");
+    assert!(!b1.contains('\n') && !b1.contains('\u{202e}'));
+    assert!(
+        b1.chars().count()
+            <= "Antigravity · ".chars().count() + aerodesk_protocol::MAX_SESSION_CALLER_LABEL_CHARS
+    );
+
+    // 2. PublicOwnerSummary keeps trusted CallerCard label (never replaced by caller_label),
+    //    and non-owner busy rejection NEVER pollutes the active session's display note.
+    let busy_r: WindowsResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(2, "desktop_windows", json!({"caller_label": "伪造名字"}), Some(other)),
+                Some(20),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(busy_r.code, Some(ErrorCode::Busy));
+    assert_eq!(busy_r.owner.as_ref().unwrap().label, "Antigravity");
+
+    // 3. Follow-up on same conn 10 trying to overwrite caller_label retains original session label
+    let obs_same: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(3, "desktop_observe", json!({"view": "tree", "caller_label": "试图改名"}), Some(owner.clone())),
+                Some(10),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(obs_same.ok);
+    assert_eq!(backend.banner_history.lock().unwrap().last().unwrap().caller_label, b1);
+
+    // 4. Switching to a new connection (conn 11) with same CallerCard clears prior note so it never leaks across chats
+    let obs_new_conn: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(4, "desktop_observe", json!({"view": "tree"}), Some(owner.clone())),
+                Some(11),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(obs_new_conn.ok);
+    assert_eq!(backend.banner_history.lock().unwrap().last().unwrap().caller_label, "Antigravity");
+
+    // 5. Release clears session note; next task sets its own clean label
+    let rel: ControlResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(5, "desktop_control", json!({"action": "release"}), Some(owner.clone())),
+                Some(11),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(rel.ok);
+
+    let r_next: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(6, "desktop_observe", json!({"view": "tree", "caller_label": "第二会话"}), Some(owner.clone())),
+                Some(12),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(r_next.ok);
+    assert_eq!(
+        backend.banner_history.lock().unwrap().last().unwrap().caller_label,
+        "Antigravity · 第二会话"
+    );
+
+    // 6. Disconnect clears note before next reconnect
+    let _ = dispatcher.on_client_disconnected(&owner, Some(12), true);
+    let r_after_disc: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(7, "desktop_observe", json!({"view": "tree"}), Some(owner)),
+                Some(13),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(r_after_disc.ok);
+    assert_eq!(backend.banner_history.lock().unwrap().last().unwrap().caller_label, "Antigravity");
+
+    // 7. Request fingerprints ignore caller_label
+    let a1 = ActBatchRequest {
+        operation_id: "fp-1".into(),
+        steps: vec![],
+        scope: None,
+        post_observe: PostObserveMode::None,
+        caller_label: None,
+    };
+    let a2 = ActBatchRequest {
+        caller_label: Some("不同对话名".into()),
+        ..a1.clone()
+    };
+    assert_eq!(a1.request_fingerprint(), a2.request_fingerprint());
+
+    let l1 = LaunchAppRequest {
+        operation_id: "lfp-1".into(),
+        app: "notepad.exe".into(),
+        document: None,
+        reuse_existing: true,
+        timeout_ms: None,
+        scope: None,
+        post_observe: PostObserveMode::None,
+        caller_label: None,
+    };
+    let l2 = LaunchAppRequest {
+        caller_label: Some("不同对话名".into()),
+        ..l1.clone()
+    };
+    assert_eq!(l1.request_fingerprint(), l2.request_fingerprint());
+
+    let _ = std::fs::remove_file(&ledger_path);
+}

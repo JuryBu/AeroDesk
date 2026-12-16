@@ -2935,3 +2935,41 @@ fn observe_and_zoom_summaries_surface_image_bounds_truncated_upgrade_and_strip_g
 
     let _ = std::fs::remove_dir_all(&paths.root);
 }
+
+#[test]
+fn mcp_forwards_optional_caller_label_without_mutating_caller_card() {
+    let factory = Arc::new(MockFactory::new());
+    factory.push_hello(2);
+    factory.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":1,"result":{"ok":true,"windows":[],"control_epoch":2}}"#.into(),
+    ));
+
+    let paths = temp_paths("caller_label_forward");
+    let mut server = McpStdioServer::new(
+        McpBridgeConfig {
+            caller: CallerCard::new("antigravity", "conv-fixed", Some("Antigravity".into()), true),
+            data_paths: paths.clone(),
+            enforced_scope: None,
+            connect_timeout: Duration::from_secs(1),
+            rpc_timeout: Duration::from_secs(1),
+        },
+        factory.clone(),
+    );
+
+    let resp = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"desktop_windows","arguments":{"caller_label":"周报对话 · 查桌"}}}"#,
+        )
+        .unwrap();
+    assert_eq!(resp["result"]["structuredContent"]["ok"], true);
+
+    let sent = factory.written.lock().unwrap();
+    let win_req: Value = serde_json::from_str(sent.last().unwrap()).unwrap();
+    assert_eq!(win_req["method"], "desktop_windows");
+    assert_eq!(win_req["params"]["caller_label"], "周报对话 · 查桌");
+    assert_eq!(win_req["caller"]["host"], "antigravity");
+    assert_eq!(win_req["caller"]["client_id"], "conv-fixed");
+    assert_eq!(win_req["caller"]["display_name"], "Antigravity");
+
+    let _ = std::fs::remove_dir_all(&paths.root);
+}

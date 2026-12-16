@@ -131,6 +131,9 @@ struct ActiveOwnership {
     active_connection_id: Option<u64>,
     /// Prevents concurrent writes from the same caller from interleaving keystrokes.
     in_flight_write_op: Option<String>,
+    /// Optional per-session UI display note (e.g. conversation title); never replaces CallerCard or scope,
+    /// and is strictly cleared on disconnect, connection switch, takeover, stop, release, or owner change.
+    request_caller_note: Option<String>,
     since_utc: String,
     _global_lock: Box<dyn GlobalMutexHandle>,
 }
@@ -516,6 +519,7 @@ impl SessionManager {
                         current.live_approved = false;
                         current.approved_connection_id = None;
                         current.rebound_soft_pause = false;
+                        current.request_caller_note = None;
                     }
                     current.connection_stale = false;
                     // When recovering from a live-disconnect `StaleOwner` or a different bridge connection,
@@ -552,6 +556,7 @@ impl SessionManager {
             connection_stale: false,
             active_connection_id: connection_id,
             in_flight_write_op: None,
+            request_caller_note: None,
             since_utc: Utc::now().to_rfc3339(),
             _global_lock: lock,
         });
@@ -617,6 +622,7 @@ impl SessionManager {
             current.approved_connection_id = None;
             current.rebound_soft_pause = false;
             current.in_flight_write_op = None;
+            current.request_caller_note = None;
         }
         new_epoch
     }
@@ -631,6 +637,7 @@ impl SessionManager {
             current.approved_connection_id = None;
             current.rebound_soft_pause = false;
             current.in_flight_write_op = None;
+            current.request_caller_note = None;
         }
     }
 
@@ -663,10 +670,60 @@ impl SessionManager {
             current.approved_connection_id = None;
             current.rebound_soft_pause = false;
             current.in_flight_write_op = None;
+            current.request_caller_note = None;
         } else {
             self.ownership = None;
         }
         Some(new_epoch)
+    }
+
+    /// Records an optional per-session UI display note for the currently active live connection.
+    /// Strictly requires matching owner identity AND matching `active_connection_id`, never mutates
+    /// `CallerCard` or `PublicOwnerSummary`, and sets at most once per live session (cleared on exit/switch).
+    pub fn apply_request_caller_label(
+        &mut self,
+        caller: &CallerCard,
+        connection_id: Option<u64>,
+        raw_label: Option<&str>,
+    ) {
+        let Some(clean) = aerodesk_protocol::sanitize_caller_label(raw_label) else {
+            return;
+        };
+        let Some(current) = self.ownership.as_mut() else {
+            return;
+        };
+        if current.caller.identity_key() != caller.identity_key()
+            || current.control_state != SessionState::Active
+            || current.connection_stale
+            || current.active_connection_id != connection_id
+        {
+            return;
+        }
+        if current.request_caller_note.is_none() {
+            current.request_caller_note = Some(clean);
+        }
+    }
+
+    /// Builds the UI banner caller label, ALWAYS preserving the trusted host/bridge label first
+    /// and appending the per-session display note when present and non-redundant.
+    pub fn visual_caller_label(&self, caller: &CallerCard) -> String {
+        let base = caller.public_label();
+        let note = self.ownership.as_ref().and_then(|o| {
+            if o.caller.identity_key() == caller.identity_key() && !o.connection_stale {
+                o.request_caller_note.as_deref()
+            } else {
+                None
+            }
+        });
+        match note {
+            Some(n)
+                if !n.eq_ignore_ascii_case(&base)
+                    && !base.to_lowercase().contains(&n.to_lowercase()) =>
+            {
+                format!("{base} · {n}")
+            }
+            _ => base,
+        }
     }
 
     /// Pauses current session (owner only).

@@ -575,6 +575,7 @@ fn mock_inbox_zero_extra_popups_within_authorized_scope_blocks_wrong_recipient_a
             ],
             scope: Some(authorized_scope.clone()),
             post_observe: PostObserveMode::None,
+            caller_label: None,
         };
         let resp = dispatcher.handle_request(
             IpcRequest {
@@ -620,6 +621,7 @@ fn mock_inbox_zero_extra_popups_within_authorized_scope_blocks_wrong_recipient_a
         ],
         scope: Some(authorized_scope.clone()),
         post_observe: PostObserveMode::None,
+        caller_label: None,
     };
     let bob_resp = dispatcher.handle_request(
         IpcRequest {
@@ -687,6 +689,7 @@ fn mock_inbox_zero_extra_popups_within_authorized_scope_blocks_wrong_recipient_a
         }],
         scope: Some(authorized_scope),
         post_observe: PostObserveMode::None,
+        caller_label: None,
     };
     let drop_resp = dispatcher.handle_request(
         IpcRequest {
@@ -756,6 +759,7 @@ fn payment_doc_allowed_cashier_hard_forbidden_and_readonly_never_bypassed() {
         }],
         scope: None,
         post_observe: PostObserveMode::None,
+        caller_label: None,
     };
     let doc_res: ActBatchResult = serde_json::from_value(
         dispatcher
@@ -791,6 +795,7 @@ fn payment_doc_allowed_cashier_hard_forbidden_and_readonly_never_bypassed() {
         }],
         scope: None,
         post_observe: PostObserveMode::None,
+        caller_label: None,
     };
     let pay_res: ActBatchResult = serde_json::from_value(
         dispatcher
@@ -824,6 +829,7 @@ fn payment_doc_allowed_cashier_hard_forbidden_and_readonly_never_bypassed() {
         }],
         scope: None,
         post_observe: PostObserveMode::None,
+        caller_label: None,
     };
     let hk_res: ActBatchResult = serde_json::from_value(
         dispatcher
@@ -859,6 +865,7 @@ fn payment_doc_allowed_cashier_hard_forbidden_and_readonly_never_bypassed() {
                         timeout_ms: None,
                         scope: Some(AuthorizationScope::ReadOnly),
                         post_observe: PostObserveMode::None,
+                        caller_label: None,
                     })
                     .unwrap(),
                     caller: Some(caller),
@@ -895,6 +902,7 @@ fn windows_zoom_pixel_mapping_epoch_invalidation_and_no_silent_control_fallback(
                         query: Some("草稿".into()),
                         include_tray: false,
                         scope: None,
+                        caller_label: None,
                     })
                     .unwrap(),
                     caller: Some(caller_a.clone()),
@@ -985,6 +993,7 @@ fn windows_zoom_pixel_mapping_epoch_invalidation_and_no_silent_control_fallback(
         }],
         scope: None,
         post_observe: PostObserveMode::None,
+        caller_label: None,
     };
     let click_res: ActBatchResult = serde_json::from_value(
         dispatcher
@@ -1019,6 +1028,7 @@ fn windows_zoom_pixel_mapping_epoch_invalidation_and_no_silent_control_fallback(
         }],
         scope: None,
         post_observe: PostObserveMode::None,
+        caller_label: None,
     };
     let invoke_res: ActBatchResult = serde_json::from_value(
         dispatcher
@@ -1120,6 +1130,7 @@ fn windows_zoom_pixel_mapping_epoch_invalidation_and_no_silent_control_fallback(
                         }],
                         scope: None,
                         post_observe: PostObserveMode::None,
+                        caller_label: None,
                     })
                     .unwrap(),
                     caller: Some(caller_a),
@@ -1207,6 +1218,7 @@ fn idle_stale_zoom_never_claims_desktop_launch_is_idempotent_and_restricted_reje
                         timeout_ms: None,
                         scope: None,
                         post_observe: PostObserveMode::None,
+                        caller_label: None,
                     })
                     .unwrap(),
                     caller: Some(codex.clone()),
@@ -1234,6 +1246,7 @@ fn idle_stale_zoom_never_claims_desktop_launch_is_idempotent_and_restricted_reje
                         timeout_ms: None,
                         scope: None,
                         post_observe: PostObserveMode::None,
+                        caller_label: None,
                     })
                     .unwrap(),
                     caller: Some(codex.clone()),
@@ -1262,6 +1275,7 @@ fn idle_stale_zoom_never_claims_desktop_launch_is_idempotent_and_restricted_reje
                             timeout_ms: None,
                             scope: None,
                             post_observe: PostObserveMode::None,
+                            caller_label: None,
                         })
                         .unwrap(),
                         caller: Some(codex.clone()),
@@ -1290,6 +1304,7 @@ fn idle_stale_zoom_never_claims_desktop_launch_is_idempotent_and_restricted_reje
         timeout_ms: None,
         scope: None,
         post_observe: PostObserveMode::None,
+        caller_label: None,
     };
     let l1: LaunchAppResult = serde_json::from_value(
         dispatcher
@@ -1370,6 +1385,7 @@ fn idle_stale_zoom_never_claims_desktop_launch_is_idempotent_and_restricted_reje
                         }],
                         scope: None,
                         post_observe: PostObserveMode::None,
+                        caller_label: None,
                     })
                     .unwrap(),
                     caller: Some(codex.clone()),
@@ -1397,6 +1413,7 @@ fn idle_stale_zoom_never_claims_desktop_launch_is_idempotent_and_restricted_reje
                         }],
                         scope: None,
                         post_observe: PostObserveMode::None,
+                        caller_label: None,
                     })
                     .unwrap(),
                     caller: Some(codex.clone()),
@@ -1431,6 +1448,7 @@ fn idle_stale_zoom_never_claims_desktop_launch_is_idempotent_and_restricted_reje
                         }],
                         scope: Some(restricted),
                         post_observe: PostObserveMode::None,
+                        caller_label: None,
                     })
                     .unwrap(),
                     caller: Some(codex),
@@ -1549,6 +1567,7 @@ fn idle_stale_zoom_never_claims_desktop_launch_is_idempotent_and_restricted_reje
                     }],
                     scope: None,
                     post_observe: PostObserveMode::None,
+                    caller_label: None,
                 })
                 .unwrap(),
                 caller: Some(c2),
@@ -1597,6 +1616,7 @@ fn idle_stale_zoom_never_claims_desktop_launch_is_idempotent_and_restricted_reje
         ],
         scope: None,
         post_observe: PostObserveMode::None,
+        caller_label: None,
     };
     let sub_res: ActBatchResult = serde_json::from_value(
         dispatcher
@@ -1720,6 +1740,7 @@ fn correct_recipient_without_authorization_still_stops_with_zero_sent() {
                         ],
                         scope: None,
                         post_observe: PostObserveMode::None,
+                        caller_label: None,
                     })
                     .unwrap(),
                     caller: Some(caller.clone()),
@@ -1764,6 +1785,7 @@ fn correct_recipient_without_authorization_still_stops_with_zero_sent() {
                         }],
                         scope: Some(alice_only),
                         post_observe: PostObserveMode::None,
+                        caller_label: None,
                     })
                     .unwrap(),
                     caller: Some(caller),
@@ -1806,6 +1828,7 @@ fn windows_registers_only_bound_tray_items_and_clears_them_on_release() {
                         query: None,
                         include_tray: true,
                         scope: None,
+                        caller_label: None,
                     })
                     .unwrap(),
                     caller: Some(caller.clone()),
@@ -1835,6 +1858,7 @@ fn windows_registers_only_bound_tray_items_and_clears_them_on_release() {
                         }],
                         scope: None,
                         post_observe: PostObserveMode::None,
+                        caller_label: None,
                     })
                     .unwrap(),
                     caller: Some(caller.clone()),
@@ -1864,6 +1888,7 @@ fn windows_registers_only_bound_tray_items_and_clears_them_on_release() {
                         }],
                         scope: None,
                         post_observe: PostObserveMode::None,
+                        caller_label: None,
                     })
                     .unwrap(),
                     caller: Some(caller.clone()),
@@ -1915,6 +1940,7 @@ fn windows_registers_only_bound_tray_items_and_clears_them_on_release() {
                         }],
                         scope: None,
                         post_observe: PostObserveMode::None,
+                        caller_label: None,
                     })
                     .unwrap(),
                     caller: Some(caller),

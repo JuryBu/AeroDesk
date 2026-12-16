@@ -204,17 +204,24 @@ fn place(area: RECT, width: i32, height: i32, dpi: u32, request: bool) -> (i32, 
     (left, top)
 }
 
-fn request_uncovered(bounds: RECT, layout: &Layout, mut hits: impl FnMut(POINT) -> bool) -> bool {
-    bounds.right - bounds.left == layout.width
-        && bounds.bottom - bounds.top == layout.height
-        && layout.request_points().is_some_and(|points| {
-            points.into_iter().all(|(left, top)| {
-                hits(POINT {
-                    x: bounds.left + left,
-                    y: bounds.top + top,
-                })
-            })
-        })
+fn request_uncovered(
+    bounds: RECT,
+    layout: &Layout,
+    mut hits: impl FnMut(POINT) -> bool,
+) -> Result<(), &'static str> {
+    if bounds.right - bounds.left != layout.width || bounds.bottom - bounds.top != layout.height {
+        return Err("size_changed");
+    }
+    let probes = layout.request_points().ok_or("missing_controls")?;
+    for ((left, top), cause) in probes.into_iter().zip([
+        "title_covered", "hint_covered", "start_covered", "decline_covered", "toggle_covered",
+        "caller_covered",
+    ]) {
+        if !hits(POINT { x: bounds.left + left, y: bounds.top + top }) {
+            return Err(cause);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -251,14 +258,14 @@ mod tests {
             right: -1420 + layout.width,
             bottom: 420 + layout.height,
         };
-        assert!(request_uncovered(bounds, &layout, |point| point.x < 0 && point.y >= 420));
+        assert!(request_uncovered(bounds, &layout, |point| point.x < 0 && point.y >= 420).is_ok());
         for (left, top) in layout.request_points().unwrap() {
-            assert!(!request_uncovered(bounds, &layout, |point| {
+            assert!(request_uncovered(bounds, &layout, |point| {
                 point.x != bounds.left + left || point.y != bounds.top + top
-            }));
+            }).is_err());
         }
         bounds.right -= 1;
-        assert!(!request_uncovered(bounds, &layout, |_| true));
+        assert_eq!(request_uncovered(bounds, &layout, |_| true), Err("size_changed"));
     }
 }
 
@@ -341,37 +348,51 @@ impl Pane {
         Ok(())
     }
 
-    fn request_visible(&self) -> bool {
+    fn request_visible(&self, stage: &str) -> bool {
+        match self.check_request() {
+            Ok(()) => true,
+            Err(cause) => {
+                if self.traced {
+                    let elapsed = self.shown.get().map(|since| since.elapsed().as_millis());
+                    eprintln!("[aerodesk-request] stage={stage} cause={cause} elapsed_ms={elapsed:?}");
+                }
+                false
+            }
+        }
+    }
+
+    fn check_request(&self) -> Result<(), &'static str> {
         let mut bounds = RECT::default();
         let mut cloaked = 0u32;
         let foreground = unsafe { GetForegroundWindow() };
-        if !PAINTED.get()
-            || unsafe { IsIconic(self.hwnd) }.as_bool()
-            || unsafe { GetWindowRect(self.hwnd, &mut bounds) }.is_err()
-            || unsafe {
-                DwmGetWindowAttribute(
-                    self.hwnd,
-                    DWMWA_CLOAKED,
-                    (&mut cloaked as *mut u32).cast(),
-                    size_of::<u32>() as u32,
-                )
-            }
-            .is_err()
-            || cloaked != 0
-            || (!foreground.is_invalid()
-                && unsafe { MonitorFromWindow(foreground, MONITOR_DEFAULTTOPRIMARY) }
-                    != unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTOPRIMARY) })
+        if !PAINTED.get() {
+            return Err("not_painted");
+        }
+        if unsafe { IsIconic(self.hwnd) }.as_bool() {
+            return Err("minimized");
+        }
+        unsafe { GetWindowRect(self.hwnd, &mut bounds) }.map_err(|_| "bounds_unavailable")?;
+        unsafe {
+            DwmGetWindowAttribute(
+                self.hwnd,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast(),
+                size_of::<u32>() as u32,
+            )
+        }
+        .map_err(|_| "cloak_query_failed")?;
+        if cloaked != 0 {
+            return Err("cloaked");
+        }
+        if !foreground.is_invalid()
+            && unsafe { MonitorFromWindow(foreground, MONITOR_DEFAULTTOPRIMARY) }
+                != unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTOPRIMARY) }
         {
-            return false;
+            return Err("foreground_monitor_changed");
         }
         CONTENT.with_borrow(|content| {
-            content.as_ref().is_some_and(|(_, layout)| {
-                request_uncovered(
-                    bounds,
-                    layout,
-                    |point| unsafe { WindowFromPoint(point) } == self.hwnd,
-                )
-            })
+            let (_, layout) = content.as_ref().ok_or("missing_layout")?;
+            request_uncovered(bounds, layout, |point| unsafe { WindowFromPoint(point) } == self.hwnd)
         })
     }
 
@@ -419,6 +440,20 @@ impl Pane {
                 SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
             )
             .map_err(|err| err.to_string())?;
+        }
+        self.repaint("show")?;
+        if self.accepts_click && self.shown.get().is_none() {
+            self.shown.set(Some(Instant::now()));
+            if self.traced {
+                eprintln!("[aerodesk-request] ready dpi={dpi} size={width}x{height} painted=true reachable=6/6");
+            }
+        }
+        Ok(())
+    }
+
+    fn repaint(&self, stage: &str) -> Result<(), String> {
+        PAINTED.set(false);
+        unsafe {
             if !RedrawWindow(
                 Some(self.hwnd),
                 None,
@@ -434,14 +469,8 @@ impl Pane {
         }
         self.verify(true)?;
         if self.accepts_click {
-            if !self.request_visible() {
-                return Err("user_control:开跑确认框没有显示在当前屏幕最上层，未接管电脑".into());
-            }
-            if self.shown.get().is_none() {
-                self.shown.set(Some(Instant::now()));
-                if self.traced {
-                    eprintln!("[aerodesk-request] ready dpi={dpi} size={width}x{height} painted=true reachable=5/5");
-                }
+            if !self.request_visible(stage) {
+                return Err("user_control:开跑请求未能保持完整可见，未接管电脑。请继续不占用桌面的工作。".into());
             }
             self.next_check
                 .set(Some(Instant::now() + Duration::from_millis(200)));
@@ -469,7 +498,7 @@ impl Window {
 
     pub(super) fn confirm_request_visible(&self) -> bool {
         self.0.as_ref().is_some_and(|pane| {
-            pane.accepts_click && pane.verify(true).is_ok() && pane.request_visible()
+            pane.accepts_click && pane.verify(true).is_ok() && pane.request_visible("confirm")
         })
     }
 
@@ -518,7 +547,7 @@ impl Window {
                 .get()
                 .is_none_or(|next| Instant::now() >= next);
             if relayout || due {
-                if !pane.request_visible() {
+                if !pane.request_visible("waiting") {
                     return Err("user_control:开始请求被遮挡或换屏，取消本次自动开始".into());
                 }
                 pane.next_check
@@ -533,6 +562,21 @@ impl Window {
             })
         {
             return Ok(());
+        }
+        if wants_click && !relayout && pane.shown.get().is_some() {
+            let refreshed = CONTENT.with_borrow_mut(|content| {
+                let Some((previous, _)) = content.as_mut() else {
+                    return false;
+                };
+                if !previous.same_request_layout(view) {
+                    return false;
+                }
+                previous.clone_from(view);
+                true
+            });
+            if refreshed {
+                return pane.repaint("refresh");
+            }
         }
         pane.show(view)
     }

@@ -1,5 +1,52 @@
 use serde::{Deserialize, Serialize};
 
+/// Maximum number of Unicode scalar values retained for a per-session display caller label.
+pub const MAX_SESSION_CALLER_LABEL_CHARS: usize = 28;
+
+/// Sanitizes an optional model-provided conversation/task label for confirmation & status UI ONLY.
+/// Strips ASCII/Unicode control characters, zero-width marks, and bidirectional overrides, collapses
+/// whitespace, trims, and truncates to `MAX_SESSION_CALLER_LABEL_CHARS`.
+/// NEVER used for caller authentication, ownership keys, connection binding, or authorization scope.
+pub fn sanitize_caller_label(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    let mut out = String::new();
+    let mut prev_space = true;
+    let mut count = 0usize;
+    for ch in raw.chars() {
+        if matches!(
+            ch,
+            '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{feff}'
+        ) {
+            continue;
+        }
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space && count < MAX_SESSION_CALLER_LABEL_CHARS {
+                out.push(' ');
+                count += 1;
+                prev_space = true;
+            }
+            continue;
+        }
+        if count >= MAX_SESSION_CALLER_LABEL_CHARS {
+            break;
+        }
+        out.push(ch);
+        count += 1;
+        prev_space = false;
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 /// Lightweight contact-card style caller identity (no per-agent secrets or key ceremonies).
 /// Used to prevent multiple assistants from fighting over mouse/keyboard and to isolate operation records.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -293,12 +293,42 @@ fn visual_fields_are_bounded_single_line_and_not_direction_overrides() {
 }
 
 #[test]
+fn countdown_does_not_reposition_an_existing_request() {
+    let first = Ticket::from_update(ticket(42), VisualOptions::default()).view;
+    let mut next = first.clone();
+    next.countdown = Some(12);
+    assert!(first.same_request_layout(&next));
+    next.expanded = !next.expanded;
+    assert!(first.same_request_layout(&next));
+    next.countdown = None;
+    assert!(!first.same_request_layout(&next));
+    next.countdown = first.countdown;
+    next.caller.push('甲');
+    assert!(!first.same_request_layout(&next));
+    next.caller = first.caller.clone();
+    next.phase = Phase::Active;
+    assert!(!first.same_request_layout(&next));
+}
+
+#[test]
+fn dialog_signature_keeps_the_host_and_the_end_of_the_conversation_name() {
+    let mut update = ticket(23);
+    update.caller_label = format!("Desktop Assistant · {}尾", "甲".repeat(27));
+    let request = Ticket::from_update(update, VisualOptions::default()).view;
+    assert_eq!(request.caller.chars().count(), 48);
+    assert!(request.caller.ends_with('尾'));
+    assert!(request.caller.starts_with("Desktop Assistant · "));
+    assert_eq!(label(&"乙".repeat(50), "默认", 48).chars().count(), 48);
+}
+
+#[test]
 fn render_real_layout_into_memory_without_a_desktop_window() {
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, SelectObject,
         BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
     };
     let mut view = ticket(23);
+    view.caller_label = "Desktop Assistant · 周报整理对话 · 核对本周新增条目".into();
     view.task_summary = "查看指定页面并整理截图".into();
     view.step_note = Some("核对窗口与本次截图".into());
     let mut view = Ticket::from_update(view, VisualOptions::default()).view;

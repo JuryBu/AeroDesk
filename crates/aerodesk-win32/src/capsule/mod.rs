@@ -16,6 +16,7 @@ const READY_BUDGET: Duration = Duration::from_secs(2);
 const SETTLE: Duration = Duration::from_millis(250);
 const RETURN_FOR: Duration = Duration::from_secs(3);
 const FOLD_AFTER: Duration = Duration::from_secs(6);
+pub(crate) const DECLINED: &str = "user_control:本人选择暂不开始，未接管电脑。仅拒绝这次桌面请求，请继续不占用桌面的工作，不要立即重试。";
 
 #[derive(Clone, Copy)]
 pub struct VisualOptions {
@@ -63,6 +64,17 @@ struct View {
     step: String,
 }
 
+impl View {
+    fn same_request_layout(&self, next: &Self) -> bool {
+        self.phase == Phase::Request
+            && next.phase == Phase::Request
+            && self.countdown.is_some() == next.countdown.is_some()
+            && self.takeover == next.takeover
+            && self.caller == next.caller
+            && self.summary == next.summary
+    }
+}
+
 fn label(value: &str, fallback: &str, limit: usize) -> String {
     let text: String = value.chars()
         .filter(|ch| !ch.is_control() && !matches!(*ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}'))
@@ -94,7 +106,7 @@ impl Ticket {
                 takeover: Takeover::default(),
                 countdown: (update.require_approval != Some(true)).then_some(COUNTDOWN_SECONDS),
                 phase: Phase::Request,
-                caller: label(&update.caller_label, "AeroDesk", 32),
+                caller: label(&update.caller_label, "AeroDesk", 48),
                 summary: label(&update.task_summary, "请求使用电脑", 80),
                 step: label(update.step_note.as_deref().unwrap_or(""), "", 64),
                 expanded: update.expanded_panel.unwrap_or(options.expanded),

@@ -38,12 +38,8 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
             windows_omitted: 0,
             control_epoch: Some(epoch),
             code: Some(code),
+            next: observation_next(code, &reason),
             message: Some(reason),
-            next: Some(if code == ErrorCode::UserControl {
-                NextHint::ObserveAfterResume
-            } else {
-                NextHint::Reobserve
-            }),
             owner: None,
         };
         let (cancel, handoff) = match self.activate(epoch) {
@@ -172,11 +168,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
             control_epoch: Some(epoch),
             code: Some(code),
             message: Some(reason.into()),
-            next: Some(if code == ErrorCode::UserControl {
-                NextHint::ObserveAfterResume
-            } else {
-                NextHint::Reobserve
-            }),
+            next: observation_next(code, reason),
             owner: None,
         };
         if disconnect.is_triggered() || !self.current(epoch) {

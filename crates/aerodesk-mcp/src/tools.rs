@@ -9,7 +9,8 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
         "view": { "type": "string", "enum": ["auto", "image", "tree", "both"] },
         "detail": { "type": "string", "enum": ["brief", "normal", "full"] },
         "max_edge": { "type": "integer", "minimum": 320, "maximum": 2560 },
-        "copy_to_clipboard": { "type": "boolean" }
+        "copy_to_clipboard": { "type": "boolean" },
+        "caller_label": { "type": "string" }
     });
 
     if has_cap("observe_window_id") {
@@ -319,7 +320,7 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
 
     let mut tools = vec![json!({
         "name": "desktop_status",
-        "description": "Check owner or operation_id receipt; no claim (skip at start).",
+        "description": "Check owner/operation_id; no claim.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -332,12 +333,13 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
     if has_cap("desktop_windows") {
         tools.push(json!({
             "name": "desktop_windows",
-            "description": "List windows/tray (query if omitted). Focus wakeable tray; observe non_activating by window_id.",
+            "description": "List windows/tray (query; caller_label=chat). Focus wakeable tray; observe non_activating id.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
-                    "include_tray": { "type": "boolean" }
+                    "include_tray": { "type": "boolean" },
+                    "caller_label": { "type": "string" }
                 },
                 "additionalProperties": false
             }
@@ -346,7 +348,7 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
 
     tools.push(json!({
         "name": "desktop_observe",
-        "description": "view='both': image+@sN:eM (truncated->detail='full'; blur/non-active: max_edge=1600/1920). Clipboard: img/both/region.",
+        "description": "view='both': img+@sN:eM (truncated->full; max_edge=1600/1920). Clip: img/both/region.",
         "inputSchema": {
             "type": "object",
             "properties": observe_props,
@@ -362,7 +364,7 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
                 "items": { "type": "integer" },
                 "minItems": 4,
                 "maxItems": 4,
-                "description": "Img px [left,top,w,h] in 0..WxH (no bounds/0..1000/*scale)."
+                "description": "Img px [left,top,w,h] in 0..WxH (no bounds/*scale)."
             },
             "detail": { "type": "string", "enum": ["brief", "normal", "full"] },
             "copy_to_clipboard": { "type": "boolean" }
@@ -372,7 +374,7 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
         }
         tools.push(json!({
             "name": "desktop_zoom",
-            "description": "One crop (no strips). View <=90s; copy latest image only; click current snapshot <=30s.",
+            "description": "One crop (no strips). View<=90s; copy latest; click current<=30s.",
             "inputSchema": {
                 "type": "object",
                 "required": ["snapshot_id", "region"],
@@ -385,7 +387,7 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
     let act_desc = if is_phase1a_only {
         "Verified idempotent type_text steps."
     } else {
-        "post_observe='both' saves turns. Prefer invoke/click(prefer_control=true) on @ref; set_value lacks focus (focus/Ctrl+L->Enter)."
+        "post_observe='both'. Prefer invoke/click(prefer_control=true) @ref; set_value no focus."
     };
 
     tools.push(json!({
@@ -401,7 +403,8 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
                     "minItems": 1,
                     "items": step_schema
                 },
-                "post_observe": { "type": "string", "enum": ["none", "auto", "tree", "image", "both"] }
+                "post_observe": { "type": "string", "enum": ["none", "auto", "tree", "image", "both"] },
+                "caller_label": { "type": "string" }
             },
             "additionalProperties": false
         }
@@ -410,7 +413,7 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
     if has_cap("desktop_launch_app") {
         tools.push(json!({
             "name": "desktop_launch_app",
-            "description": "Launch/wake by name/.exe/path (no Win+S); post_observe='both' gets snapshot.",
+            "description": "Launch/wake name/.exe/path (no Win+S); post_observe='both'.",
             "inputSchema": {
                 "type": "object",
                 "required": ["operation_id", "app"],
@@ -420,7 +423,8 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
                     "document": { "type": "string" },
                     "reuse_existing": { "type": "boolean" },
                     "timeout_ms": { "type": "integer", "minimum": 500, "maximum": 30000 },
-                    "post_observe": { "type": "string", "enum": ["none", "auto", "tree", "image", "both"] }
+                    "post_observe": { "type": "string", "enum": ["none", "auto", "tree", "image", "both"] },
+                    "caller_label": { "type": "string" }
                 },
                 "additionalProperties": false
             }
@@ -430,7 +434,7 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
     // Strictly expose only user/agent control actions; internal remote_hold/remote_release are never exposed in MCP.
     tools.push(json!({
         "name": "desktop_control",
-        "description": "release when done; pause/resume task; stop aborts (keeps user_control).",
+        "description": "release when done; pause/resume; stop (keeps user_control).",
         "inputSchema": {
             "type": "object",
             "required": ["action"],
@@ -444,7 +448,7 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
     if has_cap("desktop_skill") {
         tools.push(json!({
             "name": "desktop_skill",
-            "description": "list/get/save/mark/rollback recipes; skill_hints auto-inject in observe/windows/launch.",
+            "description": "list/get/save/mark/rollback recipes; hints auto-inject.",
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
@@ -691,6 +695,19 @@ mod tests {
             ctrl_tool["inputSchema"]["properties"]["action"]["enum"],
             json!(["pause", "resume", "stop", "release"])
         );
+        for name in [
+            "desktop_windows",
+            "desktop_observe",
+            "desktop_launch_app",
+            "desktop_act_batch",
+        ] {
+            let tool = tools.iter().find(|t| t["name"] == name).unwrap();
+            assert_eq!(
+                tool["inputSchema"]["properties"]["caller_label"]["type"],
+                "string",
+                "{name} must expose optional caller_label"
+            );
+        }
 
         let serialized_json = serde_json::to_string(&tools).unwrap();
         assert!(!serialized_json.contains("\"$ref\""));

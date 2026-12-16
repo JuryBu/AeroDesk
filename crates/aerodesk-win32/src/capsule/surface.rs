@@ -136,7 +136,7 @@ impl Panel {
             return Ok(());
         }
         match button {
-            Button::Decline => Err("user_control:本人选择暂不开始，未接管电脑".into()),
+            Button::Decline => Err(super::DECLINED.into()),
             Button::Start => {
                 self.view.phase = Phase::Settling;
                 Ok(())
@@ -332,6 +332,9 @@ fn run(receiver: mpsc::Receiver<Command>, wake: &OwnedHandle) {
         let Some(live) = panel.as_mut() else { continue };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let input = window.pump()?;
+            if input.button == Some(Button::Start) && !window.confirm_request_visible() {
+                return Err("user_control:点击开始时请求已被遮挡，未接管电脑".into());
+            }
             if !live.advance(Instant::now(), input)? {
                 return Ok(false);
             }
@@ -424,7 +427,10 @@ mod tests {
         for input in [decline, close, hold] {
             assert!(!panel.countdown_due(end, input));
         }
-        assert!(panel.advance(end, decline).is_err());
+        let reason = panel.advance(end, decline).unwrap_err();
+        assert!(reason.starts_with("user_control:本人选择暂不开始"));
+        assert!(reason.contains("请继续不占用桌面的工作"));
+        assert_eq!(panel.view.phase, Phase::Request);
         assert!(panel.advance(end, close).is_err());
         let mut recovery = Panel::finished(view(Phase::Request), now);
         recovery.view.countdown = None;
