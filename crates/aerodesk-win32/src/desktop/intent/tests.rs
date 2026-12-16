@@ -1,6 +1,6 @@
 use super::*;
 
-fn sample(name: &str, role: &str) -> (WindowSummary, UiElementSummary) {
+pub(super) fn sample(name: &str, role: &str) -> (WindowSummary, UiElementSummary) {
     (
         WindowSummary {
             window_id: "w3".into(),
@@ -26,7 +26,7 @@ fn sample(name: &str, role: &str) -> (WindowSummary, UiElementSummary) {
     )
 }
 
-fn click() -> Step {
+pub(super) fn click() -> Step {
     Step::Click {
         target: ResolvedTarget::ScreenPoint(aerodesk_protocol::ResolvedScreenPoint {
             x: -460,
@@ -42,7 +42,7 @@ fn click() -> Step {
     }
 }
 
-fn enter() -> Step {
+pub(super) fn enter() -> Step {
     Step::Hotkey {
         target: None,
         keys: vec!["Return".into()],

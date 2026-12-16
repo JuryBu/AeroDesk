@@ -40,8 +40,7 @@ impl NativeUia {
         let (window, _) = WindowKey::current()?;
         let root = self.root(&window)?;
         let root_id = RuntimeId::get(&root)?;
-        let element = self.probe_element(point)?;
-        let edit_style = self.verify_ancestry(&element, &root, &window)?;
+        let (element, edit_style) = self.hit_target(point, &root, &window)?;
         let key = NodeKey::cached(&element)?;
         let runtime = RuntimeId::get(&element)?;
         let bounds = hit_bounds(&element, point)?;
@@ -61,15 +60,17 @@ impl NativeUia {
         if !self.matches_saved(&root, &root_id)? {
             return Err(stale("探测期间前台窗口 UIA 根节点已换代"));
         }
-        let current = self.probe_element(point)?;
-        self.verify_ancestry(&current, &root, &window)?;
+        let (current, _) = self.hit_target(point, &root, &window)?;
         if !self.matches_saved(&current, &runtime)?
             || NodeKey::cached(&current)? != key
             || hit_bounds(&current, point)? != bounds
         {
             return Err(stale("坐标或焦点对应的控件已改变"));
         }
-        if let Some(saved_name) = name.as_ref().filter(|_| name_anchored(key.role)) {
+        if let Some(saved_name) = name
+            .as_ref()
+            .filter(|_| name_anchored(key.role) || (role == "Group" && editable))
+        {
             window.foreground()?;
             if &current_name(&current)? != saved_name {
                 return Err(stale("坐标或焦点对应控件的名称已改变"));
@@ -88,6 +89,42 @@ impl NativeUia {
             focused,
             bounds,
         })
+    }
+
+    fn hit_target(
+        &self,
+        point: Option<[i32; 2]>,
+        root: &IUIAutomationElement,
+        window: &WindowKey,
+    ) -> Result<(IUIAutomationElement, Option<i32>), String> {
+        let leaf = self.probe_element(point)?;
+        let style = self.verify_ancestry(&leaf, root, window)?;
+        let Some(point) = point else {
+            return Ok((leaf, style));
+        };
+        let mut current = leaf.clone();
+        for _ in 0..4 {
+            let role = role_name(NodeKey::cached(&current)?.role);
+            if !matches!(role, "Text" | "Image") || self.same_element(&current, root)? {
+                break;
+            }
+            hit_bounds(&current, Some(point))?;
+            current = unsafe {
+                self.walker
+                    .GetParentElementBuildCache(&current, &self.cache)
+            }
+            .map_err(|error| ui_error("复核图标或文字所在按钮", error))?;
+            let parent_role = role_name(NodeKey::cached(&current)?.role);
+            if matches!(
+                parent_role,
+                "Button" | "SplitButton" | "MenuItem" | "Hyperlink"
+            ) {
+                let parent_style = self.verify_ancestry(&current, root, window)?;
+                hit_bounds(&current, Some(point))?;
+                return Ok((current, parent_style));
+            }
+        }
+        Ok((leaf, style))
     }
 
     fn probe_element(&self, point: Option<[i32; 2]>) -> Result<IUIAutomationElement, String> {

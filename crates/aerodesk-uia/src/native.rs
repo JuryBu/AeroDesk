@@ -32,12 +32,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 mod control;
+mod header;
 mod probe;
+mod scan;
+mod text;
+use text::{full as read_full_text, preview as read_text_preview};
 
 const MAX_ELEMENTS: usize = 96;
-const MAX_VISITS: usize = 192;
-const MAX_DEPTH: usize = 10;
-const MAX_ANCESTORS: usize = 32;
+const MAX_ANCESTORS: usize = 48;
 const MAX_TEXT_UNITS: usize = 32 * 1024;
 const MAX_LABEL_UNITS: usize = 256;
 const MAX_PREVIEW_UNITS: usize = 80;
@@ -286,6 +288,7 @@ struct Snapshot {
     window: WindowKey,
     root_id: RuntimeId,
     entries: HashMap<String, Entry>,
+    header: Option<header::Header>,
 }
 
 enum WalkEdge {
@@ -326,6 +329,10 @@ impl NativeUia {
                 UIA_HasKeyboardFocusPropertyId,
                 UIA_IsTextPatternAvailablePropertyId,
                 UIA_IsTextEditPatternAvailablePropertyId,
+                UIA_IsKeyboardFocusablePropertyId,
+                UIA_IsInvokePatternAvailablePropertyId,
+                UIA_IsSelectionItemPatternAvailablePropertyId,
+                UIA_IsTogglePatternAvailablePropertyId,
                 UIA_IsValuePatternAvailablePropertyId,
                 UIA_ValueIsReadOnlyPropertyId,
             ] {
@@ -362,77 +369,9 @@ impl NativeUia {
             window,
             root_id,
             entries: HashMap::with_capacity(limit),
+            header: None,
         };
-        let mut summaries = Vec::with_capacity(limit);
-        let mut truncated = false;
-        let mut prioritized_focus = None;
-        if limit != 0 {
-            if let Ok(focused) = self.focused() {
-                if let Ok(edit_style) = self.verify_ancestry(&focused, &root, &new_snapshot.window)
-                {
-                    match self.summarize(focused.clone(), &mut new_snapshot, edit_style, true) {
-                        Ok(Some(summary)) => {
-                            summaries.push(summary);
-                            prioritized_focus = Some(focused);
-                        }
-                        Ok(None) => {}
-                        Err(_) => truncated = true,
-                    }
-                }
-            }
-        }
-        let mut queue = VecDeque::from([(root, 0usize)]);
-        let mut visits = 0;
-        while let Some((element, depth)) = queue.pop_front() {
-            new_snapshot.window.foreground()?;
-            if summaries.len() == limit || visits == MAX_VISITS {
-                truncated = true;
-                break;
-            }
-            visits += 1;
-            if depth != 0 {
-                self.enqueue(
-                    &mut queue,
-                    &element,
-                    depth,
-                    WalkEdge::Sibling,
-                    &mut truncated,
-                );
-            }
-            let edit_style = match self.check_protection(&element, &new_snapshot.window, depth == 0)
-            {
-                Ok(edit_style) => edit_style,
-                Err(error) if error.starts_with("hard_forbidden:") => continue,
-                Err(_) => {
-                    truncated = true;
-                    continue;
-                }
-            };
-            if depth == MAX_DEPTH {
-                if !matches!(self.neighbor(&element, WalkEdge::Child), Ok(None)) {
-                    truncated = true;
-                }
-            } else {
-                self.enqueue(
-                    &mut queue,
-                    &element,
-                    depth + 1,
-                    WalkEdge::Child,
-                    &mut truncated,
-                );
-            }
-            let duplicate = prioritized_focus
-                .as_ref()
-                .is_some_and(|focused| self.same_element(&element, focused).unwrap_or(false));
-            if !duplicate {
-                match self.summarize(element, &mut new_snapshot, edit_style, false) {
-                    Ok(Some(summary)) => summaries.push(summary),
-                    Ok(None) => {}
-                    Err(error) if error.starts_with("hard_forbidden:") => {}
-                    Err(_) => truncated = true,
-                }
-            }
-        }
+        let (summaries, truncated) = self.scan(&root, &mut new_snapshot, limit)?;
         new_snapshot.window.verify()?;
         let current_root = self.root(&new_snapshot.window)?;
         self.check_protection(&current_root, &new_snapshot.window, true)?;
@@ -637,11 +576,13 @@ impl NativeUia {
         if !usable(bounds) {
             return Ok(None);
         }
-        let runtime = RuntimeId::get(&element)?;
         let role = role_name(key.role);
         let (editable, focused) = editability(&element, role, edit_style, from_focused_element)?;
+        if scan::skip_container(&element, role, editable, focused) {
+            return Ok(None);
+        }
         snapshot.window.foreground()?;
-        let tracks_name = name_anchored(key.role);
+        let tracks_name = name_anchored(key.role) || (editable && role == "Group");
         let (name, anchor_name) = match current_name(&element) {
             Ok(name) => {
                 let display = label(&name);
@@ -650,12 +591,18 @@ impl NativeUia {
             Err(error) if tracks_name || !error.starts_with("stale_ref:") => return Err(error),
             Err(_) => (String::new(), None),
         };
-        let value_preview = if editable && focused && (role == "Edit" || edit_style.is_some()) {
-            snapshot.window.foreground()?;
-            read_text_preview(&element)?
-        } else {
-            None
-        };
+        if name.is_empty() && !focused && !editable && matches!(role, "Text" | "Image" | "TitleBar")
+        {
+            return Ok(None);
+        }
+        let runtime = RuntimeId::get(&element)?;
+        let value_preview =
+            if editable && focused && (matches!(role, "Edit" | "Group") || edit_style.is_some()) {
+                snapshot.window.foreground()?;
+                read_text_preview(&element)?
+            } else {
+                None
+            };
         let element_id = format!("e{}", self.next_element);
         self.next_element = self
             .next_element
@@ -803,6 +750,12 @@ fn editability(
     let editable = enabled
         && match edit_style {
             Some(style) => style & ES_READONLY == 0,
+            None if role == "Group" => {
+                has_text
+                    && (focused || property_flag(element, UIA_IsTextEditPatternAvailablePropertyId))
+                    && text_range_writable(element)
+            }
+            None if matches!(role, "Text" | "Image" | "Button" | "Pane" | "Window") => false,
             None => {
                 (property_flag(element, UIA_IsValuePatternAvailablePropertyId)
                     && read_cached_bool(element, UIA_ValueIsReadOnlyPropertyId) == Ok(Some(false))
@@ -857,44 +810,6 @@ fn text_range_writable(element: &IUIAutomationElement) -> bool {
             .and_then(|pattern| pattern.DocumentRange())
             .and_then(|range| range.GetAttributeValue(UIA_IsReadOnlyAttributeId))
             .is_ok_and(|value| Property(value).boolean() == Some(false))
-    }
-}
-
-fn read_text_preview(element: &IUIAutomationElement) -> Result<Option<String>, String> {
-    let value = unsafe {
-        element
-            .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
-            .and_then(|pattern| pattern.DocumentRange())
-            .and_then(|range| range.GetText(MAX_PREVIEW_UNITS as i32))
-    };
-    match value {
-        Ok(value) => Ok(Some(bounded_text(&value, MAX_PREVIEW_UNITS))),
-        Err(error) if error.code() == E_ACCESSDENIED => Err(ui_error("读取控件预览", error)),
-        Err(_) => Ok(None),
-    }
-}
-
-fn read_full_text(element: &IUIAutomationElement) -> Result<String, String> {
-    unsafe {
-        match element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
-            Ok(pattern) => match pattern.CurrentValue() {
-                Ok(value) => return decode_full_text(&value),
-                Err(error) if missing_pattern(&error) => {}
-                Err(error) => return Err(ui_error("读取 ValuePattern 全文", error)),
-            },
-            Err(error) if missing_pattern(&error) => {}
-            Err(error) => return Err(ui_error("获取 ValuePattern", error)),
-        }
-        let pattern = element
-            .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
-            .map_err(|error| ui_error("控件不支持 TextPattern 全文读取", error))?;
-        let range = pattern
-            .DocumentRange()
-            .map_err(|error| ui_error("获取全文范围", error))?;
-        let value = range
-            .GetText(MAX_TEXT_UNITS as i32 + 1)
-            .map_err(|error| ui_error("读取 TextPattern 全文", error))?;
-        decode_full_text(&value)
     }
 }
 

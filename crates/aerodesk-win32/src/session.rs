@@ -1,6 +1,6 @@
 use crate::capture::Capture;
 use crate::glow::Glow;
-use crate::input::InputGuard;
+use crate::input::{InputGuard, StopCause};
 use aerodesk_protocol::{GlowVisualState, ImagePayload};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 pub(crate) struct Control {
     pub epoch: Arc<AtomicU64>,
+    pub fault_epoch: Arc<AtomicU64>,
+    pub retire: Arc<dyn Fn(u64) + Send + Sync>,
     pub signal: Arc<dyn Fn(u64) + Send + Sync>,
     pub flush: Arc<dyn Fn() + Send + Sync>,
     pub interrupt: Arc<dyn Fn() + Send + Sync>,
@@ -16,29 +18,34 @@ pub(crate) struct Control {
 
 #[derive(Default)]
 pub(crate) struct Handoff {
-    detected: AtomicBool,
-    fault: AtomicBool,
+    cause: OnceLock<StopCause>,
     worker: OnceLock<thread::Thread>,
 }
 
 impl Handoff {
-    fn notify(&self, user: bool) {
-        if user {
-            self.detected.store(true, Ordering::Release);
-        } else {
-            self.fault.store(true, Ordering::Release);
-        }
+    fn notify(&self, cause: StopCause) {
+        let _ = self.cause.set(cause);
         if let Some(worker) = self.worker.get() {
             worker.unpark();
         }
     }
 
     pub fn detected(&self) -> bool {
-        self.detected.load(Ordering::Acquire)
+        self.cause.get().is_some_and(|cause| cause.is_takeover())
     }
 
     pub fn failed(&self) -> bool {
-        self.fault.load(Ordering::Acquire)
+        self.cause.get().is_some_and(|cause| !cause.is_takeover())
+    }
+
+    pub fn diagnostic(&self, stage: &str) -> Option<String> {
+        let cause = self.cause.get()?;
+        let prefix = if cause.is_takeover() {
+            "user_control"
+        } else {
+            "monitor_fault"
+        };
+        Some(format!("{prefix}:{stage}：{}", cause.description()))
     }
 
     fn wait(&self, closed: &AtomicBool) {
@@ -55,7 +62,7 @@ pub(crate) struct Active {
     pub handoff: Arc<Handoff>,
     ended: Arc<AtomicBool>,
     watcher: Option<JoinHandle<()>>,
-    glow: Option<Arc<Glow>>,
+    glow: Option<Glow>,
     _guard: InputGuard,
 }
 
@@ -70,33 +77,44 @@ impl Active {
         let handoff = Arc::new(Handoff::default());
         let notice = handoff.clone();
         let signal = control.signal.clone();
-        let guard = InputGuard::start(cancel.clone(), hotkey, move |user| {
-            if user {
+        let fault_epoch = control.fault_epoch.clone();
+        let guard = InputGuard::start(cancel.clone(), hotkey, move |cause| {
+            if cause.is_takeover() {
                 signal(epoch);
-            }
-            notice.notify(user);
-        })
-        .map_err(|error| {
-            if handoff.detected() {
-                "user_control:启动时已交还控制".into()
             } else {
-                error
+                fault_epoch.fetch_max(epoch, Ordering::Release);
             }
-        })?;
+            notice.notify(cause);
+        })
+        .map_err(|error| handoff.diagnostic("启动监视").unwrap_or(error))?;
+        if let Some(reason) = handoff.diagnostic("启动监视") {
+            return Err(reason);
+        }
         let ended = Arc::new(AtomicBool::new(false));
         let closed = ended.clone();
         let flush = control.flush.clone();
+        let retire = control.retire.clone();
         let pending = handoff.clone();
         let glow = if state != GlowVisualState::Hidden {
-            let light = Glow::start()?;
-            if !cancel.load(Ordering::Acquire) && control.epoch.load(Ordering::Acquire) == epoch {
-                light.set(state)?;
+            if cancel.load(Ordering::Acquire) || control.epoch.load(Ordering::Acquire) != epoch {
+                return Err(handoff
+                    .diagnostic("亮边前")
+                    .unwrap_or_else(|| "控制已交还".into()));
             }
-            Some(Arc::new(light))
+            let fault_epoch = control.fault_epoch.clone();
+            let notice = handoff.clone();
+            let interrupted = cancel.clone();
+            let light = Glow::start(cancel.clone(), move || {
+                if !interrupted.swap(true, Ordering::AcqRel) {
+                    fault_epoch.fetch_max(epoch, Ordering::Release);
+                    notice.notify(StopCause::GlowFault);
+                }
+            })
+            .map_err(|error| handoff.diagnostic("等待亮边").unwrap_or(error))?;
+            Some(light)
         } else {
             None
         };
-        let light = glow.as_ref().map(Arc::downgrade);
         let watcher = thread::Builder::new()
             .name("desktop-handoff".into())
             .spawn(move || {
@@ -104,9 +122,7 @@ impl Active {
                 if pending.detected() {
                     flush();
                 } else if pending.failed() {
-                    if let Some(light) = light.and_then(|weak| weak.upgrade()) {
-                        let _ = light.set(GlowVisualState::Hidden);
-                    }
+                    retire(epoch);
                 }
             })
             .map_err(|err| err.to_string())?;
@@ -123,7 +139,7 @@ impl Active {
 
     pub fn hide(&self) {
         if let Some(glow) = self.glow.as_ref() {
-            if let Err(error) = glow.set(GlowVisualState::Hidden) {
+            if let Err(error) = glow.hide() {
                 eprintln!("无法关闭本次桌面提示：{error}");
             }
         }
@@ -135,11 +151,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stop_reason_survives_teardown_and_does_not_blame_user_for_io_errors() {
+        let notice = Handoff::default();
+        notice.notify(StopCause::ReadFailure(122));
+        notice.notify(StopCause::MouseHook);
+        assert!(notice.failed());
+        assert!(!notice.detected());
+        let reason = notice.diagnostic("启动监视").unwrap();
+        assert!(reason.starts_with("monitor_fault:") && reason.contains("122"));
+        let takeover = Handoff::default();
+        takeover.notify(StopCause::StartupStamp(-5));
+        takeover.notify(StopCause::MonitorFault);
+        assert!(takeover.detected());
+        assert!(!takeover.failed());
+        let reason = takeover.diagnostic("启动监视").unwrap();
+        assert!(reason.starts_with("user_control:") && reason.contains("-5 ms"));
+    }
+
+    #[test]
     fn handoff_survives_notification_before_start_and_wakes_an_idle_worker() {
         for early in [true, false] {
             let notice = Arc::new(Handoff::default());
             if early {
-                notice.notify(true);
+                notice.notify(StopCause::MouseHook);
             }
             let pending = notice.clone();
             let (sent, finished) = mpsc::sync_channel(1);
@@ -148,7 +182,7 @@ mod tests {
                 sent.send(pending.detected()).unwrap();
             });
             if !early {
-                notice.notify(true);
+                notice.notify(StopCause::MouseHook);
             }
             assert!(finished.recv_timeout(Duration::from_secs(2)).unwrap());
             worker.join().unwrap();
@@ -158,7 +192,7 @@ mod tests {
     #[test]
     fn a_monitor_failure_wakes_cleanup_without_reporting_a_human_takeover() {
         let notice = Handoff::default();
-        notice.notify(false);
+        notice.notify(StopCause::MonitorFault);
         notice.wait(&AtomicBool::new(false));
         assert!(notice.failed());
         assert!(!notice.detected());

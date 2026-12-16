@@ -73,7 +73,7 @@ pub(crate) fn gesture(
             || ((chord.is_some() || !pressed_once) && pointer::button_down())
             || (!pressed_once && chord.as_ref().is_some_and(keys::Chord::primary_down))
         {
-            monitor.take_over();
+            monitor.interrupt(super::StopCause::HeldInput);
             return Err("有冲突的实体键钮按住，本次已停止".into());
         }
         if !connected() {

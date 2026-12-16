@@ -10,8 +10,9 @@ use aerodesk_protocol::{
     IpcChannelKind, IpcRequest, LaunchAppRequest, LaunchAppResult, MouseButton, NextHint,
     ObserveRequest, ObserveResult, ObserveView, OperationTarget, PixelPointTarget,
     ResolvedActStep, ResolvedTarget, StatusRequest, StatusResult, StepExecutionOutcome,
-    StepTargetInfo, TargetContext, TypeTextExecutionOutcome, UiElementSummary, WindowSummary,
-    WindowsRequest, WindowsResult, ZoomRequest, ZoomResult, PHASE1B_FULL_CAPABILITIES,
+    StepTargetInfo, TargetContext, TrayArea, TypeTextExecutionOutcome, UiElementSummary,
+    WindowSummary, WindowsRequest, WindowsResult, ZoomRequest, ZoomResult, ShellTrayItem,
+    PHASE1B_FULL_CAPABILITIES,
 };
 
 use super::*;
@@ -224,9 +225,51 @@ impl DesktopBackend for Phase1BMockBackend {
                 .collect(),
             _ => all,
         };
+        let all_tray = vec![
+            ShellTrayItem {
+                item_id: "tray:user:0:qq".into(),
+                area: TrayArea::Tray,
+                name: "QQ".into(),
+                bounds: [2188, 1540, 36, 60],
+                chevron_bounds: None,
+                app: Some("QQ.exe".into()),
+                hidden_window_id: Some("w_qq_hidden".into()),
+            },
+            ShellTrayItem {
+                item_id: "tray:user:1:volume".into(),
+                area: TrayArea::Tray,
+                name: "扬声器: 46%".into(),
+                bounds: [2296, 1540, 36, 60],
+                chevron_bounds: None,
+                app: None,
+                hidden_window_id: None,
+            },
+        ];
+        let query = req.query.as_deref().map(str::trim).unwrap_or_default();
+        let tray_items = if req.include_tray {
+            all_tray
+                .into_iter()
+                .filter(|item| {
+                    query.is_empty()
+                        || item.name.contains(query)
+                        || item.app.as_deref().is_some_and(|a| a.contains(query))
+                })
+                .collect()
+        } else if !query.is_empty() {
+            all_tray
+                .into_iter()
+                .filter(|item| {
+                    item.name.contains(query)
+                        || item.app.as_deref().is_some_and(|a| a.contains(query))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         WindowsResult {
             ok: true,
             windows,
+            tray_items,
             control_epoch: Some(control_epoch),
             code: None,
             message: None,
@@ -813,6 +856,7 @@ fn windows_zoom_pixel_mapping_epoch_invalidation_and_no_silent_control_fallback(
                     method: "desktop_windows".into(),
                     params: serde_json::to_value(WindowsRequest {
                         query: Some("草稿".into()),
+                        include_tray: false,
                     })
                     .unwrap(),
                     caller: Some(caller_a.clone()),
@@ -1559,4 +1603,261 @@ fn idle_stale_zoom_never_claims_desktop_launch_is_idempotent_and_restricted_reje
 
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(&path2);
+}
+
+#[test]
+fn correct_recipient_without_authorization_still_stops_with_zero_sent() {
+    let path = temp_ledger_1b("correct_recipient_unauthorized");
+    let backend = Arc::new(Phase1BMockBackend::new());
+    backend.set_recipient("测试培训群");
+    let dispatcher = DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        Arc::new(LocalTestMutexProvider::new()),
+        OperationLedger::load_or_new(&path),
+        backend.clone(),
+    );
+    let sig = DisconnectSignal::new();
+    let caller = CallerCard::new("antigravity", "conv-unauth", Some("主线".into()), true);
+
+    let obs: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                IpcRequest {
+                    id: 1,
+                    method: "desktop_observe".into(),
+                    params: json!({}),
+                    caller: Some(caller.clone()),
+                    channel: IpcChannelKind::Business,
+                },
+                &sig,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(obs.ok);
+
+    // Target is genuinely "测试培训群", but caller has NO SendMessage grant at all -> MUST stop before sending.
+    let res_default: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                IpcRequest {
+                    id: 2,
+                    method: "desktop_act_batch".into(),
+                    params: serde_json::to_value(ActBatchRequest {
+                        operation_id: "op-unauth-group-1".into(),
+                        steps: vec![
+                            ActStep::TypeText {
+                                target: OperationTarget::Element {
+                                    element_ref: ElementRef::parse("@s8:e_draft").unwrap(),
+                                },
+                                text: "未授权不应发出".into(),
+                                before: None,
+                                expect: None,
+                            },
+                            ActStep::Click {
+                                target: OperationTarget::Element {
+                                    element_ref: ElementRef::parse("@s8:e_send").unwrap(),
+                                },
+                                button: MouseButton::Left,
+                                count: 1,
+                                prefer_control: true,
+                                before: None,
+                                expect: None,
+                            },
+                        ],
+                        scope: None,
+                    })
+                    .unwrap(),
+                    caller: Some(caller.clone()),
+                    channel: IpcChannelKind::Business,
+                },
+                &sig,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!res_default.ok);
+    assert_eq!(res_default.code, Some(ErrorCode::ConfirmationRequired));
+    assert_eq!(res_default.stopped_at, Some(2));
+    assert_eq!(
+        res_default
+            .confirmation
+            .as_ref()
+            .and_then(|c| c.recipient_or_target.as_deref()),
+        Some("测试培训群")
+    );
+    assert_eq!(backend.sent_messages().len(), 0);
+
+    // Even when caller holds an unrelated grant (e.g. only for "Alice"), "测试培训群" MUST still stop with 0 sent.
+    let alice_only = AuthorizationScope::full_desktop_with_grants(vec![AuthorizedCriticalGrant {
+        action_kind: CriticalActionKind::SendMessage,
+        recipient_or_target: Some("Alice".into()),
+        app: Some("mock_inbox.exe".into()),
+    }]);
+    let res_other_grant: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                IpcRequest {
+                    id: 3,
+                    method: "desktop_act_batch".into(),
+                    params: serde_json::to_value(ActBatchRequest {
+                        operation_id: "op-unauth-group-2".into(),
+                        steps: vec![ActStep::Invoke {
+                            target: ElementRef::parse("@s8:e_send").unwrap(),
+                            before: None,
+                            expect: None,
+                        }],
+                        scope: Some(alice_only),
+                    })
+                    .unwrap(),
+                    caller: Some(caller),
+                    channel: IpcChannelKind::Business,
+                },
+                &sig,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!res_other_grant.ok);
+    assert_eq!(res_other_grant.code, Some(ErrorCode::ConfirmationRequired));
+    assert_eq!(backend.sent_messages().len(), 0);
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn windows_registers_only_bound_tray_items_and_clears_them_on_release() {
+    let path = temp_ledger_1b("tray_item_registration");
+    let backend = Arc::new(Phase1BMockBackend::new());
+    let dispatcher = DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        Arc::new(LocalTestMutexProvider::new()),
+        OperationLedger::load_or_new(&path),
+        backend.clone(),
+    );
+    let sig = DisconnectSignal::new();
+    let caller = CallerCard::new("codex", "conv-tray", Some("Codex".into()), true);
+
+    let listed: WindowsResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                IpcRequest {
+                    id: 1,
+                    method: "desktop_windows".into(),
+                    params: serde_json::to_value(WindowsRequest {
+                        query: None,
+                        include_tray: true,
+                    })
+                    .unwrap(),
+                    caller: Some(caller.clone()),
+                    channel: IpcChannelKind::Business,
+                },
+                &sig,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(listed.ok);
+    assert_eq!(listed.tray_items.len(), 2);
+
+    // Bound tray item (`app: Some("QQ.exe")`) is registered and allowed to enter focus.
+    let focus_bound: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                IpcRequest {
+                    id: 2,
+                    method: "desktop_act_batch".into(),
+                    params: serde_json::to_value(ActBatchRequest {
+                        operation_id: "op-focus-tray-ok".into(),
+                        steps: vec![ActStep::Focus {
+                            window_id: "tray:user:0:qq".into(),
+                            expect: None,
+                        }],
+                        scope: None,
+                    })
+                    .unwrap(),
+                    caller: Some(caller.clone()),
+                    channel: IpcChannelKind::Business,
+                },
+                &sig,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(focus_bound.ok);
+
+    // Unbound system icon (`app: None`, `hidden_window_id: None`) is NOT registered -> StaleRef with 0 attempts.
+    let calls_before = backend.execute_calls.load(Ordering::SeqCst);
+    let focus_unbound: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                IpcRequest {
+                    id: 3,
+                    method: "desktop_act_batch".into(),
+                    params: serde_json::to_value(ActBatchRequest {
+                        operation_id: "op-focus-tray-unbound".into(),
+                        steps: vec![ActStep::Focus {
+                            window_id: "tray:user:1:volume".into(),
+                            expect: None,
+                        }],
+                        scope: None,
+                    })
+                    .unwrap(),
+                    caller: Some(caller.clone()),
+                    channel: IpcChannelKind::Business,
+                },
+                &sig,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(focus_unbound.code, Some(ErrorCode::StaleRef));
+    assert_eq!(backend.execute_calls.load(Ordering::SeqCst), calls_before);
+
+    // Release bumps epoch and evicts prior tray item_id.
+    let _ = dispatcher.handle_request(
+        IpcRequest {
+            id: 4,
+            method: "desktop_control".into(),
+            params: json!({"action": "release"}),
+            caller: Some(caller.clone()),
+            channel: IpcChannelKind::Control,
+        },
+        &sig,
+    );
+    let focus_after_release: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                IpcRequest {
+                    id: 5,
+                    method: "desktop_act_batch".into(),
+                    params: serde_json::to_value(ActBatchRequest {
+                        operation_id: "op-focus-tray-stale".into(),
+                        steps: vec![ActStep::Focus {
+                            window_id: "tray:user:0:qq".into(),
+                            expect: None,
+                        }],
+                        scope: None,
+                    })
+                    .unwrap(),
+                    caller: Some(caller),
+                    channel: IpcChannelKind::Business,
+                },
+                &sig,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(focus_after_release.code, Some(ErrorCode::StaleRef));
+
+    let _ = std::fs::remove_file(&path);
 }

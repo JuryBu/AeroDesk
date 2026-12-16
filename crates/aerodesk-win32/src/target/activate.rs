@@ -184,6 +184,25 @@ pub(super) fn activate(
     if !allowed() {
         return Err(progress.stopped());
     }
+    if !progress.switch_accepted {
+        match super::shell::invoke_unique_taskbar_for_target(target, allowed) {
+            super::shell::TaskbarFallback::Submitted => {
+                progress.switch_accepted = true;
+            }
+            super::shell::TaskbarFallback::StoppedBeforeSubmit => {
+                return Err(progress.stopped());
+            }
+            super::shell::TaskbarFallback::StoppedAfterSubmit => {
+                progress.switch_accepted = true;
+                return Err(progress.stopped());
+            }
+            super::shell::TaskbarFallback::SubmittedUnknown => {
+                progress.switch_accepted = true;
+                return Err(progress.unknown("已通过任务栏请求切到前台，但未能核实最终结果"));
+            }
+            super::shell::TaskbarFallback::NotSubmitted => {}
+        }
+    }
     let deadline = Instant::now() + SWITCH_TIMEOUT;
     loop {
         let state = sample(target, allowed, progress)?;
@@ -222,6 +241,9 @@ fn step_error(error: FocusError) -> StepExecutionOutcome {
 pub(crate) fn focus(window_id: &str, allowed: impl Fn() -> bool) -> StepExecutionOutcome {
     if !allowed() {
         return step_error(FocusError::Stopped);
+    }
+    if super::shell::is_tray_id(window_id) {
+        return super::shell::wake_tray_for_focus(window_id, &allowed);
     }
     let target = catalog::lookup(window_id);
     if !allowed() {

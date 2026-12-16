@@ -197,6 +197,8 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
     pub fn bind_control(
         &self,
         epoch: Arc<AtomicU64>,
+        fault_epoch: Arc<AtomicU64>,
+        retire: impl Fn(u64) + Send + Sync + 'static,
         signal: impl Fn(u64) + Send + Sync + 'static,
         flush: impl Fn() + Send + Sync + 'static,
         interrupt: impl Fn() + Send + Sync + 'static,
@@ -204,6 +206,8 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
         self.control
             .set(Control {
                 epoch,
+                fault_epoch,
+                retire: Arc::new(retire),
                 signal: Arc::new(signal),
                 flush: Arc::new(flush),
                 interrupt: Arc::new(interrupt),
@@ -223,10 +227,10 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
         if !self.current(epoch) {
             return Err("控制已交还".into());
         }
-        if let Some(session) = active
-            .as_ref()
-            .filter(|session| session.epoch == epoch && !session.handoff.failed())
-        {
+        if let Some(session) = active.as_ref().filter(|session| session.epoch == epoch) {
+            if let Some(reason) = session.handoff.diagnostic("当前控制已结束") {
+                return Err(reason);
+            }
             return Ok((session.cancel.clone(), session.handoff.clone()));
         }
         active.take();
@@ -235,7 +239,19 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
             2 => GlowVisualState::ActiveFlowing,
             _ => GlowVisualState::Hidden,
         };
-        let session = Active::start(control, epoch, &self.hotkey, state)?;
+        let session = match Active::start(control, epoch, &self.hotkey, state) {
+            Ok(session) => session,
+            Err(reason) => {
+                drop(active);
+                if !reason.starts_with("user_control:") {
+                    (control.retire)(epoch);
+                }
+                return Err(reason);
+            }
+        };
+        if let Some(reason) = session.handoff.diagnostic("进入操作状态") {
+            return Err(reason);
+        }
         if !self.current(epoch) {
             return Err("控制已交还".into());
         }
@@ -322,18 +338,22 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
         };
         let (cancel, handoff) = match self.activate(epoch) {
             Ok(signals) => signals,
-            Err(error) if error.starts_with("user_control:") || !self.current(epoch) => {
-                return failure(epoch, ErrorCode::UserControl, "已停止操控")
+            Err(error) if error.starts_with("user_control:") => {
+                return failure(epoch, ErrorCode::UserControl, error)
             }
             Err(error) => return failure(epoch, ErrorCode::InternalError, error),
         };
         let stopped = || cancel.load(Ordering::Acquire) || !self.current(epoch);
         let user_control = || {
-            if handoff.failed() {
-                failure(epoch, ErrorCode::InternalError, "键鼠监听退出，请重新观察")
+            let reason = handoff
+                .diagnostic("观察窗口")
+                .unwrap_or_else(|| "已停止操控".into());
+            let code = if handoff.failed() {
+                ErrorCode::InternalError
             } else {
-                failure(epoch, ErrorCode::UserControl, "已停止操控")
-            }
+                ErrorCode::UserControl
+            };
+            failure(epoch, code, reason)
         };
         if stopped() {
             return user_control();
@@ -343,9 +363,9 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
         }
         let snapshot = format!("s{}", self.snapshots.fetch_add(1, Ordering::Relaxed));
         let limit = match request.detail {
-            DetailLevel::Brief => 16,
-            DetailLevel::Normal => 64,
-            DetailLevel::Full => 192,
+            DetailLevel::Brief => 8,
+            DetailLevel::Normal => 24,
+            DetailLevel::Full => 96,
         };
         let mut note = None;
         let (elements, truncated) =
@@ -861,6 +881,44 @@ mod tests {
         assert!(validate_write("春天", "春天来了", Some(&empty), Some(&expected)).is_err());
         assert!(validate_write("春天来了", "春天来了", None, Some(&expected)).is_err());
         assert!(validate_write("", "春天来了\r", None, None).is_err());
+    }
+
+    #[test]
+    fn exact_paragraph_and_spaces_are_not_empty_drafts() {
+        for initial in ["\n", "\r\n", " ", " \r\n", "原草稿\n"] {
+            let empty = BeforeCondition {
+                value_equals: Some(String::new()),
+                ..Default::default()
+            };
+            assert!(validate_write(initial, "春", Some(&empty), None).is_err());
+            let before = BeforeCondition {
+                value_equals: Some(initial.into()),
+                ..Default::default()
+            };
+            let expected = format!("春天{initial}");
+            let expect = ExpectCondition {
+                value_equals: Some(expected.clone()),
+                ..Default::default()
+            };
+            assert_eq!(
+                validate_write(initial, "春天", Some(&before), Some(&expect)).unwrap(),
+                expected
+            );
+            let mut reads = [format!("春{initial}"), expected.clone()].into_iter();
+            let mut entered = String::new();
+            assert!(type_with_feedback(
+                initial,
+                "春天",
+                &expected,
+                || true,
+                |unit| {
+                    entered.push_str(unit);
+                    Ok(())
+                },
+                |_| reads.next().ok_or_else(|| "多余读取".to_owned())
+            ));
+            assert_eq!(entered, "春天");
+        }
     }
 
     #[test]

@@ -236,11 +236,43 @@ impl ConfirmationPrompt {
     }
 }
 
+/// Area of the Windows shell taskbar/tray where an item lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayArea {
+    Tray,
+    TrayOverflow,
+    Taskbar,
+}
+
+/// Concise shell tray/taskbar item with exact physical icon bounds for tiny-target interaction and wake-up.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShellTrayItem {
+    /// Stable opaque handle usable in `focus(window_id)` only when bound to a verified non-Explorer target.
+    pub item_id: String,
+    pub area: TrayArea,
+    pub name: String,
+    /// Exact physical pixel rect `[left, top, width, height]` of the icon button.
+    pub bounds: [i32; 4],
+    /// For `tray_overflow` items, exact physical rect of the notification chevron `^` button.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chevron_bounds: Option<[i32; 4]>,
+    /// Verified executable basename when uniquely linked to a live non-Explorer process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    /// Verified hidden main window id when the app retains a hidden top-level window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden_window_id: Option<String>,
+}
+
 /// Request for `desktop_windows` to enumerate candidate top-level windows without guessing duplicates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct WindowsRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
+    /// When true, also include taskbar/tray icons (when false, tray items are still included if `query` matches).
+    #[serde(default)]
+    pub include_tray: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,6 +280,9 @@ pub struct WindowsResult {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub windows: Vec<WindowSummary>,
+    /// Matching system tray / overflow tray / taskbar entries (omitted when empty to save context).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tray_items: Vec<ShellTrayItem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_epoch: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -908,5 +943,59 @@ mod tests {
         }"#;
         let parsed: ActBatchRequest = serde_json::from_str(batch_raw).expect("valid 1B batch");
         assert_eq!(parsed.steps.len(), 8);
+    }
+
+    #[test]
+    fn preserves_semantic_empty_draft_and_false_while_omitting_empty_tray_items() {
+        let empty_draft = UiElementSummary {
+            element_ref: ElementRef::parse("@s1:e1").unwrap(),
+            role: "Group".into(),
+            name: "测试培训群".into(),
+            value_preview: Some(String::new()),
+            editable: true,
+            focused: true,
+            bounds: [10, 20, 300, 80],
+        };
+        let unread_elem = UiElementSummary {
+            value_preview: None,
+            editable: false,
+            focused: false,
+            ..empty_draft.clone()
+        };
+        let v_empty = serde_json::to_value(&empty_draft).unwrap();
+        let v_unread = serde_json::to_value(&unread_elem).unwrap();
+        assert_eq!(v_empty["value_preview"], "");
+        assert!(v_unread.get("value_preview").is_none());
+        assert_eq!(v_unread["editable"], false);
+        assert_eq!(v_unread["focused"], false);
+
+        let no_tray = WindowsResult {
+            ok: true,
+            windows: Vec::new(),
+            tray_items: Vec::new(),
+            control_epoch: Some(1),
+            code: None,
+            message: None,
+            next: None,
+            owner: None,
+        };
+        let v_no_tray = serde_json::to_value(&no_tray).unwrap();
+        assert!(v_no_tray.get("tray_items").is_none());
+
+        let with_tray = WindowsResult {
+            tray_items: vec![ShellTrayItem {
+                item_id: "tray:user:0:qq".into(),
+                area: TrayArea::Tray,
+                name: "QQ".into(),
+                bounds: [2188, 1540, 36, 60],
+                chevron_bounds: None,
+                app: Some("QQ.exe".into()),
+                hidden_window_id: None,
+            }],
+            ..no_tray
+        };
+        let v_tray = serde_json::to_value(&with_tray).unwrap();
+        assert_eq!(v_tray["tray_items"][0]["area"], "tray");
+        assert!(v_tray["tray_items"][0].get("chevron_bounds").is_none());
     }
 }

@@ -40,7 +40,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_NCDESTROY, WM_QUIT, WNDCLASSW,
 };
 
+mod cause;
 mod gestures;
+pub(crate) use cause::StopCause;
 pub(crate) use gestures::{gesture, Gesture};
 
 const DEFAULT_HOTKEY: &str = "Ctrl+Alt+Shift+Esc";
@@ -61,7 +63,7 @@ thread_local! {
 
 struct Monitor {
     cancel: Arc<AtomicBool>,
-    notify: Box<dyn Fn(bool) + Send + Sync>,
+    notify: Box<dyn Fn(StopCause) + Send + Sync>,
     quit: OwnedHandle,
     stopped: AtomicBool,
     ready: AtomicBool,
@@ -79,9 +81,9 @@ impl Monitor {
         }
     }
 
-    fn take_over(&self) {
+    fn interrupt(&self, cause: StopCause) {
         if !self.cancel.swap(true, Ordering::AcqRel) {
-            (self.notify)(true);
+            (self.notify)(cause);
         }
         self.wake_threads();
     }
@@ -89,7 +91,7 @@ impl Monitor {
     fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
         if !self.cancel.swap(true, Ordering::AcqRel) && self.ready.load(Ordering::Acquire) {
-            (self.notify)(false);
+            (self.notify)(StopCause::MonitorFault);
         }
         self.wake_threads();
     }
@@ -134,7 +136,7 @@ impl InputGuard {
     pub fn start(
         cancel: Arc<AtomicBool>,
         hotkey: &str,
-        notify: impl Fn(bool) + Send + Sync + 'static,
+        notify: impl Fn(StopCause) + Send + Sync + 'static,
     ) -> Result<Self, String> {
         let hotkey = parse_hotkey(hotkey)?;
         if cancel.load(Ordering::Acquire) {
@@ -189,8 +191,11 @@ impl InputGuard {
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .map_err(|error| format!("键鼠接管监视未能启动：{error}"))??;
         }
-        if last_input_stamp()? != baseline {
-            guard.monitor.take_over();
+        let observed = last_input_stamp()?;
+        if observed != baseline {
+            guard.monitor.interrupt(StopCause::StartupStamp(
+                observed.wrapping_sub(baseline) as i32
+            ));
             return Err("启动键鼠监视时检测到其它输入，本次不接管".into());
         }
         guard.monitor.ready.store(true, Ordering::Release);
@@ -227,9 +232,13 @@ pub fn type_text(
         monitor.marker,
         || {
             monitor.check()?;
-            if !is_input_desktop(desktop) || modifiers_down() {
+            if !is_input_desktop(desktop) {
                 monitor.stop();
-                return Err("输入桌面已切换或有实体修饰键按住，本次已停止".into());
+                return Err("输入桌面已切换，本次已停止".into());
+            }
+            if modifiers_down() {
+                monitor.interrupt(StopCause::HeldInput);
+                return Err("有实体修饰键按住，本次已停止".into());
             }
             monitor.check()
         },
@@ -239,6 +248,36 @@ pub fn type_text(
                 SendInput(events, size_of::<INPUT>() as i32) as usize
             })
         },
+    )
+}
+
+pub(crate) fn shell_click(
+    at: [i32; 2],
+    button: aerodesk_protocol::MouseButton,
+    allowed: &impl Fn() -> bool,
+    hit: impl Fn([i32; 2]) -> bool,
+    before_press: impl FnMut() -> Result<(), String>,
+) -> Result<(), String> {
+    if !allowed() {
+        return Err("控制已经结束，未触碰任务栏".into());
+    }
+    let monitor = ACTIVE
+        .lock()
+        .map_err(|_| "无法读取键鼠监视占用")?
+        .upgrade()
+        .ok_or("没有正在监视的控制会话")?;
+    monitor.check()?;
+    gesture(
+        &monitor.cancel,
+        Gesture::Click {
+            at,
+            button,
+            count: 1,
+        },
+        allowed,
+        allowed,
+        hit,
+        before_press,
     )
 }
 
@@ -499,11 +538,11 @@ impl Drop for Hooks {
     }
 }
 
-fn stop_if_external(injected: bool, marker: usize) {
+fn stop_if_external(injected: bool, marker: usize, cause: StopCause) {
     let _ = CALLBACK_MONITOR.try_with(|slot| {
         if let Some(monitor) = slot.get() {
             if !injected || marker != monitor.marker {
-                monitor.take_over();
+                monitor.interrupt(cause);
             }
         }
     });
@@ -512,9 +551,15 @@ fn stop_if_external(injected: bool, marker: usize) {
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && lparam.0 != 0 {
         let event = lparam.0 as *const KBDLLHOOKSTRUCT;
+        let injected = unsafe { (*event).flags.0 & LLKHF_INJECTED.0 != 0 };
         stop_if_external(
-            unsafe { (*event).flags.0 & LLKHF_INJECTED.0 != 0 },
+            injected,
             unsafe { (*event).dwExtraInfo },
+            if injected {
+                StopCause::ExternalKeyboard
+            } else {
+                StopCause::KeyboardHook
+            },
         );
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
@@ -523,9 +568,16 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
 unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && lparam.0 != 0 {
         let event = lparam.0 as *const MSLLHOOKSTRUCT;
-        stop_if_external(unsafe { (*event).flags & LLMHF_INJECTED != 0 }, unsafe {
-            (*event).dwExtraInfo
-        });
+        let injected = unsafe { (*event).flags & LLMHF_INJECTED != 0 };
+        stop_if_external(
+            injected,
+            unsafe { (*event).dwExtraInfo },
+            if injected {
+                StopCause::ExternalMouse
+            } else {
+                StopCause::MouseHook
+            },
+        );
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
@@ -638,7 +690,7 @@ fn requires_handoff(header: &RAWINPUTHEADER, extra: u32, marker: usize) -> bool 
         || extra as usize != marker
 }
 
-fn physical_input(message_data: LPARAM) -> bool {
+fn physical_input(message_data: LPARAM) -> Option<StopCause> {
     let mut packet = RAWINPUT::default();
     let mut size = size_of::<RAWINPUT>() as u32;
     let read = unsafe {
@@ -650,27 +702,17 @@ fn physical_input(message_data: LPARAM) -> bool {
             size_of::<RAWINPUTHEADER>() as u32,
         )
     };
-    if read == u32::MAX || read < packet.header.dwSize {
-        return true;
+    if read == u32::MAX {
+        return Some(StopCause::ReadFailure(
+            unsafe { windows::Win32::Foundation::GetLastError() }.0,
+        ));
     }
-    let Some(payload) = (packet.header.dwSize as usize).checked_sub(size_of::<RAWINPUTHEADER>())
-    else {
-        return true;
-    };
-    let extra = if packet.header.dwType == RIM_TYPEKEYBOARD.0 && payload >= size_of::<RAWKEYBOARD>()
-    {
-        unsafe { packet.data.keyboard.ExtraInformation }
-    } else if packet.header.dwType == RIM_TYPEMOUSE.0 && payload >= size_of::<RAWMOUSE>() {
-        unsafe { packet.data.mouse.ulExtraInformation }
-    } else {
-        return true;
-    };
     let marker = CALLBACK_MONITOR
         .try_with(|slot| slot.get().map(|monitor| monitor.marker))
         .ok()
         .flatten()
         .unwrap_or_default();
-    requires_handoff(&packet.header, extra, marker)
+    cause::classify(&packet, read, marker)
 }
 
 unsafe extern "system" fn raw_window_proc(
@@ -679,10 +721,12 @@ unsafe extern "system" fn raw_window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if (message == WM_INPUT && physical_input(lparam))
-        || (message == WM_HOTKEY && wparam.0 == HOTKEY_ID as usize)
-    {
-        stop_if_external(false, 0);
+    if message == WM_INPUT {
+        if let Some(cause) = physical_input(lparam) {
+            stop_if_external(false, 0, cause);
+        }
+    } else if message == WM_HOTKEY && wparam.0 == HOTKEY_ID as usize {
+        stop_if_external(false, 0, StopCause::Emergency);
     } else if message == WM_NCDESTROY {
         let _ = CALLBACK_MONITOR.try_with(|slot| {
             if let Some(monitor) = slot.get() {
@@ -795,6 +839,22 @@ fn parse_hotkey(hotkey: &str) -> Result<Hotkey, String> {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn shell_click_requires_a_live_lease_before_hitting_or_moving() {
+        use aerodesk_protocol::MouseButton;
+        for button in [MouseButton::Left, MouseButton::Right] {
+            for allowed in [false, true] {
+                let reason = shell_click([4, 7], button, &|| allowed, |_| panic!(), || panic!())
+                    .unwrap_err();
+                if allowed {
+                    assert!(reason.contains("监视"));
+                } else {
+                    assert!(reason.contains("结束"));
+                }
+            }
+        }
+    }
 
     #[test]
     fn only_our_tagged_device_less_keyboard_and_mouse_events_are_exempt() {

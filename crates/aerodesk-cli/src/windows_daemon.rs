@@ -106,8 +106,15 @@ pub fn daemon(paths: &DataPaths) -> Result<(), String> {
     ));
     let signal_dispatcher = Arc::downgrade(&dispatcher);
     let flush_dispatcher = Arc::downgrade(&dispatcher);
+    let fault_dispatcher = Arc::downgrade(&dispatcher);
     backend.bind_control(
         dispatcher.epoch_handle(),
+        dispatcher.monitor_fault_epoch_handle(),
+        move |active_epoch| {
+            if let Some(dispatcher) = fault_dispatcher.upgrade() {
+                dispatcher.on_monitor_fault_if_current(active_epoch);
+            }
+        },
         move |active_epoch| {
             if let Some(dispatcher) = signal_dispatcher.upgrade() {
                 dispatcher.signal_physical_takeover_if_current(active_epoch);

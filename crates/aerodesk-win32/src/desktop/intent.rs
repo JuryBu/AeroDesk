@@ -6,6 +6,8 @@ use aerodesk_protocol::{
     TargetContext,
 };
 
+mod conversation;
+
 #[cfg(test)]
 mod tests;
 
@@ -128,10 +130,11 @@ fn action_info(
         }
         if element.editable
             && matches!(sequence.as_slice(), ["enter"] | ["ctrl", "enter"])
-            && matches!(
-                normalized.as_str(),
-                "消息输入框" | "聊天输入框" | "输入消息" | "message input" | "type a message"
-            )
+            && (conversation::group_editor(window, element)
+                || matches!(
+                    normalized.as_str(),
+                    "消息输入框" | "聊天输入框" | "输入消息" | "message input" | "type a message"
+                ))
         {
             kind = Some(Kind::SendMessage);
         }
@@ -162,7 +165,7 @@ fn action_info(
             }),
         };
     }
-    if kind == Some(Kind::SendMessage) && recipient.is_none() {
+    if kind == Some(Kind::SendMessage) && recipient.is_none() && !conversation::is_qq(window) {
         recipient = conversation_partner(&window.title);
     }
     info.critical_action = kind.map(|kind| CriticalActionIntent {
@@ -205,7 +208,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
         let target = step.primary_target();
         let action = step.action_name();
         if let Step::Focus { window_id, .. } = step {
-            let window = target::lookup(window_id)?.window;
+            let window = target::focus_context(window_id)?;
             return Ok(Inspection {
                 source: window.window_id.clone(),
                 action,
@@ -277,23 +280,33 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
             _ => None,
         };
         let mut info = action_info(step, &window, element);
-        if let Some(critical) = info.critical_action.as_mut() {
+        if let (Some(critical), Some(activated)) = (info.critical_action.as_mut(), element) {
             if critical.kind == Kind::SendMessage {
-                let mut drafts = known
-                    .elements
-                    .iter()
-                    .filter(|item| item.editable && item.focused);
-                if let (Some(draft), None) = (drafts.next(), drafts.next()) {
-                    if let Ok(value) =
+                let local;
+                let elements = if known.elements.is_empty() && conversation::is_qq(&window) {
+                    let (seen, items, _) =
                         work.reader
-                            .read(&draft.element_ref, true, Duration::from_millis(450))
+                            .inspect(&known.id, 8, Duration::from_millis(1400))?;
+                    if seen.hwnd != window.hwnd
+                        || seen.pid != window.pid
+                        || !known.target.current(false)
+                        || !self.current(known.epoch)
                     {
-                        critical
-                            .summary
-                            .push_str(&format!("，草稿 {} 字", value.chars().count()));
-                        critical.binding_payload = Some(value);
+                        return Err("stale_ref:局部操作核对期间窗口或会话改变".into());
                     }
-                }
+                    local = items;
+                    &local
+                } else {
+                    &known.elements
+                };
+                conversation::bind(
+                    &mut work.reader,
+                    &window,
+                    elements,
+                    activated,
+                    critical,
+                    &|| self.current(known.epoch) && known.target.current(false),
+                )?;
             }
         }
         Ok(Inspection {

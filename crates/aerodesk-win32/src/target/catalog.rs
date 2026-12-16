@@ -127,6 +127,7 @@ pub(crate) fn list_windows(
     let mut result = WindowsResult {
         ok: false,
         windows: Vec::new(),
+        tray_items: Vec::new(),
         control_epoch: Some(epoch),
         code: None,
         message: None,
@@ -147,6 +148,18 @@ pub(crate) fn list_windows(
                     }
                 })
                 .collect();
+            if request.include_tray || !query.is_empty() {
+                match super::shell::list_tray_items(&query, request.include_tray, &allowed) {
+                    Ok(items) => result.tray_items = items,
+                    Err(ScanError::Stopped) => {
+                        result.windows.clear();
+                        result.code = Some(ErrorCode::UserControl);
+                        result.next = Some(NextHint::ObserveAfterResume);
+                        return result;
+                    }
+                    Err(ScanError::Windows(_)) => {}
+                }
+            }
             result.ok = true;
         }
         Err(ScanError::Windows(message)) => {

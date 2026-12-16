@@ -622,7 +622,15 @@ impl McpStdioServer {
                 if let Some(val) = resp.result {
                     if let Ok(res) = serde_json::from_value::<WindowsResult>(val.clone()) {
                         let summary = if res.ok {
-                            format!("已列出 {} 个候选窗口。", res.windows.len())
+                            if res.tray_items.is_empty() {
+                                format!("已列出 {} 个窗口。", res.windows.len())
+                            } else {
+                                format!(
+                                    "已列出 {} 个窗口、{} 个托盘/任务栏项。",
+                                    res.windows.len(),
+                                    res.tray_items.len()
+                                )
+                            }
                         } else if res.code == Some(ErrorCode::Busy) {
                             let holder = res
                                 .owner
@@ -693,13 +701,17 @@ impl McpStdioServer {
             Ok(resp) => {
                 if let Some(val) = resp.result {
                     if let Ok(mut zoomed) = serde_json::from_value::<ZoomResult>(val.clone()) {
-                        let image_block = zoomed.image.as_ref().map(|img| {
-                            json!({
-                                "type": "image",
-                                "data": img.data_base64,
-                                "mimeType": img.mime_type
-                            })
-                        });
+                        let image_block = zoomed
+                            .image
+                            .as_ref()
+                            .filter(|img| !img.data_base64.is_empty())
+                            .map(|img| {
+                                json!({
+                                    "type": "image",
+                                    "data": img.data_base64,
+                                    "mimeType": img.mime_type
+                                })
+                            });
                         if let Some(img) = zoomed.image.as_mut() {
                             img.data_base64.clear();
                         }
@@ -1114,13 +1126,17 @@ impl McpStdioServer {
             Ok(resp) => {
                 if let Some(val) = resp.result {
                     if let Ok(mut obs) = serde_json::from_value::<ObserveResult>(val.clone()) {
-                        let image_block = obs.image.as_ref().map(|img| {
-                            json!({
-                                "type": "image",
-                                "data": img.data_base64,
-                                "mimeType": img.mime_type
-                            })
-                        });
+                        let image_block = obs
+                            .image
+                            .as_ref()
+                            .filter(|img| !img.data_base64.is_empty())
+                            .map(|img| {
+                                json!({
+                                    "type": "image",
+                                    "data": img.data_base64,
+                                    "mimeType": img.mime_type
+                                })
+                            });
                         if let Some(img) = obs.image.as_mut() {
                             img.data_base64.clear();
                         }

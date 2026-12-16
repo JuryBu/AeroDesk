@@ -176,12 +176,17 @@ impl NativeUia {
         expect: Option<&ExpectCondition>,
         allow_write: impl FnOnce() -> Result<Instant, String>,
     ) -> Result<Evidence, String> {
+        let header_check = action == "check_header";
+        let action = if header_check { "check" } else { action };
         let check_at = action == "check_at";
         let check_focused = action == "check_focused";
         let same_bounds = action != "readback";
         let action = Action::parse(action, value)?;
         let (snapshot, entry) = self.resolve(target)?;
         let current = self.verify_target(snapshot, entry, check_focused, same_bounds)?;
+        if header_check {
+            self.check_header(snapshot, target)?;
+        }
         let before = before.map_or_else(Conditions::default, |condition| Conditions {
             equals: condition.value_equals.as_deref(),
             contains: condition.value_contains.as_deref(),

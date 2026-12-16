@@ -409,6 +409,7 @@ pub trait DesktopBackend: Send + Sync {
         WindowsResult {
             ok: false,
             windows: Vec::new(),
+            tray_items: Vec::new(),
             control_epoch: Some(control_epoch),
             code: Some(ErrorCode::ProtocolError),
             message: Some("desktop_windows is not implemented by this backend.".into()),

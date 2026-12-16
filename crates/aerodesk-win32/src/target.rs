@@ -14,10 +14,22 @@ mod catalog;
 mod launch;
 mod process;
 mod resolve;
+mod shell;
 
 pub(crate) use activate::focus;
 pub(crate) use catalog::{list_windows, lookup};
 pub(crate) use launch::launch;
+
+/// Resolves verified target window/process metadata for policy checks before `focus`.
+/// Regular window ids reuse `catalog::lookup`; `tray:` ids return the uniquely verified
+/// live non-Explorer application (never Explorer itself) and reject unbound shell icons.
+pub(crate) fn focus_context(id: &str) -> Result<WindowSummary, String> {
+    if shell::is_tray_id(id) {
+        shell::tray_focus_context(id)
+    } else {
+        lookup(id).map(|target| target.window)
+    }
+}
 
 use process::Process;
 

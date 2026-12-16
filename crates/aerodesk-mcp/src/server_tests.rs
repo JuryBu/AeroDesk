@@ -935,6 +935,7 @@ fn phase1b_mcp_bridge_exposes_seven_tools_strips_zoom_base64_and_enforces_scope_
                             focused: true,
                             bounds: [0, 0, 800, 600],
                         }],
+                        tray_items: Vec::new(),
                         control_epoch: Some(1),
                         code: None,
                         message: None,
@@ -1141,6 +1142,75 @@ fn phase1b_mcp_bridge_exposes_seven_tools_strips_zoom_base64_and_enforces_scope_
         "read_only",
         "MCP bridge must overwrite caller-supplied scope/grants so model can never self-authorize"
     );
+
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn mcp_replies_stay_compact_and_preserve_semantic_false_and_empty_draft() {
+    let factory = Arc::new(MockFactory::new());
+    factory.push_hello(2);
+    // Response with an empty draft ("") on focused Group AND an unread control (no value_preview) + semantic false flags
+    factory.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":1,"result":{"ok":true,"snapshot_id":"s12","control_epoch":3,"window":{"window_id":"w_chat","hwnd":1377582,"pid":12892,"app":"MockChat.exe","title":"模拟聊天","focused":true,"bounds":[716,125,931,644]},"elements":[{"ref":"@s12:e1","role":"Group","name":"测试培训群","value_preview":"","editable":true,"focused":true,"bounds":[1000,600,500,90]},{"ref":"@s12:e2","role":"Button","name":"发送","editable":false,"focused":false,"bounds":[1420,710,72,32]}],"truncated":false}}"#
+            .into(),
+    ));
+    // Windows response with tray item included
+    factory.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":3,"result":{"ok":true,"windows":[],"tray_items":[{"item_id":"tray:user:0:qq","area":"tray","name":"QQ","bounds":[2188,1540,36,60],"app":"QQ.exe"}],"control_epoch":3}}"#
+            .into(),
+    ));
+
+    let paths = temp_paths("compact_ctx");
+    let mut server = McpStdioServer::new(
+        McpBridgeConfig {
+            caller: CallerCard::new("antigravity", "conv-ctx", None, true),
+            data_paths: paths.clone(),
+            enforced_scope: None,
+            connect_timeout: Duration::from_secs(1),
+            rpc_timeout: Duration::from_secs(1),
+        },
+        factory,
+    );
+
+    let obs = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"desktop_observe","arguments":{"view":"tree"}}}"#,
+        )
+        .unwrap();
+    let obs_json = serde_json::to_string(&obs).unwrap();
+    assert!(
+        obs_json.len() < 1_024,
+        "compact tree observe reply should stay well under 1 KiB, got {} B",
+        obs_json.len()
+    );
+    let elems = obs["result"]["structuredContent"]["elements"]
+        .as_array()
+        .unwrap();
+    // Empty draft MUST remain "" (distinct from missing/None!)
+    assert_eq!(elems[0]["value_preview"], "");
+    assert!(elems[1].get("value_preview").is_none());
+    // Semantic false flags MUST remain explicit
+    assert_eq!(elems[1]["editable"], false);
+    assert_eq!(elems[1]["focused"], false);
+    assert_eq!(obs["result"]["structuredContent"]["truncated"], false);
+    // Tree-only observe emits only 1 text content block (no empty image block)
+    assert_eq!(obs["result"]["content"].as_array().unwrap().len(), 1);
+
+    let win = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_windows","arguments":{"query":"QQ"}}}"#,
+        )
+        .unwrap();
+    assert!(win["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("1 个托盘/任务栏项"));
+    assert_eq!(
+        win["result"]["structuredContent"]["tray_items"][0]["item_id"],
+        "tray:user:0:qq"
+    );
+    assert!(serde_json::to_string(&win).unwrap().len() < 512);
 
     let _ = std::fs::remove_dir_all(&paths.root);
 }

@@ -602,6 +602,107 @@ fn failed_initial_observe_releases_lock_and_hides_glow_without_ghost_busy() {
 }
 
 #[test]
+fn monitor_fault_retires_only_its_own_session_and_clears_refs() {
+    let backend = Arc::new(FakeBackend::new());
+    let mutex = Arc::new(LocalTestMutexProvider::new());
+    let dispatcher = DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        mutex.clone(),
+        OperationLedger::load_or_new(&test_ledger("retire_monitor")),
+        backend.clone(),
+    );
+    let observe = |id, client| {
+        let caller = CallerCard::new("codex", client, None, true);
+        let request = make_req(id, "desktop_observe", json!({"view":"tree"}), Some(caller));
+        let result = dispatcher.handle_request(request, &DisconnectSignal::new());
+        result.result.unwrap()["control_epoch"].as_u64().unwrap()
+    };
+    let first = observe(1, "first");
+    {
+        let mut guard = dispatcher.inner.lock().unwrap();
+        assert!(guard.known_window_ids.contains("w7"));
+        assert!(guard.last_snapshot_epoch.is_some());
+        guard.images.register(
+            "s8",
+            first,
+            &aerodesk_protocol::ImagePayload {
+                image_id: "sample".into(),
+                mime_type: "image/png".into(),
+                width: 4,
+                height: 4,
+                virtual_origin: [0, 0],
+                scale: [1.0, 1.0],
+                data_base64: String::new(),
+            },
+        );
+        assert!(!guard.images.is_empty());
+    }
+    assert!(mutex.is_held());
+    assert!(dispatcher.on_monitor_fault_if_current(first));
+    assert!(!mutex.is_held());
+    assert_eq!(backend.stops.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        backend.glow_history.lock().unwrap().last(),
+        Some(&GlowVisualState::Hidden)
+    );
+    {
+        let guard = dispatcher.inner.lock().unwrap();
+        assert_eq!(guard.session.state(), SessionState::Idle);
+        assert!(guard.session.current_epoch() > first);
+        assert!(guard.known_window_ids.is_empty());
+        assert!(guard.last_snapshot_epoch.is_none());
+        assert!(guard.images.is_empty());
+    }
+    let second = observe(2, "second");
+    assert!(second > first);
+    assert!(!dispatcher.on_monitor_fault_if_current(first));
+    assert!(mutex.is_held());
+    assert_eq!(backend.stops.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        dispatcher.inner.lock().unwrap().session.current_epoch(),
+        second
+    );
+    assert!(dispatcher.signal_physical_takeover_if_current(second));
+    assert!(!dispatcher.on_monitor_fault_if_current(second));
+    let guard = dispatcher.inner.lock().unwrap();
+    assert_eq!(guard.session.state(), SessionState::UserTakeover);
+    assert_eq!(backend.stops.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn pending_monitor_failure_is_merged_before_another_epoch_transition() {
+    let backend = Arc::new(FakeBackend::new());
+    let dispatcher = DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        Arc::new(LocalTestMutexProvider::new()),
+        OperationLedger::load_or_new(&test_ledger("queued_monitor_fault")),
+        backend.clone(),
+    );
+    let caller = CallerCard::new("codex", "sample", None, true);
+    let mut guard = dispatcher.inner.lock().unwrap();
+    let epoch = guard
+        .session
+        .ensure_active_for_caller(&caller, None)
+        .unwrap();
+    dispatcher
+        .monitor_fault_epoch_handle()
+        .fetch_max(epoch, Ordering::Release);
+    assert!(!dispatcher.sync_pending_takeover_locked(&mut guard));
+    assert_eq!(guard.session.state(), SessionState::Idle);
+    let later = guard
+        .session
+        .ensure_active_for_caller(&caller, None)
+        .unwrap();
+    assert!(later > epoch);
+    assert!(!dispatcher.sync_pending_takeover_locked(&mut guard));
+    assert_eq!(guard.session.state(), SessionState::Active);
+    assert_eq!(guard.session.current_epoch(), later);
+    assert_eq!(backend.stops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn signal_takeover_if_current_guards_new_owner_and_unknown_in_flight_merges_pending_takeover() {
     let ledger_path = test_ledger("takeover_epoch_guard");
     let backend = Arc::new(FakeBackend::new());

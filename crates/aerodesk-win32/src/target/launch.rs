@@ -2,7 +2,8 @@ use super::activate::{activate, FocusError};
 use super::catalog::{self, ScanError};
 use super::process::{birth_time, image_path, standard_launcher, verify_access};
 use super::resolve::{self, Executable};
-use super::{thread_and_pid, Target};
+use super::shell;
+use super::{Target, WindowKey};
 use aerodesk_protocol::{
     ActionEffect, ActionPhase, ErrorCode, LaunchAppRequest, LaunchAppResult, NextHint,
     WindowSummary,
@@ -234,6 +235,7 @@ fn wait_for_window(
     child: &Child,
     started: u64,
     executable: &Executable,
+    before_visible: Option<&[WindowKey]>,
     timeout: Duration,
     epoch: u64,
     with_document: bool,
@@ -242,6 +244,7 @@ fn wait_for_window(
     let process = HANDLE(child.as_raw_handle());
     let pid = child.id();
     let deadline = Instant::now() + timeout;
+    let mut handoff_deadline: Option<Instant> = None;
     let mut previous = None;
     let interrupted = || {
         unknown(
@@ -258,32 +261,37 @@ fn wait_for_window(
         if !allowed() {
             return interrupted();
         }
-        if !process_alive {
-            return unknown(
-                epoch,
-                ActionEffect::Partial,
-                "启动进程已退出，无法确认是否把请求交给了别的窗口",
+        if !process_alive && handoff_deadline.is_none() {
+            // Single-instance launchers (e.g. QQ / Edge / Chrome) often hand off activation to an
+            // existing background/tray instance and exit immediately; allow a bounded handoff window
+            // to verify a genuinely newly-visible foreground window of the exact same image.
+            handoff_deadline = Some(
+                (Instant::now() + Duration::from_millis(1_500)).min(deadline),
             );
         }
-        let targets = match catalog::scan(allowed, |handle| thread_and_pid(handle).1 == pid) {
+        let targets = match catalog::scan(allowed, |_| true) {
             Ok(targets) => targets,
             Err(ScanError::Stopped) => return interrupted(),
             Err(ScanError::Windows(message)) => {
                 return unknown(epoch, ActionEffect::Partial, message)
             }
         };
-        let mut ready = Vec::new();
+        let mut ready_child = Vec::new();
+        let mut ready_reused = Vec::new();
         for target in targets {
             if !allowed() {
                 return interrupted();
             }
-            if target.process.started == started
-                && resolve::same_image(&target.process.path, executable)
+            let same_img = resolve::same_image(&target.process.path, executable)
                 && target.same_instance()
                 && target.responsive()
-                && !unsafe { IsIconic(target.handle()) }.as_bool()
-            {
-                ready.push(target);
+                && !unsafe { IsIconic(target.handle()) }.as_bool();
+            if same_img {
+                if target.process.pid == pid && target.process.started == started {
+                    ready_child.push(target);
+                } else if before_visible.is_some_and(|before| !before.contains(&target.key)) {
+                    ready_reused.push(target);
+                }
             }
             if !allowed() {
                 return interrupted();
@@ -292,6 +300,11 @@ fn wait_for_window(
         if !allowed() {
             return interrupted();
         }
+        let (ready, reused_handoff) = if !ready_child.is_empty() {
+            (ready_child, false)
+        } else {
+            (ready_reused, true)
+        };
         let ambiguous = ready.len() > 1;
         if let [target] = ready.as_slice() {
             if previous == Some(target.key)
@@ -321,7 +334,9 @@ fn wait_for_window(
                     return interrupted();
                 }
                 return match refreshed {
-                    Some(candidate) => success(epoch, candidate.window, false, with_document),
+                    Some(candidate) => {
+                        success(epoch, candidate.window, reused_handoff, with_document)
+                    }
                     None => unknown(
                         epoch,
                         ActionEffect::Partial,
@@ -336,9 +351,16 @@ fn wait_for_window(
         if !allowed() {
             return interrupted();
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let effective_deadline = handoff_deadline.unwrap_or(deadline);
+        let remaining = effective_deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return if ambiguous {
+            return if !process_alive {
+                unknown(
+                    epoch,
+                    ActionEffect::Partial,
+                    "启动进程已退出，无法确认是否把请求交给了别的窗口",
+                )
+            } else if ambiguous {
                 result(
                     epoch,
                     ActionPhase::Unknown,
@@ -393,7 +415,26 @@ pub(crate) fn launch(
         if let Some(result) = existing(&executable, epoch, &allowed) {
             return result;
         }
+        // If no visible window exists yet, check whether the exact app is uniquely hosted in the tray.
+        match shell::find_unique_tray_for_image(&executable, &allowed) {
+            Ok(Some(tray)) => {
+                return shell::wake_tray_for_launch(&tray, timeout, epoch, &allowed);
+            }
+            Err(ScanError::Stopped) => return stopped(epoch),
+            Ok(None) | Err(ScanError::Windows(_)) => {}
+        }
     }
+    let before_visible: Option<Vec<WindowKey>> = match catalog::scan(&allowed, |_| true) {
+        Ok(targets) => Some(
+            targets
+                .into_iter()
+                .filter(|t| resolve::same_image(&t.process.path, &executable))
+                .map(|t| t.key)
+                .collect(),
+        ),
+        Err(ScanError::Stopped) => return stopped(epoch),
+        Err(ScanError::Windows(_)) => None,
+    };
     if !allowed() {
         return stopped(epoch);
     }
@@ -481,6 +522,7 @@ pub(crate) fn launch(
         &child,
         started,
         &executable,
+        before_visible.as_deref(),
         timeout,
         epoch,
         document.is_some(),

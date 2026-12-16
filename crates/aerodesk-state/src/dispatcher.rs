@@ -64,6 +64,7 @@ pub struct DaemonDispatcher {
     /// Lock-free pending takeover epoch (`0` = none; non-zero = exact epoch signaled by a hook).
     /// Merged into `SessionState::UserTakeover` before any state/epoch transition under `inner`.
     pending_takeover_epoch: Arc<AtomicU64>,
+    pending_monitor_fault_epoch: Arc<AtomicU64>,
     inner: Mutex<DaemonInner>,
 }
 
@@ -83,6 +84,7 @@ impl DaemonDispatcher {
             backend,
             epoch_atomic,
             pending_takeover_epoch: Arc::new(AtomicU64::new(0)),
+            pending_monitor_fault_epoch: Arc::new(AtomicU64::new(0)),
             inner: Mutex::new(DaemonInner {
                 session,
                 ledger,
@@ -175,7 +177,41 @@ impl DaemonDispatcher {
         current
     }
 
+    pub fn monitor_fault_epoch_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.pending_monitor_fault_epoch)
+    }
+
+    pub fn on_monitor_fault_if_current(&self, epoch: u64) -> bool {
+        let mut guard = self.inner.lock().expect("daemon state poisoned");
+        if guard.session.current_epoch() != epoch || self.apply_takeover_locked(&mut guard) {
+            return false;
+        }
+        self.end_faulted_control(&mut guard, epoch)
+    }
+
+    fn end_faulted_control(&self, guard: &mut DaemonInner, epoch: u64) -> bool {
+        if guard.session.current_epoch() != epoch || guard.session.state() != SessionState::Active {
+            return false;
+        }
+        guard.clear_ephemeral_refs();
+        let next_epoch = guard.session.force_release_for_shutdown();
+        self.backend.emergency_stop_and_release_keys(next_epoch);
+        self.backend.set_glow_state(GlowVisualState::Hidden);
+        true
+    }
+
     fn sync_pending_takeover_locked(&self, guard: &mut DaemonInner) -> bool {
+        if self.apply_takeover_locked(guard) {
+            return true;
+        }
+        let fault = self.pending_monitor_fault_epoch.load(Ordering::Acquire);
+        if fault != 0 {
+            self.end_faulted_control(guard, fault);
+        }
+        false
+    }
+
+    fn apply_takeover_locked(&self, guard: &mut DaemonInner) -> bool {
         let pending = self.pending_takeover_epoch.load(Ordering::SeqCst);
         if pending == 0 {
             return false;
@@ -429,6 +465,7 @@ impl DaemonDispatcher {
                     let res = WindowsResult {
                         ok: false,
                         windows: Vec::new(),
+                        tray_items: Vec::new(),
                         control_epoch: Some(guard.session.current_epoch()),
                         code: Some(err.code),
                         message: Some(err.message),
@@ -450,6 +487,13 @@ impl DaemonDispatcher {
                 {
                     for w in &listed.windows {
                         guard.known_window_ids.insert(w.window_id.clone());
+                    }
+                    // Register only tray items that are uniquely bound to a verified live target
+                    // (unbound shell/system icons remain inspectable but cannot be focused blindly).
+                    for item in &listed.tray_items {
+                        if item.app.is_some() || item.hidden_window_id.is_some() {
+                            guard.known_window_ids.insert(item.item_id.clone());
+                        }
                     }
                 }
             } else if listed.code == Some(ErrorCode::UserControl) {
@@ -1224,10 +1268,18 @@ impl DaemonDispatcher {
                 if guard.session.current_epoch() != control_epoch
                     || guard.session.state() != SessionState::Active
                 {
-                    let msg = if guard.session.state() == SessionState::UserTakeover {
-                        "Yielded immediately to user input before step started."
+                    let (code, next, msg) = if guard.session.state() == SessionState::UserTakeover {
+                        (
+                            ErrorCode::UserControl,
+                            NextHint::ObserveAfterResume,
+                            "Yielded immediately to user input before step started.",
+                        )
                     } else {
-                        "Session epoch changed before step started; stopping remaining steps."
+                        (
+                            ErrorCode::StaleRef,
+                            NextHint::Reobserve,
+                            "Session epoch changed before step started; stopping remaining steps.",
+                        )
                     };
                     final_result = Some(batch_error(
                         req.operation_id.clone(),
@@ -1235,8 +1287,8 @@ impl DaemonDispatcher {
                         partial_or_none(completed),
                         completed,
                         step_num,
-                        ErrorCode::UserControl,
-                        NextHint::ObserveAfterResume,
+                        code,
+                        next,
                         msg,
                         Some(1),
                     ));

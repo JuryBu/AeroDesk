@@ -17,6 +17,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
         let fail = |code, reason: String| WindowsResult {
             ok: false,
             windows: Vec::new(),
+            tray_items: Vec::new(),
             control_epoch: Some(epoch),
             code: Some(code),
             message: Some(reason),
@@ -36,8 +37,13 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
         };
         let allowed = || self.current(epoch) && !cancel.load(Ordering::Acquire);
         let result = target::list_windows(request, epoch, allowed);
-        if handoff.detected() {
-            fail(ErrorCode::UserControl, "查询窗口时已交还控制".into())
+        if let Some(reason) = handoff.diagnostic("查询窗口") {
+            let code = if handoff.detected() {
+                ErrorCode::UserControl
+            } else {
+                ErrorCode::InternalError
+            };
+            fail(code, reason)
         } else if !allowed() {
             fail(ErrorCode::StaleRef, "查询期间控制已改变".into())
         } else {

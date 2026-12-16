@@ -3,16 +3,18 @@ use std::mem::{size_of, MaybeUninit};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr;
 use std::slice;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
-use aerodesk_protocol::GlowVisualState;
 use windows::core::{w, Error, BOOL, PCWSTR};
 use windows::Win32::Foundation::{
     COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, TRUE, WAIT_FAILED,
     WAIT_OBJECT_0, WPARAM,
 };
+use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::Graphics::Gdi::UpdateWindow;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC, DeleteObject,
     EndPaint, EnumDisplayMonitors, FillRect, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
@@ -34,103 +36,91 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WM_QUIT, WNDCLASSW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
+use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, GWL_EXSTYLE};
 
 const CLASS_NAME: PCWSTR = w!("AeroDesk.Glow.Border");
-const HIDDEN: u8 = 0;
-const VISIBLE: u8 = 1;
-const STOPPED: u8 = 2;
 const MAX_STRIP_PIXELS: usize = 4 * 1024 * 1024;
 
 thread_local! {
     static LAYOUT_CHANGED: Cell<bool> = const { Cell::new(false) };
+    static PAINT_FAILED: Cell<bool> = const { Cell::new(false) };
 }
 
 pub struct Glow {
     requested: Arc<Requested>,
     worker: Option<JoinHandle<()>>,
+    finished: mpsc::Receiver<()>,
 }
 
 impl Glow {
-    pub fn start() -> Result<Self, String> {
+    pub fn start(
+        cancel: Arc<AtomicBool>,
+        on_loss: impl FnOnce() + Send + 'static,
+    ) -> Result<Self, String> {
         let event = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
             .map_err(|error| format!("创建荧光唤醒事件失败：{error}"))?;
         let requested = Arc::new(Requested {
             wake: unsafe { OwnedHandle::from_raw_handle(event.0) },
-            state: AtomicU8::new(HIDDEN),
-            error: OnceLock::new(),
+            closed: AtomicBool::new(false),
+            cancel,
         });
         let worker_request = Arc::clone(&requested);
         let (ready_tx, ready_rx) = mpsc::channel();
+        let (finish, finished) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("aerodesk-glow".into())
             .spawn(move || {
-                let class = match WindowClass::register() {
-                    Ok(class) => class,
-                    Err(error) => {
-                        let _ = ready_tx.send(Err(error));
-                        return;
-                    }
-                };
-                if ready_tx.send(Ok(())).is_ok() {
-                    if let Err(error) = run(&class, &worker_request) {
-                        eprintln!("屏幕边缘提示未显示：{error}");
-                        let _ = worker_request.error.set(error);
+                let mut ready = Some(ready_tx);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let class = WindowClass::register()?;
+                    run(&class, &worker_request, &mut ready)
+                }))
+                .unwrap_or_else(|_| Err("荧光线程异常退出".into()));
+                if let Some(channel) = ready {
+                    let _ =
+                        channel.send(Err(result.err().unwrap_or_else(|| "亮边前已取消".into())));
+                } else if worker_request.visible() {
+                    on_loss();
+                    if let Err(error) = result {
+                        eprintln!("屏幕边缘提示已停止：{error}");
                     }
                 }
-                worker_request.state.store(STOPPED, Ordering::Release);
+                let _ = finish.send(());
             })
             .map_err(|error| format!("启动荧光线程失败：{error}"))?;
-        match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
-                requested,
-                worker: Some(worker),
-            }),
-            result => {
-                let _ = worker.join();
-                Err(match result {
-                    Ok(Err(error)) => error,
-                    _ => "荧光线程未完成初始化".into(),
-                })
-            }
-        }
+        let glow = Self {
+            requested,
+            worker: Some(worker),
+            finished,
+        };
+        wait_for_border(&ready_rx, &glow.requested.cancel, Duration::from_secs(2))?;
+        Ok(glow)
     }
 
-    pub fn set(&self, state: GlowVisualState) -> Result<(), String> {
-        let next = match state {
-            GlowVisualState::Hidden => HIDDEN,
-            GlowVisualState::ActiveMonochrome | GlowVisualState::ActiveFlowing => VISIBLE,
-        };
-        if self.worker.as_ref().is_some_and(JoinHandle::is_finished) {
-            return Err(self.requested.stopped_error());
-        }
-        let previous = self
-            .requested
-            .state
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                (current != STOPPED).then_some(next)
-            })
-            .map_err(|_| self.requested.stopped_error())?;
-        if previous != next {
-            self.requested.signal()?;
-        }
-        Ok(())
+    pub fn hide(&self) -> Result<(), String> {
+        self.requested.closed.store(true, Ordering::Release);
+        unsafe { SetEvent(self.requested.handle()) }
+            .map_err(|error| format!("唤醒荧光线程失败：{error}"))
     }
 }
 
 impl Drop for Glow {
     fn drop(&mut self) {
-        self.requested.state.store(STOPPED, Ordering::Release);
-        let _ = self.requested.signal();
+        let _ = self.hide();
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            if self.finished.recv_timeout(Duration::from_millis(250))
+                != Err(mpsc::RecvTimeoutError::Timeout)
+            {
+                let _ = worker.join();
+            }
         }
     }
 }
 
 struct Requested {
     wake: OwnedHandle,
-    state: AtomicU8,
-    error: OnceLock<String>,
+    closed: AtomicBool,
+    cancel: Arc<AtomicBool>,
 }
 
 impl Requested {
@@ -138,49 +128,90 @@ impl Requested {
         HANDLE(self.wake.as_raw_handle())
     }
 
-    fn signal(&self) -> Result<(), String> {
-        unsafe { SetEvent(self.handle()) }.map_err(|error| format!("唤醒荧光线程失败：{error}"))
-    }
-
     fn visible(&self) -> bool {
-        self.state.load(Ordering::Acquire) == VISIBLE
-    }
-
-    fn stopped_error(&self) -> String {
-        self.error
-            .get()
-            .cloned()
-            .unwrap_or_else(|| "荧光线程已停止".into())
+        !self.closed.load(Ordering::Acquire) && !self.cancel.load(Ordering::Acquire)
     }
 }
 
-fn run(class: &WindowClass, requested: &Requested) -> Result<(), String> {
-    let mut windows = Vec::new();
-    let handles = [requested.handle()];
-    loop {
-        match requested.state.load(Ordering::Acquire) {
-            STOPPED => return Ok(()),
-            HIDDEN => windows.clear(),
-            _ => {}
+fn wait_for_border(
+    ready: &mpsc::Receiver<Result<(), String>>,
+    cancel: &AtomicBool,
+    budget: Duration,
+) -> Result<(), String> {
+    let deadline = Instant::now() + budget;
+    while !cancel.load(Ordering::Acquire) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("未等到荧光边条完成显示，本次不操作桌面".into());
         }
-        if !dispatch_messages() {
-            return Ok(());
-        }
-        let layout_changed = LAYOUT_CHANGED.with(Cell::take);
-        if requested.visible() && (windows.is_empty() || layout_changed) {
-            windows.clear();
-            windows = show_borders(class, requested)?;
-        }
-        let ready = unsafe {
-            MsgWaitForMultipleObjectsEx(Some(&handles), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
-        };
-        if ready == WAIT_FAILED {
-            return Err(format!("等待荧光消息失败：{}", Error::from_thread()));
-        }
-        if ready.0 > WAIT_OBJECT_0.0 + 1 {
-            return Err(format!("意外的荧光等待结果：{}", ready.0));
+        match ready.recv_timeout(remaining.min(Duration::from_millis(10))) {
+            Ok(result) if !cancel.load(Ordering::Acquire) => return result,
+            Ok(_) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err("亮边前绘制线程已退出".into()),
         }
     }
+    Err("等待荧光边条时控制已结束".into())
+}
+
+fn verify_borders<Border>(
+    windows: &[Border],
+    present: impl FnOnce() -> Result<(), String>,
+    verify: impl Fn(&Border) -> Result<(), String>,
+) -> Result<(), String> {
+    if windows.is_empty() {
+        return Err("没有可见的荧光边条".into());
+    }
+    present()?;
+    windows.iter().try_for_each(verify)
+}
+
+fn run(
+    class: &WindowClass,
+    requested: &Requested,
+    ready: &mut Option<mpsc::Sender<Result<(), String>>>,
+) -> Result<(), String> {
+    let mut windows = Vec::new();
+    let handles = [requested.handle()];
+    while requested.visible() {
+        if !dispatch_messages() {
+            return Err("荧光窗口已被关闭".into());
+        }
+        let layout_changed = LAYOUT_CHANGED.with(Cell::take);
+        if windows.is_empty() || layout_changed {
+            let replacement = show_borders(class, requested)?;
+            if !requested.visible() {
+                return Ok(());
+            }
+            verify_borders(
+                &replacement,
+                || unsafe { DwmFlush() }.map_err(|error| format!("荧光画面尚未提交：{error}")),
+                BorderWindow::verify_visible,
+            )?;
+            windows = replacement;
+            if !requested.visible() {
+                return Ok(());
+            }
+            if let Some(channel) = ready.take() {
+                if channel.send(Ok(())).is_err() {
+                    return Ok(());
+                }
+            }
+        }
+        if PAINT_FAILED.with(Cell::take) {
+            return Err("荧光窗口绘制失败".into());
+        }
+        let wake = unsafe {
+            MsgWaitForMultipleObjectsEx(Some(&handles), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+        };
+        if wake == WAIT_FAILED {
+            return Err(format!("等待荧光消息失败：{}", Error::from_thread()));
+        }
+        if wake.0 > WAIT_OBJECT_0.0 + 1 {
+            return Err(format!("意外的荧光等待结果：{}", wake.0));
+        }
+    }
+    Ok(())
 }
 
 fn dispatch_messages() -> bool {
@@ -208,10 +239,13 @@ unsafe extern "system" fn border_proc(
             let mut paint = PAINTSTRUCT::default();
             let dc = BeginPaint(window, &mut paint);
             let color = GetWindowLongPtrW(window, GWLP_USERDATA);
-            if color != 0 && !dc.is_invalid() {
+            if color != 0 {
                 let brush = CreateSolidBrush(COLORREF(color as u32));
+                if dc.is_invalid() || brush.is_invalid() || FillRect(dc, &paint.rcPaint, brush) == 0
+                {
+                    PAINT_FAILED.with(|failed| failed.set(true));
+                }
                 if !brush.is_invalid() {
-                    FillRect(dc, &paint.rcPaint, brush);
                     let _ = DeleteObject(brush.into());
                 }
             }
@@ -294,6 +328,10 @@ impl BorderWindow {
     fn exclude_from_capture(&self) -> Result<(), String> {
         unsafe { SetWindowDisplayAffinity(self.0, WDA_EXCLUDEFROMCAPTURE) }
             .map_err(|error| format!("设置荧光边条抓屏排除失败：{error}"))?;
+        self.check_affinity()
+    }
+
+    fn check_affinity(&self) -> Result<(), String> {
         let mut affinity = 0;
         unsafe { GetWindowDisplayAffinity(self.0, &mut affinity) }
             .map_err(|error| format!("核对荧光边条抓屏排除失败：{error}"))?;
@@ -315,7 +353,24 @@ impl BorderWindow {
                 SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
             )
         }
-        .map_err(|error| format!("显示荧光边条失败：{error}"))
+        .map_err(|error| format!("显示荧光边条失败：{error}"))?;
+        if unsafe { GetWindowLongPtrW(self.0, GWLP_USERDATA) } != 0
+            && !unsafe { UpdateWindow(self.0) }.as_bool()
+        {
+            return Err("未能刷新荧光边条".into());
+        }
+        Ok(())
+    }
+
+    fn verify_visible(&self) -> Result<(), String> {
+        let style = unsafe { GetWindowLongPtrW(self.0, GWL_EXSTYLE) } as u32;
+        if PAINT_FAILED.with(Cell::get)
+            || !unsafe { IsWindowVisible(self.0) }.as_bool()
+            || style & WS_EX_TOPMOST.0 == 0
+        {
+            return Err("荧光边条未能置顶显示".into());
+        }
+        self.check_affinity()
     }
 }
 
@@ -678,6 +733,58 @@ fn paint_strip(screen: Screen, strip: Strip, palette: &[u32], pixels: &mut [Mayb
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn border_readiness_requires_nonempty_presented_and_verified_strips() {
+        let indices = [0, 1, 2, 3];
+        let presented = Cell::new(false);
+        let count = Cell::new(0);
+        verify_borders(
+            &indices,
+            || {
+                presented.set(true);
+                Ok(())
+            },
+            |_| {
+                assert!(presented.get());
+                count.set(count.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(count.get(), indices.len());
+        assert!(verify_borders::<usize>(&[], || panic!(), |_| panic!()).is_err());
+        assert!(verify_borders(&indices, || Err("present".into()), |_| panic!()).is_err());
+        let hidden = |index: &usize| {
+            if *index == 3 {
+                Err("hidden".into())
+            } else {
+                Ok(())
+            }
+        };
+        assert!(verify_borders(&indices, || Ok(()), hidden).is_err());
+    }
+
+    #[test]
+    fn a_wake_request_is_not_a_visible_border_and_late_readiness_cannot_resume() {
+        let budget = Duration::from_millis(50);
+        let cancel = AtomicBool::new(false);
+        let (sender, receipt) = mpsc::channel();
+        assert!(wait_for_border(&receipt, &cancel, Duration::ZERO).is_err());
+        sender.send(Err("paint".into())).unwrap();
+        assert_eq!(
+            wait_for_border(&receipt, &cancel, budget).unwrap_err(),
+            "paint"
+        );
+        sender.send(Ok(())).unwrap();
+        assert!(wait_for_border(&receipt, &cancel, budget).is_ok());
+        sender.send(Ok(())).unwrap();
+        cancel.store(true, Ordering::Release);
+        assert!(wait_for_border(&receipt, &cancel, budget).is_err());
+        let (sender, receipt) = mpsc::channel();
+        drop(sender);
+        assert!(wait_for_border(&receipt, &AtomicBool::new(false), budget).is_err());
+    }
 
     #[test]
     fn palette_is_premultiplied_and_fades_inward_at_each_dpi() {

@@ -87,6 +87,7 @@ impl DesktopBackend for SimulatedDesktop {
         WindowsResult {
             ok: true,
             windows: vec![Self::window()],
+            tray_items: Vec::new(),
             control_epoch: Some(control_epoch),
             code: None,
             message: None,
