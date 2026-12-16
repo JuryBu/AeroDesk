@@ -1,7 +1,7 @@
 use super::activate::{activate, FocusError};
 use super::catalog::{self, ScanError};
 use super::process::{birth_time, image_path, standard_launcher, verify_access};
-use super::resolve::{self, Executable};
+use super::resolve::{self, Executable, LaunchTarget};
 use super::shell;
 use super::{Target, WindowKey};
 use aerodesk_protocol::{
@@ -17,6 +17,9 @@ use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+mod packaged;
+mod scope;
 
 fn result(
     epoch: u64,
@@ -155,7 +158,12 @@ fn confirm_existing_non_activating(
         Ok(targets) => targets,
         Err(ScanError::Stopped) => return stopped(epoch),
         Err(ScanError::Windows(message)) => {
-            return failed(epoch, ErrorCode::InternalError, NextHint::Reobserve, message);
+            return failed(
+                epoch,
+                ErrorCode::InternalError,
+                NextHint::Reobserve,
+                message,
+            );
         }
     };
     let mut standard_windows = Vec::new();
@@ -209,7 +217,9 @@ fn activate_existing(target: &Target, epoch: u64, allowed: &impl Fn() -> bool) -
         Ok(progress) => {
             let fresh_window = if allowed() {
                 Target::from_handle(target.handle()).ok().filter(|fresh| {
-                    fresh.key == target.key && fresh.window.focused && fresh.current(false)
+                    fresh.window.window_id == target.window.window_id
+                        && fresh.window.focused
+                        && fresh.current(false)
                 })
             } else {
                 None
@@ -322,7 +332,9 @@ fn existing(
         )),
         _ => match floating_tools.as_slice() {
             [] => None,
-            [tool] => Some(confirm_existing_non_activating(tool, executable, epoch, allowed)),
+            [tool] => Some(confirm_existing_non_activating(
+                tool, executable, epoch, allowed,
+            )),
             _ => Some(failed(
                 epoch,
                 ErrorCode::AmbiguousTarget,
@@ -367,9 +379,7 @@ fn wait_for_window(
             // Single-instance launchers (e.g. QQ / Edge / Chrome) often hand off activation to an
             // existing background/tray instance and exit immediately; allow a bounded handoff window
             // to verify a genuinely newly-visible foreground window of the exact same image.
-            handoff_deadline = Some(
-                (Instant::now() + Duration::from_millis(1_500)).min(deadline),
-            );
+            handoff_deadline = Some((Instant::now() + Duration::from_millis(1_500)).min(deadline));
         }
         let targets = match catalog::scan_launchable(allowed) {
             Ok(targets) => targets,
@@ -517,6 +527,7 @@ pub(crate) fn launch(
     request: &LaunchAppRequest,
     epoch: u64,
     allowed: impl Fn() -> bool,
+    caller_host: &str,
 ) -> LaunchAppResult {
     let timeout = match launch_timeout(request) {
         Ok(timeout) => timeout,
@@ -536,9 +547,34 @@ pub(crate) fn launch(
     if !allowed() {
         return stopped(epoch);
     }
-    let (executable, document) = match resolved {
+    let (target, document) = match resolved {
         Ok(resolved) => resolved,
+        Err(error)
+            if matches!(request.scope.as_ref(),
+            Some(aerodesk_protocol::AuthorizationScope::Restricted { allowed_apps, .. }) if !allowed_apps.is_empty()) =>
+        {
+            return failed(
+                epoch,
+                error.code,
+                error.next,
+                "无法在授权范围内唯一核实实际程序，未执行",
+            );
+        }
         Err(error) => return failed(epoch, error.code, error.next, error.message),
+    };
+    if let Err(code) = scope::check(&target, request.scope.as_ref(), caller_host) {
+        return failed(
+            epoch,
+            code,
+            NextHint::HandoffToUser,
+            "实际程序不在授权范围内或属于受保护的应用，未执行",
+        );
+    }
+    let executable = match target {
+        LaunchTarget::Native(executable) => executable,
+        LaunchTarget::Packaged(app) => {
+            return packaged::launch(app, request, timeout, epoch, &allowed);
+        }
     };
     if request.reuse_existing && document.is_none() {
         if let Some(result) = existing(&executable, epoch, &allowed) {
@@ -676,6 +712,7 @@ mod tests {
         LaunchAppRequest {
             operation_id: operation_id.into(),
             caller_label: None,
+            mode: None,
             app: "notepad.exe".into(),
             document: None,
             reuse_existing: true,

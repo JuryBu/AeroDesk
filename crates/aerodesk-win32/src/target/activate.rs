@@ -100,7 +100,7 @@ fn ready_to_act(
     if !allowed() {
         return Err(progress.stopped());
     }
-    let verified = catalog::verify_hosted_app(target.handle(), &target.process);
+    let verified = catalog::hosted_process(target.handle(), &target.process).map(|_| ());
     let valid = target.same_instance();
     if !allowed() {
         return Err(progress.stopped());

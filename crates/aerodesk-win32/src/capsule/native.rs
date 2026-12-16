@@ -213,10 +213,7 @@ fn request_uncovered(
         return Err("size_changed");
     }
     let probes = layout.request_points().ok_or("missing_controls")?;
-    for ((left, top), cause) in probes.into_iter().zip([
-        "title_covered", "hint_covered", "start_covered", "decline_covered", "toggle_covered",
-        "caller_covered",
-    ]) {
+    for ((left, top), cause) in probes {
         if !hits(POINT { x: bounds.left + left, y: bounds.top + top }) {
             return Err(cause);
         }
@@ -226,6 +223,7 @@ fn request_uncovered(
 
 #[cfg(test)]
 mod tests {
+    use super::super::SessionMode;
     use super::*;
 
     #[test]
@@ -242,30 +240,40 @@ mod tests {
 
     #[test]
     fn even_one_obscured_button_or_wrong_size_fails_the_visible_check() {
-        let view = View {
+        let mut view = View {
             phase: Phase::Request,
             takeover: crate::Takeover::default(),
             countdown: Some(super::super::COUNTDOWN_SECONDS),
+            session_mode: SessionMode::Normal,
             expanded: true,
             caller: "测试".into(),
             summary: String::new(),
             step: String::new(),
         };
-        let layout = Layout::new(&view, 144, 1920);
-        let mut bounds = RECT {
-            left: -1420,
-            top: 420,
-            right: -1420 + layout.width,
-            bottom: 420 + layout.height,
-        };
-        assert!(request_uncovered(bounds, &layout, |point| point.x < 0 && point.y >= 420).is_ok());
-        for (left, top) in layout.request_points().unwrap() {
-            assert!(request_uncovered(bounds, &layout, |point| {
-                point.x != bounds.left + left || point.y != bounds.top + top
-            }).is_err());
+        for session_mode in [SessionMode::Normal, SessionMode::Turbo] {
+            view.session_mode = session_mode;
+            let layout = Layout::new(&view, 144, 1920);
+            let mut bounds = RECT {
+                left: -1420,
+                top: 420,
+                right: -1420 + layout.width,
+                bottom: 420 + layout.height,
+            };
+            assert!(
+                request_uncovered(bounds, &layout, |point| point.x < 0 && point.y >= 420)
+                    .is_ok()
+            );
+            for ((left, top), cause) in layout.request_points().unwrap() {
+                assert_eq!(
+                    request_uncovered(bounds, &layout, |point| {
+                        point.x != bounds.left + left || point.y != bounds.top + top
+                    }),
+                    Err(cause)
+                );
+            }
+            bounds.right -= 1;
+            assert_eq!(request_uncovered(bounds, &layout, |_| true), Err("size_changed"));
         }
-        bounds.right -= 1;
-        assert_eq!(request_uncovered(bounds, &layout, |_| true), Err("size_changed"));
     }
 }
 
@@ -418,6 +426,11 @@ impl Pane {
             return Err("当前工作区放不下控制提示".into());
         }
         let (left, top) = place(area, width, height, dpi, self.accepts_click);
+        let probe_count = if self.traced && self.accepts_click {
+            layout.request_points().map_or(0, |points| points.count())
+        } else {
+            0
+        };
         PAINTED.set(false);
         CONTENT.set(Some((view.clone(), layout)));
         let region =
@@ -445,7 +458,7 @@ impl Pane {
         if self.accepts_click && self.shown.get().is_none() {
             self.shown.set(Some(Instant::now()));
             if self.traced {
-                eprintln!("[aerodesk-request] ready dpi={dpi} size={width}x{height} painted=true reachable=6/6");
+                eprintln!("[aerodesk-request] ready dpi={dpi} size={width}x{height} painted=true reachable={probe_count}/{probe_count}");
             }
         }
         Ok(())

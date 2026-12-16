@@ -5447,9 +5447,11 @@ fn session_caller_label_sanitizes_isolates_connections_and_clears_across_lifecyc
         scope: None,
         post_observe: PostObserveMode::None,
         caller_label: None,
+        mode: None,
     };
     let a2 = ActBatchRequest {
         caller_label: Some("不同对话名".into()),
+        mode: None,
         ..a1.clone()
     };
     assert_eq!(a1.request_fingerprint(), a2.request_fingerprint());
@@ -5463,12 +5465,644 @@ fn session_caller_label_sanitizes_isolates_connections_and_clears_across_lifecyc
         scope: None,
         post_observe: PostObserveMode::None,
         caller_label: None,
+        mode: None,
     };
     let l2 = LaunchAppRequest {
         caller_label: Some("不同对话名".into()),
         ..l1.clone()
     };
     assert_eq!(l1.request_fingerprint(), l2.request_fingerprint());
+
+    let _ = std::fs::remove_file(&ledger_path);
+}
+
+#[test]
+fn session_mode_normal_turbo_enforces_lock_scope_lifecycle_soft_rebind_and_old_op_replay() {
+    use aerodesk_protocol::{CriticalActionIntent, CriticalActionKind, StepTargetInfo, TargetContext};
+
+    struct ModeTestBackend {
+        banners: Mutex<Vec<VisualBannerUpdate>>,
+        exec_calls: AtomicUsize,
+        obs_seq: AtomicUsize,
+        next_unknown_in_flight: AtomicBool,
+        allow_rebind: AtomicBool,
+    }
+
+    impl ModeTestBackend {
+        fn new() -> Self {
+            Self {
+                banners: Mutex::new(Vec::new()),
+                exec_calls: AtomicUsize::new(0),
+                obs_seq: AtomicUsize::new(0),
+                next_unknown_in_flight: AtomicBool::new(false),
+                allow_rebind: AtomicBool::new(true),
+            }
+        }
+        fn last_banner_mode(&self) -> SessionMode {
+            self.banners
+                .lock()
+                .unwrap()
+                .last()
+                .expect("expected visual banner update")
+                .session_mode
+        }
+    }
+
+    impl DesktopBackend for ModeTestBackend {
+        fn ocr_available(&self) -> bool {
+            false
+        }
+        fn execute_type_text(
+            &self,
+            _: &ElementRef,
+            _: &str,
+            _: Option<&BeforeCondition>,
+            _: Option<&ExpectCondition>,
+            _: u64,
+            _: &DisconnectSignal,
+        ) -> TypeTextExecutionOutcome {
+            panic!("unused in mode test")
+        }
+        fn emergency_stop_and_release_keys(&self, _: u64) {}
+        fn set_glow_state(&self, _: GlowVisualState) {}
+        fn update_visual_banner(&self, update: VisualBannerUpdate) {
+            self.banners.lock().unwrap().push(update);
+        }
+        fn rebind_epoch(&self, _from: u64, _to: u64) -> bool {
+            self.allow_rebind.load(Ordering::SeqCst)
+        }
+        fn capabilities(&self) -> Vec<String> {
+            aerodesk_protocol::PHASE1B_FULL_CAPABILITIES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        }
+        fn observe(&self, _req: &ObserveRequest, control_epoch: u64) -> ObserveResult {
+            let n = self.obs_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let snap = format!("s_m{n}");
+            ObserveResult {
+                ok: true,
+                snapshot_id: Some(snap.clone()),
+                control_epoch: Some(control_epoch),
+                window: Some(WindowSummary {
+                    window_id: "w_chat".into(),
+                    hwnd: 5001,
+                    pid: 6001,
+                    app: "qq.exe".into(),
+                    title: "好友聊天".into(),
+                    focused: true,
+                    non_activating: false,
+                    bounds: [0, 0, 800, 600],
+                }),
+                elements: vec![
+                    UiElementSummary {
+                        element_ref: ElementRef::parse(&format!("@{snap}:e_send")).unwrap(),
+                        role: "Button".into(),
+                        name: "发送".into(),
+                        value_preview: None,
+                        editable: false,
+                        focused: false,
+                        enabled: Some(true),
+                        selected: None,
+                        expanded: None,
+                        checked: None,
+                        aria_role: None,
+                        invokable: Some(true),
+                        bounds: [600, 520, 80, 32],
+                    },
+                    UiElementSummary {
+                        element_ref: ElementRef::parse(&format!("@{snap}:e_pay")).unwrap(),
+                        role: "Button".into(),
+                        name: "立即付款".into(),
+                        value_preview: None,
+                        editable: false,
+                        focused: false,
+                        enabled: Some(true),
+                        selected: None,
+                        expanded: None,
+                        checked: None,
+                        aria_role: None,
+                        invokable: Some(true),
+                        bounds: [600, 460, 80, 32],
+                    },
+                ],
+                ..Default::default()
+            }
+        }
+        fn inspect_step_checked(&self, step: &ResolvedActStep) -> TargetInspection {
+            if let ResolvedActStep::Click {
+                target: ResolvedTarget::Element(er),
+                ..
+            } = step
+            {
+                if er.element_id == "e_send" {
+                    return TargetInspection::Target(StepTargetInfo {
+                        context: TargetContext {
+                            process_name: Some("qq.exe".into()),
+                            window_title: Some("好友聊天".into()),
+                            ..Default::default()
+                        },
+                        critical_action: Some(CriticalActionIntent {
+                            kind: CriticalActionKind::SendMessage,
+                            recipient_or_target: Some("好友".into()),
+                            action_label: "发送消息".into(),
+                            summary: "自动汇报".into(),
+                            binding_payload: Some("len=4".into()),
+                        }),
+                    });
+                }
+                if er.element_id == "e_pay" {
+                    return TargetInspection::Target(StepTargetInfo {
+                        context: TargetContext {
+                            process_name: Some("chrome.exe".into()),
+                            window_title: Some("收银台".into()),
+                            is_live_payment_action: true,
+                            ..Default::default()
+                        },
+                        critical_action: None,
+                    });
+                }
+            }
+            TargetInspection::NotApplicable
+        }
+        fn execute_step(
+            &self,
+            _step: &ResolvedActStep,
+            _control_epoch: u64,
+            _disconnect: &DisconnectSignal,
+        ) -> StepExecutionOutcome {
+            self.exec_calls.fetch_add(1, Ordering::SeqCst);
+            if self.next_unknown_in_flight.swap(false, Ordering::SeqCst) {
+                return StepExecutionOutcome::UnknownInFlight {
+                    reason: "simulated unknown".into(),
+                };
+            }
+            StepExecutionOutcome::Confirmed {
+                evidence: Evidence {
+                    check: Some("clicked".into()),
+                    matched: Some(true),
+                    verified_prefix_chars: None,
+                    note: None,
+                },
+            }
+        }
+        fn check_hard_forbidden(&self, _: &OperationTarget) -> Option<String> {
+            None
+        }
+    }
+
+    let backend = Arc::new(ModeTestBackend::new());
+    let ledger_path = test_ledger("session_mode_adversarial");
+    let dispatcher = DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        Arc::new(LocalTestMutexProvider::new()),
+        OperationLedger::load_or_new(&ledger_path),
+        backend.clone(),
+    );
+    let owner = CallerCard::new("antigravity", "conv-mode", Some("Antigravity".into()), true);
+    let disc = DisconnectSignal::new();
+
+    // 1. Default session starts in Normal; mid-session stealth upgrade to Turbo MUST be rejected.
+    let obs_n1: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(1, "desktop_observe", json!({"view": "tree"}), Some(owner.clone())),
+                Some(10),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(obs_n1.ok);
+    assert_eq!(backend.last_banner_mode(), SessionMode::Normal);
+
+    let obs_stealth: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(2, "desktop_observe", json!({"view": "tree", "mode": "turbo"}), Some(owner.clone())),
+                Some(10),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(obs_stealth.ok);
+    assert_eq!(
+        backend.last_banner_mode(),
+        SessionMode::Normal,
+        "mid-session mode='turbo' MUST NOT upgrade an active Normal session"
+    );
+
+    // 1b. Ordinary pause -> resume in the same live session MUST NOT unlock Normal -> Turbo stealth upgrade.
+    let _: ControlResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(21, "desktop_control", json!({"action": "pause"}), Some(owner.clone())),
+                Some(10),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    let _: ControlResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(22, "desktop_control", json!({"action": "resume"}), Some(owner.clone())),
+                Some(10),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    let obs_after_pause: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(23, "desktop_observe", json!({"view": "tree", "mode": "turbo"}), Some(owner.clone())),
+                Some(10),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(obs_after_pause.ok);
+    assert_eq!(
+        backend.last_banner_mode(),
+        SessionMode::Normal,
+        "pause -> resume in same live session MUST NOT allow stealth upgrade to Turbo"
+    );
+
+    let send_ref_n = format!("@{}:e_send", obs_after_pause.snapshot_id.as_deref().unwrap());
+    let blocked_send: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(
+                    3,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-send-normal-1",
+                        "mode": "turbo",
+                        "steps": [{"action": "click", "target": {"ref": send_ref_n}}]
+                    }),
+                    Some(owner.clone()),
+                ),
+                Some(10),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!blocked_send.ok);
+    assert_eq!(blocked_send.code, Some(ErrorCode::ConfirmationRequired));
+    assert_eq!(blocked_send.execution_attempts, Some(0));
+    assert_eq!(backend.exec_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Release & start a fresh Turbo session (without explicit host scope).
+    let _: ControlResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(4, "desktop_control", json!({"action": "release"}), Some(owner.clone())),
+                Some(10),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+
+    let obs_t1: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(5, "desktop_observe", json!({"view": "tree", "mode": "turbo"}), Some(owner.clone())),
+                Some(10),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(obs_t1.ok);
+    assert_eq!(backend.last_banner_mode(), SessionMode::Turbo);
+
+    // 3. Old operation_id from Normal confirmation stop MUST NOT replay or execute under Turbo!
+    let replay_old: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(
+                    6,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-send-normal-1",
+                        "mode": "turbo",
+                        "steps": [{"action": "click", "target": {"ref": send_ref_n}}]
+                    }),
+                    Some(owner.clone()),
+                ),
+                Some(10),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!replay_old.ok);
+    assert_eq!(replay_old.code, Some(ErrorCode::ConfirmationRequired));
+    assert_eq!(backend.exec_calls.load(Ordering::SeqCst), 0);
+
+    // 4. Fresh operation_id in Turbo session executes ordinary SendMessage with 0 confirmation popups,
+    //    while live payment stays strictly HardForbidden!
+    let snap_t1 = obs_t1.snapshot_id.as_deref().unwrap();
+    let ok_turbo: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(
+                    7,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-send-turbo-1",
+                        "steps": [{"action": "click", "target": {"ref": format!("@{snap_t1}:e_send")}}]
+                    }),
+                    Some(owner.clone()),
+                ),
+                Some(10),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(ok_turbo.ok);
+    assert_eq!(backend.exec_calls.load(Ordering::SeqCst), 1);
+
+    let pay_denied: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(
+                    8,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-pay-turbo-1",
+                        "steps": [{"action": "click", "target": {"ref": format!("@{snap_t1}:e_pay")}}]
+                    }),
+                    Some(owner.clone()),
+                ),
+                Some(10),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!pay_denied.ok);
+    assert_eq!(pay_denied.code, Some(ErrorCode::HardForbidden));
+    assert_eq!(backend.exec_calls.load(Ordering::SeqCst), 1);
+
+    // 5. Failed soft-rebind (E -> P rebind rejected) resets Turbo back to Normal (no privilege leak).
+    backend.allow_rebind.store(false, Ordering::SeqCst);
+    backend.next_unknown_in_flight.store(true, Ordering::SeqCst);
+    let unk: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(
+                    9,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-turbo-unknown",
+                        "steps": [{"action": "click", "target": {"ref": format!("@{snap_t1}:e_send")}}]
+                    }),
+                    Some(owner.clone()),
+                ),
+                Some(10),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(unk.phase, ActionPhase::Unknown);
+    assert_eq!(backend.exec_calls.load(Ordering::SeqCst), 2);
+    let _ = dispatcher.approve_user_resume(&owner).unwrap();
+    let obs_after_fail_rebind: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(10, "desktop_observe", json!({"view": "tree"}), Some(owner.clone())),
+                Some(10),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(obs_after_fail_rebind.ok);
+    assert_eq!(
+        backend.last_banner_mode(),
+        SessionMode::Normal,
+        "failed soft-rebind MUST reset Turbo back to Normal"
+    );
+
+    // 6. Disconnect + reconnect without mode MUST NOT inherit Turbo; and Normal surviving soft-rebind
+    //    MUST NOT stealth-upgrade to Turbo after resume.
+    let _: ControlResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(11, "desktop_control", json!({"action": "release"}), Some(owner.clone())),
+                Some(10),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    let _: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(12, "desktop_observe", json!({"view": "tree", "mode": "turbo"}), Some(owner.clone())),
+                Some(20),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(backend.last_banner_mode(), SessionMode::Turbo);
+    let _ = dispatcher.on_client_disconnected(&owner, Some(20), true);
+    let obs_reconn: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(13, "desktop_observe", json!({"view": "tree"}), Some(owner.clone())),
+                Some(21),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(obs_reconn.ok);
+    assert_eq!(
+        backend.last_banner_mode(),
+        SessionMode::Normal,
+        "disconnect/reconnect MUST clear prior Turbo mode"
+    );
+
+    // Soft-rebind while in Normal: resuming on same live conn keeps Normal locked (no stealth upgrade)
+    let snap_r = obs_reconn.snapshot_id.as_deref().unwrap();
+    let _: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(
+                    14,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-normal-rebind-check",
+                        "steps": [{"action": "click", "target": {"ref": format!("@{snap_r}:e_send")}}]
+                    }),
+                    Some(owner.clone()),
+                ),
+                Some(21),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    // Simulate soft pause from an approved Normal session by running a harmless hotkey that returns UnknownInFlight
+    backend.allow_rebind.store(true, Ordering::SeqCst);
+    backend.next_unknown_in_flight.store(true, Ordering::SeqCst);
+    let unk_n: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(
+                    15,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-normal-soft-unk",
+                        "steps": [{"action": "hotkey", "keys": ["Escape"]}]
+                    }),
+                    Some(owner.clone()),
+                ),
+                Some(21),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(unk_n.phase, ActionPhase::Unknown);
+    let res_n: ControlResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(16, "desktop_control", json!({"action": "resume"}), Some(owner.clone())),
+                Some(21),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(res_n.ok);
+    let obs_after_soft_n: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(17, "desktop_observe", json!({"view": "tree", "mode": "turbo"}), Some(owner.clone())),
+                Some(21),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(obs_after_soft_n.ok);
+    assert_eq!(
+        backend.last_banner_mode(),
+        SessionMode::Normal,
+        "soft-rebind of Normal session MUST NOT allow stealth upgrade to Turbo"
+    );
+
+    // 7. Explicit host scope (EVEN empty-grant FullDesktopBlacklist from --scope-file) forces Normal UI & policy!
+    let _: ControlResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(18, "desktop_control", json!({"action": "release"}), Some(owner.clone())),
+                Some(21),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    let explicit_empty_full = AuthorizationScope::FullDesktopBlacklist {
+        owner_preauthorized: true,
+        allowed_critical_actions: Vec::new(),
+    };
+    let obs_scoped: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(
+                    19,
+                    "desktop_observe",
+                    json!({"view": "tree", "mode": "turbo", "scope": explicit_empty_full}),
+                    Some(owner.clone()),
+                ),
+                Some(30),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(obs_scoped.ok);
+    assert_eq!(
+        backend.last_banner_mode(),
+        SessionMode::Normal,
+        "explicit host scope (even empty-grant FullDesktopBlacklist) MUST NEVER display fake Turbo"
+    );
+    let snap_sc = obs_scoped.snapshot_id.as_deref().unwrap();
+    let exec_before_scoped = backend.exec_calls.load(Ordering::SeqCst);
+    let scoped_send: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(
+                    20,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-scoped-turbo-blocked",
+                        "mode": "turbo",
+                        "scope": explicit_empty_full,
+                        "steps": [{"action": "click", "target": {"ref": format!("@{snap_sc}:e_send")}}]
+                    }),
+                    Some(owner),
+                ),
+                Some(30),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!scoped_send.ok);
+    assert_eq!(scoped_send.code, Some(ErrorCode::ConfirmationRequired));
+    assert_eq!(backend.exec_calls.load(Ordering::SeqCst), exec_before_scoped);
+
+    // 8. Request fingerprints ignore `mode` so changing mode cannot bypass operation_id deduplication.
+    let m1 = ActBatchRequest {
+        operation_id: "fp-mode".into(),
+        steps: vec![],
+        scope: None,
+        post_observe: PostObserveMode::None,
+        caller_label: None,
+        mode: Some(SessionMode::Normal),
+    };
+    let m2 = ActBatchRequest {
+        mode: Some(SessionMode::Turbo),
+        ..m1.clone()
+    };
+    assert_eq!(m1.request_fingerprint(), m2.request_fingerprint());
 
     let _ = std::fs::remove_file(&ledger_path);
 }

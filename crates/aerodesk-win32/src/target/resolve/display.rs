@@ -1,16 +1,48 @@
-use super::{app_paths, checked_executable, literal_disk_file, wide, Executable, ResolveError};
+use self::matching::{Query, Rank};
+use super::{
+    app_paths, checked_executable, fixed_disk, forbidden_image, literal_disk_file, packages,
+    verify_program_origin, wide, LaunchTarget, ResolveError,
+};
 use crate::target::catalog::ScanError;
-use crate::target::shell::{self, RunningAppSummary};
+use crate::target::shell;
 use aerodesk_protocol::{ErrorCode, NextHint};
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::Read;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::{ffi::OsStringExt, fs::MetadataExt};
 use std::path::{Path, PathBuf};
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_REPARSE_POINT};
+
+mod matching;
+mod mui_cache;
 
 const MAX_LNK_BYTES: usize = 512 * 1024;
 const MAX_VERSION_INFO_BYTES: usize = 1024 * 1024;
 const MAX_START_MENU_DEPTH: usize = 4;
+const MAX_SHORTCUT_ENTRIES: usize = 4096;
+type NativeMatches = Vec<(Rank, Result<PathBuf, ResolveError>)>;
+
+fn stopped() -> ResolveError {
+    ResolveError::invalid("控制已撤销，未解析应用路径")
+}
+
+fn is_plain_entry(meta: &fs::Metadata) -> bool {
+    meta.file_attributes() & (FILE_ATTRIBUTE_REPARSE_POINT.0 | FILE_ATTRIBUTE_OFFLINE.0) == 0
+}
+
+fn plain_local_path(path: &Path) -> bool {
+    if path.to_str().and_then(literal_disk_file).is_none() || !fixed_disk(path, false) {
+        return false;
+    }
+    let parents: Vec<_> = path.ancestors().take(66).collect();
+    parents.len() < 66
+        && parents
+            .iter()
+            .rev()
+            .skip(1)
+            .all(|part| fs::symlink_metadata(part).is_ok_and(|meta| is_plain_entry(&meta)))
+}
 
 /// Normalizes a display-name query or metadata label for exact Unicode case-insensitive matching
 /// without collapsing distinct punctuation tokens or doing loose substring guesses.
@@ -92,6 +124,9 @@ pub(super) fn read_pe_display_names(path: &Path) -> Vec<String> {
         ) -> i32;
     }
 
+    if !plain_local_path(path) {
+        return Vec::new();
+    }
     let wide_path = wide(path.as_os_str());
     let mut handle = 0u32;
     let size = unsafe { GetFileVersionInfoSizeW(wide_path.as_ptr(), &mut handle) } as usize;
@@ -337,35 +372,45 @@ pub(super) fn parse_no_arg_lnk_target(bytes: &[u8]) -> Option<PathBuf> {
         .then(|| path.to_owned())
 }
 
-fn scan_start_menu_lnks(
+fn scan_shortcuts(
     dir: &Path,
     depth: usize,
-    query_norm: &str,
+    query: &Query,
     allowed: &impl Fn() -> bool,
-    out: &mut Vec<PathBuf>,
-) {
-    if depth > MAX_START_MENU_DEPTH || !allowed() {
-        return;
+    remaining: &mut usize,
+    out: &mut NativeMatches,
+) -> Result<(), ResolveError> {
+    if !allowed() {
+        return Err(stopped());
+    }
+    if depth > MAX_START_MENU_DEPTH {
+        return Ok(());
     }
     let Ok(entries) = fs::read_dir(dir) else {
-        return;
+        return Ok(());
     };
-    for entry in entries.flatten() {
+    for entry in entries {
         if !allowed() {
-            return;
+            return Err(stopped());
         }
-        let path = entry.path();
-        let Ok(ft) = entry.file_type() else {
+        *remaining = remaining.checked_sub(1).ok_or_else(|| {
+            ResolveError::invalid("应用快捷方式过多，未能完整排除重名，请指定精确 .exe 路径")
+        })?;
+        let Ok(entry) = entry else {
             continue;
         };
-        if ft.is_symlink() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !is_plain_entry(&meta) {
             continue;
         }
-        if ft.is_dir() {
-            scan_start_menu_lnks(&path, depth + 1, query_norm, allowed, out);
+        if meta.is_dir() {
+            scan_shortcuts(&path, depth + 1, query, allowed, remaining, out)?;
             continue;
         }
-        if !ft.is_file() {
+        if !meta.is_file() || meta.len() > MAX_LNK_BYTES as u64 {
             continue;
         }
         let is_lnk = path
@@ -381,36 +426,63 @@ fn scan_start_menu_lnks(
         if is_uninstall_or_helper_label(stem) {
             continue;
         }
-        if normalize_alias(stem) != query_norm {
-            continue;
-        }
-        let Ok(mut file) = File::open(&path) else {
+        let Some(rank) = query.rank(stem) else {
             continue;
         };
-        let Ok(meta) = file.metadata() else {
+        let Ok(file) = File::open(&path) else {
             continue;
         };
-        if meta.len() as usize > MAX_LNK_BYTES {
-            continue;
-        }
         let mut bytes = Vec::with_capacity(meta.len() as usize);
-        if file.read_to_end(&mut bytes).is_ok() {
+        if file
+            .take(MAX_LNK_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .is_ok()
+        {
             if let Some(target) = parse_no_arg_lnk_target(&bytes) {
-                out.push(target);
+                out.push((rank, verify_program_origin(&path).map(|()| target)));
             }
         }
     }
+    Ok(())
 }
 
-fn start_menu_roots() -> Vec<PathBuf> {
+fn shortcut_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(appdata) = std::env::var_os("APPDATA") {
-        roots.push(PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs"));
+        let appdata = PathBuf::from(appdata);
+        roots.push(appdata.join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"));
+        roots.push(appdata.join(r"Microsoft\Windows\Start Menu\Programs"));
     }
     if let Some(progdata) = std::env::var_os("ProgramData") {
         roots.push(PathBuf::from(progdata).join(r"Microsoft\Windows\Start Menu\Programs"));
     }
     roots
+}
+
+fn desktop_roots() -> impl Iterator<Item = PathBuf> {
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetFolderPathW(
+            parent: isize,
+            folder: i32,
+            token: isize,
+            flags: u32,
+            path: *mut u16,
+        ) -> i32;
+    }
+    const DESKTOP: i32 = 16;
+    const COMMON_DESKTOP: i32 = 25;
+    const DONT_VERIFY: i32 = 0x4000;
+    [DESKTOP, COMMON_DESKTOP].into_iter().filter_map(|folder| {
+        let mut buffer = [0u16; 260];
+        let status =
+            unsafe { SHGetFolderPathW(0, DONT_VERIFY | folder, 0, 0, buffer.as_mut_ptr()) };
+        if status != 0 {
+            return None;
+        }
+        let end = buffer.iter().position(|unit| *unit == 0)?;
+        Some(PathBuf::from(OsString::from_wide(&buffer[..end])))
+    })
 }
 
 /// Parses an Uninstall `DisplayIcon` value (`"C:\Path\App.exe",0` or `C:\Path\App.exe,-1`) into
@@ -448,7 +520,11 @@ pub(super) fn parse_uninstall_icon_exe(raw: &str) -> Option<PathBuf> {
     Some(path.to_owned())
 }
 
-fn scan_uninstall_registry(query_norm: &str, allowed: &impl Fn() -> bool) -> Vec<PathBuf> {
+fn scan_uninstall_registry(
+    query: &Query,
+    allowed: &impl Fn() -> bool,
+    matches: &mut NativeMatches,
+) {
     #[link(name = "advapi32")]
     extern "system" {
         fn RegOpenKeyExW(
@@ -503,12 +579,11 @@ fn scan_uninstall_registry(query_norm: &str, allowed: &impl Fn() -> bool) -> Vec
         if st != 0 || bytes < 2 || bytes % 2 != 0 {
             return None;
         }
-        let units = &buf[..(bytes as usize / 2)];
+        let units = buf.get(..bytes as usize / 2)?;
         let trimmed = units.split(|&u| u == 0).next().unwrap_or(&[]);
         Some(OsString::from_wide(trimmed).to_string_lossy().into_owned())
     };
 
-    let mut matches = Vec::new();
     let roots = [
         (HKCU, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
         (HKLM, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
@@ -548,10 +623,16 @@ fn scan_uninstall_registry(query_norm: &str, allowed: &impl Fn() -> bool) -> Vec
                 break;
             }
             let mut sub_z = Vec::with_capacity(name_len as usize + 1);
-            sub_z.extend_from_slice(&name_buf[..name_len as usize]);
+            let Some(name) = name_buf.get(..name_len as usize) else {
+                continue;
+            };
+            sub_z.extend_from_slice(name);
             sub_z.push(0);
             if let Some(dn) = read_str(hkey, &sub_z, "DisplayName") {
-                if !is_uninstall_or_helper_label(&dn) && normalize_alias(&dn) == query_norm {
+                if !is_uninstall_or_helper_label(&dn) {
+                    let Some(rank) = query.rank(&dn) else {
+                        continue;
+                    };
                     if let Some(icon) = read_str(hkey, &sub_z, "DisplayIcon") {
                         if let Some(exe) = parse_uninstall_icon_exe(&icon) {
                             // Require independent corroboration (stem or PE ProductName/FileDescription)
@@ -559,13 +640,13 @@ fn scan_uninstall_registry(query_norm: &str, allowed: &impl Fn() -> bool) -> Vec
                             let stem_ok = exe
                                 .file_stem()
                                 .and_then(OsStr::to_str)
-                                .is_some_and(|s| normalize_alias(s) == query_norm);
+                                .is_some_and(|stem| matching::equal(stem, &dn));
                             let pe_ok = stem_ok
                                 || read_pe_display_names(&exe)
                                     .iter()
-                                    .any(|label| normalize_alias(label) == query_norm);
+                                    .any(|label| matching::equal(label, &dn));
                             if pe_ok {
-                                matches.push(exe);
+                                matches.push((rank, Ok(exe)));
                             }
                         }
                     }
@@ -574,209 +655,461 @@ fn scan_uninstall_registry(query_norm: &str, allowed: &impl Fn() -> bool) -> Vec
         }
         unsafe { RegCloseKey(hkey) };
     }
-    matches
 }
 
-fn matches_running_app_strong(summary: &RunningAppSummary, query_norm: &str) -> bool {
-    if normalize_alias(&summary.stem) == query_norm || normalize_alias(&summary.app) == query_norm {
-        return true;
-    }
-    read_pe_display_names(&summary.image_path)
+fn record_image(path: PathBuf, guess: Option<Rank>, query: &Query, matches: &mut NativeMatches) {
+    let name_rank = guess
         .into_iter()
-        .any(|label| normalize_alias(&label) == query_norm)
-}
-
-fn matches_running_app_brand_title(summary: &RunningAppSummary, query_norm: &str) -> bool {
-    if is_generic_document_host(&summary.app) {
-        return false;
+        .chain(
+            path.file_stem()
+                .and_then(OsStr::to_str)
+                .and_then(|stem| query.rank(stem)),
+        )
+        .min();
+    let rank = if name_rank == Some(Rank::Exact) {
+        name_rank
+    } else {
+        name_rank
+            .into_iter()
+            .chain(
+                read_pe_display_names(&path)
+                    .iter()
+                    .filter_map(|label| query.rank(label)),
+            )
+            .min()
+    };
+    if let Some(rank) = rank {
+        matches.push((rank, Ok(path)));
     }
-    summary
-        .titles
-        .iter()
-        .any(|title| brand_segments(title).iter().any(|seg| seg == query_norm))
 }
 
-fn verify_candidates(
-    raw_paths: Vec<PathBuf>,
+fn remember(choices: &mut Vec<LaunchTarget>, candidate: LaunchTarget) {
+    if choices.len() < 3
+        && !choices.iter().any(|existing| match (existing, &candidate) {
+            (LaunchTarget::Native(left), LaunchTarget::Native(right)) => {
+                left.path == right.path || (left.file_id.1 != 0 && left.file_id == right.file_id)
+            }
+            (LaunchTarget::Packaged(left), LaunchTarget::Packaged(right)) => {
+                left.id.eq_ignore_ascii_case(&right.id)
+            }
+            _ => false,
+        })
+    {
+        choices.push(candidate);
+    }
+}
+
+fn resolve_tier(
+    raw_query: &str,
+    rank: Rank,
+    native: &NativeMatches,
+    packaged: &[(Rank, &packages::PackagedApp)],
     with_document: bool,
     allowed: &impl Fn() -> bool,
-) -> Result<(Vec<Executable>, Option<ResolveError>), ResolveError> {
-    let mut verified: Vec<Executable> = Vec::new();
-    let mut blocked_error: Option<ResolveError> = None;
-    for candidate_path in raw_paths {
+) -> Result<Option<LaunchTarget>, ResolveError> {
+    resolve_candidates(
+        raw_query,
+        rank,
+        native,
+        packaged,
+        with_document,
+        allowed,
+        None,
+    )
+}
+
+fn resolve_candidates(
+    raw_query: &str,
+    rank: Rank,
+    native: &NativeMatches,
+    packaged: &[(Rank, &packages::PackagedApp)],
+    with_document: bool,
+    allowed: &impl Fn() -> bool,
+    exact: Option<super::Executable>,
+) -> Result<Option<LaunchTarget>, ResolveError> {
+    let mut choices = Vec::new();
+    if let Some(executable) = exact {
+        remember(&mut choices, LaunchTarget::Native(executable));
+    }
+    for &(candidate_rank, app) in packaged {
         if !allowed() {
-            return Err(ResolveError::invalid("控制已撤销，未解析应用路径"));
+            return Err(stopped());
         }
-        let Some(actual_name) = candidate_path
-            .file_name()
-            .and_then(OsStr::to_str)
-            .map(str::to_owned)
-        else {
+        if candidate_rank != rank {
+            continue;
+        }
+        if packages::blocked(app) || app.exe_name.as_deref().is_some_and(forbidden_image) {
+            return Err(ResolveError::forbidden(
+                "匹配到受保护的应用包，请由本人处理",
+            ));
+        }
+        remember(&mut choices, LaunchTarget::Packaged((*app).clone()));
+    }
+    let mut seen_paths = HashSet::new();
+    for (candidate_rank, observed) in native {
+        if !allowed() {
+            return Err(stopped());
+        }
+        if *candidate_rank != rank {
+            continue;
+        }
+        let path = match observed {
+            Ok(path) => path,
+            Err(error) => return Err(ResolveError::forbidden(error.message.clone())),
+        };
+        if !seen_paths.insert(path) {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(OsStr::to_str) else {
             continue;
         };
-        match checked_executable(&candidate_path, &actual_name, with_document) {
-            Ok(exec) => {
-                let dup = verified.iter().any(|prev| {
-                    prev.path == exec.path
-                        || (exec.file_id.1 != 0 && prev.file_id == exec.file_id)
-                });
-                if !dup {
-                    verified.push(exec);
-                }
-            }
-            Err(err) if err.code == ErrorCode::HardForbidden => {
-                blocked_error = Some(err);
-            }
+        if forbidden_image(name) {
+            return Err(ResolveError::forbidden(
+                "匹配到受保护、命令解释或提权程序，请由本人处理",
+            ));
+        }
+        if !name.to_ascii_lowercase().ends_with(".exe") || is_uninstall_or_helper_label(name) {
+            continue;
+        }
+        if !fixed_disk(path, false) {
+            return Err(ResolveError::forbidden("启动只接受本机固定磁盘上的程序"));
+        }
+        if !plain_local_path(path) || !path.is_file() {
+            continue;
+        }
+        if !allowed() {
+            return Err(stopped());
+        }
+        let verified = checked_executable(path, name, with_document);
+        if !allowed() {
+            return Err(stopped());
+        }
+        match verified {
+            Ok(exec) => remember(&mut choices, LaunchTarget::Native(exec)),
+            Err(error) if error.code == ErrorCode::HardForbidden => return Err(error),
             Err(_) => {}
         }
     }
-    Ok((verified, blocked_error))
+    if !allowed() {
+        return Err(stopped());
+    }
+    if choices.len() > 1 {
+        let names: Vec<_> = choices
+            .iter()
+            .map(|target| match target {
+                LaunchTarget::Native(exec) => exec.path.display().to_string(),
+                LaunchTarget::Packaged(app) => format!("{}（应用包 {}）", app.label, app.id),
+            })
+            .collect();
+        return Err(ResolveError {
+            code: ErrorCode::AmbiguousTarget,
+            message: format!(
+                "显示名「{raw_query}」匹配到多个应用（候选：{}），请核对具体应用；桌面程序可指定实际 .exe 路径",
+                names.join(" / ")
+            ),
+            next: NextHint::Disambiguate,
+        });
+    }
+    if with_document && matches!(choices.first(), Some(LaunchTarget::Packaged(_))) {
+        return Err(ResolveError::invalid(
+            "应用包不接受 document，请指定实际的普通文档阅读程序",
+        ));
+    }
+    Ok(choices.pop())
 }
 
-/// Deterministic two-tier display-name resolver across trusted local sources:
-/// - **Tier 1 (Strong Identity)**: live process stem/app/PE ProductName, HKCU/HKLM `App Paths` PE,
-///   Start Menu argument-free `.lnk`, and PE/stem-corroborated `Uninstall` `DisplayIcon`.
-/// - **Tier 2 (Running Non-Editor Brand-Title Fallback, ONLY when Tier 1 finds 0)**: live non-browser,
-///   non-generic-editor window bilingual brand segments (e.g. portable bilingual apps whose PE is English-only).
-///
-/// Every candidate MUST pass `checked_executable` (fixed disk, no MOTW, not forbidden, native PE).
-/// Multiple distinct executables ALWAYS return `AmbiguousTarget` with distinguishable choices.
+fn corroborates_history(path: &Path, query: &Query) -> bool {
+    path.file_stem()
+        .and_then(OsStr::to_str)
+        .is_some_and(|stem| query.rank(stem) == Some(Rank::Exact))
+        || read_pe_display_names(path)
+            .iter()
+            .any(|name| query.rank(name) == Some(Rank::Exact))
+}
+
 pub(super) fn resolve_by_display_name(
     raw_query: &str,
     with_document: bool,
     allowed: &impl Fn() -> bool,
-) -> Result<Executable, ResolveError> {
-    let query_norm = normalize_alias(raw_query);
-    if query_norm.is_empty() {
-        return Err(ResolveError::invalid("app 不能为空"));
+    packages: &[super::packages::PackagedApp],
+    exact: Option<super::Executable>,
+) -> Result<super::LaunchTarget, ResolveError> {
+    if !allowed() {
+        return Err(stopped());
+    }
+    let normalized = normalize_alias(raw_query);
+    let compact = matching::compact(raw_query);
+    if compact.is_empty() || normalized.len() > 1024 {
+        return Err(ResolveError::invalid("app 需要一个完整的应用名"));
+    }
+    if forbidden_image(&format!("{compact}.exe")) {
+        return Err(ResolveError::forbidden("不代开受保护、提权或命令执行程序"));
     }
 
-    let mut tier1_paths: Vec<PathBuf> = Vec::new();
-    let mut tier2_title_paths: Vec<PathBuf> = Vec::new();
-    let mut live_hint_apps: Vec<String> = Vec::new();
-
-    // Source 1: Running desktop apps (single source of truth shared with `shell.rs`)
+    let query = Query::new(raw_query, with_document);
+    let mut native = Vec::new();
+    let mut titles = Vec::new();
+    let mut images = HashSet::new();
     match shell::list_running_app_summaries(allowed) {
         Ok(running) => {
-            for summary in &running {
+            for summary in running {
                 if !allowed() {
-                    return Err(ResolveError::invalid("控制已撤销，未解析应用路径"));
+                    return Err(stopped());
                 }
-                if matches_running_app_strong(summary, &query_norm) {
-                    tier1_paths.push(summary.image_path.clone());
-                } else if matches_running_app_brand_title(summary, &query_norm) {
-                    tier2_title_paths.push(summary.image_path.clone());
-                } else if summary.app.to_lowercase().contains(&query_norm)
-                    || summary
+                if !with_document
+                    && !is_generic_document_host(&summary.app)
+                    && summary
                         .titles
                         .iter()
-                        .any(|t| t.to_lowercase().contains(&query_norm))
+                        .any(|title| brand_segments(title).iter().any(|part| part == &normalized))
                 {
-                    if !live_hint_apps.contains(&summary.app) && live_hint_apps.len() < 3 {
-                        live_hint_apps.push(summary.app.clone());
-                    }
+                    titles.push((Rank::Exact, Ok(summary.image_path.clone())));
+                }
+                if images.insert(summary.image_path.clone()) {
+                    let guess = query
+                        .rank(&summary.stem)
+                        .into_iter()
+                        .chain(query.rank(&summary.app))
+                        .min();
+                    record_image(summary.image_path, guess, &query, &mut native);
                 }
             }
         }
-        Err(ScanError::Stopped) => {
-            return Err(ResolveError::invalid("控制已撤销，未解析应用路径"));
-        }
+        Err(ScanError::Stopped) => return Err(stopped()),
         Err(ScanError::Windows(_)) => {}
     }
-
-    // Source 2: HKCU + HKLM App Paths PE ProductName / FileDescription
-    if allowed() {
-        for registered_path in app_paths::all_registered_paths(allowed) {
+    for path in app_paths::all_registered_paths(allowed) {
+        if !allowed() {
+            return Err(stopped());
+        }
+        if images.insert(path.clone()) {
+            record_image(path, None, &query, &mut native);
+        }
+    }
+    let mut remaining = MAX_SHORTCUT_ENTRIES;
+    for (root, depth) in shortcut_roots()
+        .into_iter()
+        .map(|root| (root, 0))
+        .chain(desktop_roots().map(|root| (root, MAX_START_MENU_DEPTH)))
+    {
+        if !allowed() {
+            return Err(stopped());
+        }
+        if plain_local_path(&root) {
+            scan_shortcuts(&root, depth, &query, allowed, &mut remaining, &mut native)?;
+        }
+    }
+    scan_uninstall_registry(&query, allowed, &mut native);
+    let mut packaged = Vec::new();
+    for app in packages {
+        if !allowed() {
+            return Err(stopped());
+        }
+        if let Some(rank) = query.rank(&app.label) {
+            packaged.push((rank, app));
+        }
+    }
+    if let Some(target) = resolve_candidates(
+        raw_query,
+        Rank::Exact,
+        &native,
+        &packaged,
+        with_document,
+        allowed,
+        exact,
+    )? {
+        return Ok(target);
+    }
+    if !with_document {
+        for path in mui_cache::exact_paths(&query, allowed)? {
             if !allowed() {
-                break;
+                return Err(stopped());
             }
-            if read_pe_display_names(&registered_path)
-                .into_iter()
-                .any(|label| normalize_alias(&label) == query_norm)
+            if corroborates_history(&path, &query) {
+                titles.push((Rank::Exact, Ok(path)));
+            }
+        }
+        if let Some(target) = resolve_tier(raw_query, Rank::Exact, &titles, &[], false, allowed)? {
+            return Ok(target);
+        }
+        for rank in [Rank::Partial, Rank::Words] {
+            if let Some(target) = resolve_tier(raw_query, rank, &native, &packaged, false, allowed)?
             {
-                tier1_paths.push(registered_path);
+                return Ok(target);
             }
         }
     }
-
-    // Source 3: Start Menu argument-free `.lnk` shortcuts
-    if allowed() {
-        for root in start_menu_roots() {
-            scan_start_menu_lnks(&root, 0, &query_norm, allowed, &mut tier1_paths);
-        }
-    }
-
-    // Source 4: Uninstall DisplayName -> PE/stem-corroborated DisplayIcon `.exe`
-    if allowed() {
-        tier1_paths.extend(scan_uninstall_registry(&query_norm, allowed));
-    }
-
-    if !allowed() {
-        return Err(ResolveError::invalid("控制已撤销，未解析应用路径"));
-    }
-
-    let (mut verified, mut blocked_error) = verify_candidates(tier1_paths, with_document, allowed)?;
-    if verified.is_empty() && !tier2_title_paths.is_empty() {
-        let (t2_verified, t2_blocked) =
-            verify_candidates(tier2_title_paths, with_document, allowed)?;
-        verified = t2_verified;
-        if blocked_error.is_none() {
-            blocked_error = t2_blocked;
-        }
-    }
-
-    if !allowed() {
-        return Err(ResolveError::invalid("控制已撤销，未解析应用路径"));
-    }
-
-    match verified.len() {
-        1 => Ok(verified.remove(0)),
-        n if n > 1 => {
-            let choices: Vec<String> = verified
-                .iter()
-                .take(3)
-                .map(|e| {
-                    let dup_name = verified
-                        .iter()
-                        .filter(|o| o.name.eq_ignore_ascii_case(&e.name))
-                        .count()
-                        > 1;
-                    if dup_name {
-                        e.path.display().to_string()
-                    } else {
-                        e.name.clone()
-                    }
-                })
-                .collect();
-            Err(ResolveError {
-                code: ErrorCode::AmbiguousTarget,
-                message: format!(
-                    "显示名「{raw_query}」匹配到 {n} 个本地程序（候选：{}），请直接传入精确 .exe 名称或绝对路径，不自动猜测",
-                    choices.join(" / ")
-                ),
-                next: NextHint::Disambiguate,
-            })
-        }
-        _ => {
-            if let Some(forbidden) = blocked_error {
-                return Err(forbidden);
-            }
-            if !live_hint_apps.is_empty() {
-                return Err(ResolveError::invalid(format!(
-                    "无法唯一解析应用名「{raw_query}」；当前运行中相近程序：{}，请先用 desktop_windows(query=...) 核对或直接传入精确 .exe 名",
-                    live_hint_apps.join(" / ")
-                )));
-            }
-            Err(ResolveError::invalid(format!(
-                "在系统目录、PATH、已注册应用、开始菜单与运行进程中均未找到「{raw_query}」；请先调 desktop_windows(include_tray=true, query=...) 核对精确程序名或传入本地 .exe 绝对路径"
-            )))
-        }
-    }
+    Err(ResolveError::invalid(format!(
+        "无法唯一解析应用名「{raw_query}」；请核对完整应用名，或指定实际 .exe 的本机绝对路径"
+    )))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn example_package(id: &str, exe: Option<&str>) -> packages::PackagedApp {
+        packages::PackagedApp {
+            id: id.to_owned(),
+            label: "Fable Field".to_owned(),
+            exe_name: exe.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn package_identity_is_not_its_display_name_and_choices_are_capped() {
+        let first = example_package("Example.Fable-one_0123456789abc!App", None);
+        let same = example_package("example.fable-one_0123456789abc!app", None);
+        let second = example_package("Example.Fable-two_0123456789abc!App", None);
+        let third = example_package("Example.Fable-three_0123456789abc!App", None);
+        let fourth = example_package("Example.Fable-four_0123456789abc!App", None);
+        let duplicate = [(Rank::Exact, &first), (Rank::Exact, &same)];
+        assert!(matches!(
+            resolve_tier(
+                "Fable Field",
+                Rank::Exact,
+                &Vec::new(),
+                &duplicate,
+                false,
+                &|| true
+            ),
+            Ok(Some(LaunchTarget::Packaged(_)))
+        ));
+        let candidates = [first, second, third, fourth];
+        let hits = candidates
+            .iter()
+            .map(|app| (Rank::Exact, app))
+            .collect::<Vec<_>>();
+        let error = resolve_tier(
+            "Fable Field",
+            Rank::Exact,
+            &Vec::new(),
+            &hits,
+            false,
+            &|| true,
+        )
+        .err()
+        .expect("同名不同包需拒绝");
+        assert_eq!(error.code, ErrorCode::AmbiguousTarget);
+        assert_eq!(error.message.matches("!App").count(), 3);
+    }
+
+    #[test]
+    fn exact_package_cannot_open_documents_or_hide_a_forbidden_native_hit() {
+        let app = example_package("Example.Fable-suite_0123456789abc!App", None);
+        let packaged = [(Rank::Exact, &app)];
+        let error = resolve_tier(
+            "Fable Field",
+            Rank::Exact,
+            &Vec::new(),
+            &packaged,
+            true,
+            &|| true,
+        )
+        .err()
+        .expect("不能交给包打开文档");
+        assert_eq!(error.code, ErrorCode::InvalidParams);
+        let native = vec![(Rank::Exact, Ok(PathBuf::from(r"C:\Example\cmd.exe")))];
+        let error = resolve_tier(
+            "Fable Field",
+            Rank::Exact,
+            &native,
+            &packaged,
+            false,
+            &|| true,
+        )
+        .err()
+        .expect("同级硬禁优先");
+        assert_eq!(error.code, ErrorCode::HardForbidden);
+        assert!(resolve_tier(
+            "Fable Field",
+            Rank::Exact,
+            &native,
+            &packaged,
+            false,
+            &|| false
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_bare_stem_cannot_hide_an_exact_package_collision() {
+        let path = std::env::current_exe().unwrap();
+        let executed = super::super::Executable {
+            name: "example.exe".into(),
+            file_id: (1, 1),
+            _file: File::open(&path).unwrap(),
+            path,
+        };
+        let mut app = example_package("Example.Reader_0123456789abc!App", Some("reader.exe"));
+        app.label = "Example".into();
+        let conflict = resolve_candidates(
+            "example",
+            Rank::Exact,
+            &vec![],
+            &[(Rank::Exact, &app)],
+            false,
+            &|| true,
+            Some(executed),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(conflict.code, ErrorCode::AmbiguousTarget);
+    }
+
+    #[test]
+    #[ignore = "reads local taskbar and historical labels, never starts software"]
+    fn live_app_shortcut_and_history_sources() {
+        let mut taskbar = 0;
+        for root in shortcut_roots()
+            .into_iter()
+            .filter(|path| path.ends_with("TaskBar"))
+        {
+            if !plain_local_path(&root) {
+                continue;
+            }
+            for entry in fs::read_dir(&root).unwrap().flatten() {
+                let path = entry.path();
+                let Some(label) = path.file_stem().and_then(OsStr::to_str) else {
+                    continue;
+                };
+                let mut results = Vec::new();
+                let mut remaining = MAX_SHORTCUT_ENTRIES;
+                scan_shortcuts(
+                    &root,
+                    0,
+                    &Query::new(label, false),
+                    &|| true,
+                    &mut remaining,
+                    &mut results,
+                )
+                .unwrap_or_else(|error| panic!("{}", error.message));
+                if matches!(
+                    resolve_tier(label, Rank::Exact, &results, &[], false, &|| true),
+                    Ok(Some(LaunchTarget::Native(_)))
+                ) {
+                    taskbar += 1;
+                }
+            }
+        }
+        let mut verified = 0;
+        let probes = std::env::var("AERODESK_TEST_APP_LABELS").unwrap_or_default();
+        for label in probes.split(';').filter(|name| !name.is_empty()) {
+            let query = Query::new(label, false);
+            let paths = mui_cache::exact_paths(&query, &|| true)
+                .unwrap_or_else(|error| panic!("{}", error.message));
+            if paths.iter().any(|path| {
+                corroborates_history(path, &query)
+                    && path
+                        .file_name()
+                        .and_then(OsStr::to_str)
+                        .is_some_and(|name| checked_executable(path, name, false).is_ok())
+            }) {
+                verified += 1;
+            }
+        }
+        println!("taskbar_verified={taskbar} history_samples_verified={verified}");
+    }
 
     fn build_synthetic_lnk_parts(
         local_base_path: &str,
@@ -851,43 +1184,23 @@ mod tests {
             Some(PathBuf::from(r"C:\Program Files\Demo\Browser.exe"))
         );
 
-        let split_suffix = build_synthetic_lnk_parts(
-            r"C:\Program Files\Demo\",
-            "Browser.exe",
-            None,
-            0,
-            true,
-        );
+        let split_suffix =
+            build_synthetic_lnk_parts(r"C:\Program Files\Demo\", "Browser.exe", None, 0, true);
         assert_eq!(
             parse_no_arg_lnk_target(&split_suffix),
             Some(PathBuf::from(r"C:\Program Files\Demo\Browser.exe"))
         );
 
-        let force_no_li = build_synthetic_lnk_parts(
-            r"C:\Program Files\Demo\Browser.exe",
-            "",
-            None,
-            1 << 8,
-            true,
-        );
+        let force_no_li =
+            build_synthetic_lnk_parts(r"C:\Program Files\Demo\Browser.exe", "", None, 1 << 8, true);
         assert_eq!(parse_no_arg_lnk_target(&force_no_li), None);
 
-        let unterminated = build_synthetic_lnk_parts(
-            r"C:\Program Files\Demo\Browser.exe",
-            "",
-            None,
-            0,
-            false,
-        );
+        let unterminated =
+            build_synthetic_lnk_parts(r"C:\Program Files\Demo\Browser.exe", "", None, 0, false);
         assert_eq!(parse_no_arg_lnk_target(&unterminated), None);
 
-        let unterminated_with_suffix = build_synthetic_lnk_parts(
-            r"C:\Program Files\Demo\",
-            "Browser.exe",
-            None,
-            0,
-            false,
-        );
+        let unterminated_with_suffix =
+            build_synthetic_lnk_parts(r"C:\Program Files\Demo\", "Browser.exe", None, 0, false);
         assert_eq!(parse_no_arg_lnk_target(&unterminated_with_suffix), None);
 
         // Duplicate field offsets inside LinkInfo must be rejected strictly.
@@ -896,14 +1209,17 @@ mod tests {
         dup_offset_lnk[76 + 32..76 + 36].copy_from_slice(&base_off_bytes);
         assert_eq!(parse_no_arg_lnk_target(&dup_offset_lnk), None);
 
-        let empty_arg_bytes = build_synthetic_lnk(r"C:\Program Files\Demo\Browser.exe", Some("   "));
+        let empty_arg_bytes =
+            build_synthetic_lnk(r"C:\Program Files\Demo\Browser.exe", Some("   "));
         assert_eq!(
             parse_no_arg_lnk_target(&empty_arg_bytes),
             Some(PathBuf::from(r"C:\Program Files\Demo\Browser.exe"))
         );
 
-        let with_args =
-            build_synthetic_lnk(r"C:\Program Files\Demo\Browser.exe", Some("--remote-debugging-port=9222"));
+        let with_args = build_synthetic_lnk(
+            r"C:\Program Files\Demo\Browser.exe",
+            Some("--remote-debugging-port=9222"),
+        );
         assert_eq!(parse_no_arg_lnk_target(&with_args), None);
 
         let non_exe = build_synthetic_lnk(r"C:\Tools\launcher.bat", None);

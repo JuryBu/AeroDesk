@@ -14,6 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 mod activate;
 mod catalog;
 mod launch;
+mod package_worker;
 mod process;
 mod resolve;
 mod shell;
@@ -135,6 +136,7 @@ pub(crate) struct Target {
     key: WindowKey,
     focus: usize,
     process: Process,
+    hosted: Option<Process>,
     non_activating_tool: bool,
 }
 
@@ -337,7 +339,12 @@ impl Target {
         if !blocker.same_instance() || rect(root) != Some(blocker.window.bounds) || !self.current(false) {
             return None;
         }
-        blocking_window_hint(self.key.hwnd, &blocker.window, point, root_at(point)?.0 as u64)
+        blocking_window_hint(
+            self.key.hwnd,
+            &blocker.window,
+            point,
+            root_at(point)?.0 as u64,
+        )
     }
 
     fn is_embedded_webview2_child(&self, under: HWND, point: [i32; 2]) -> bool {
@@ -420,7 +427,7 @@ impl Target {
             return Err(STALE.into());
         }
         let process = Process::open(pid)?;
-        catalog::verify_hosted_app(handle, &process)?;
+        let hosted = catalog::hosted_process(handle, &process)?;
         let key = WindowKey {
             hwnd: handle.0 as u64,
             pid,
@@ -438,11 +445,15 @@ impl Target {
             && !title_str.trim().is_empty()
             && bounds[2] >= 24
             && bounds[3] >= 16;
+        let window_id = match &hosted {
+            Some(child) => format!("{}-h{:x}-{:x}", key.id(), child.pid, child.started),
+            None => key.id(),
+        };
         let window = WindowSummary {
-            window_id: key.id(),
+            window_id,
             hwnd: key.hwnd,
             pid,
-            app: process.app.clone(),
+            app: hosted.as_ref().unwrap_or(&process).app.clone(),
             title: title_str,
             focused: unsafe { GetForegroundWindow() } == handle,
             non_activating: non_activating_tool,
@@ -453,6 +464,7 @@ impl Target {
             key,
             focus: focused(thread_id).unwrap_or(0),
             process,
+            hosted,
             non_activating_tool,
         };
         if !target.same_instance() {
@@ -472,6 +484,11 @@ impl Target {
             && unsafe { GetAncestor(handle, GA_ROOT) } == handle
             && thread_and_pid(handle) == (self.key.thread_id, self.key.pid)
             && unsafe { GetClassLongW(handle, GCW_ATOM) } == self.key.class_atom
+            && self.hosted.as_ref().is_none_or(|previous| {
+                previous.alive()
+                    && matches!(catalog::hosted_process(handle, &self.process),
+                        Ok(Some(current)) if current.pid == previous.pid && current.started == previous.started)
+            })
     }
 
     fn responsive(&self) -> bool {

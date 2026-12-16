@@ -364,6 +364,16 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
         epoch: u64,
         disconnect: &DisconnectSignal,
     ) -> LaunchAppResult {
+        self.launch_app_for_caller(request, epoch, disconnect, "")
+    }
+
+    fn launch_app_for_caller(
+        &self,
+        request: &LaunchAppRequest,
+        epoch: u64,
+        disconnect: &DisconnectSignal,
+        caller_host: &str,
+    ) -> LaunchAppResult {
         if !input::yield_before_action() {
             return LaunchAppResult {
                 ok: false,
@@ -380,7 +390,7 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
                 owner: None,
             };
         }
-        self.launch_verified(request, epoch, disconnect)
+        self.launch_verified(request, epoch, disconnect, caller_host)
     }
 
     fn inspect_step_target(&self, step: &Step) -> Option<StepTargetInfo> {

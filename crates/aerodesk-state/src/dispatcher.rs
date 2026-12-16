@@ -9,8 +9,8 @@ use aerodesk_protocol::{
     DetailLevel, DisconnectSignal, ErrorCode, Evidence, GlowVisualState, HelloParams, HelloResult,
     IpcChannelKind, IpcRequest, IpcResponse, LaunchAppRequest, LaunchAppResult, NextHint,
     ObserveRequest, ObserveResult, ObserveView, OperationTarget, PostObserveMode,
-    PostObserveSnapshot, ResolvedActStep, ResolvedTarget, ShellTrayItem, SkillAction, SkillHint,
-    SkillRequest, SkillResult, StatusRequest, StatusResult, StepExecutionOutcome,
+    PostObserveSnapshot, ResolvedActStep, ResolvedTarget, SessionMode, ShellTrayItem, SkillAction,
+    SkillHint, SkillRequest, SkillResult, StatusRequest, StatusResult, StepExecutionOutcome,
     TargetInspection, UiElementSummary, VisualBannerUpdate, WindowSummary, WindowsRequest,
     WindowsResult, ZoomRequest, ZoomResult, PROTOCOL_VERSION,
 };
@@ -358,12 +358,14 @@ impl DaemonDispatcher {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_visual_banner(
         &self,
         epoch: u64,
         caller_label: String,
         task_summary: String,
         step_note: Option<String>,
+        session_mode: SessionMode,
         require_explicit_regrant: bool,
         disconnect: &DisconnectSignal,
     ) {
@@ -372,6 +374,7 @@ impl DaemonDispatcher {
             caller_label,
             task_summary,
             step_note,
+            session_mode,
             preauthorized: self.preauthorized_default,
             require_approval: require_explicit_regrant.then_some(true),
             expanded_panel: None,
@@ -903,7 +906,8 @@ impl DaemonDispatcher {
             }
         };
 
-        let (control_epoch, acquired_from_idle, require_explicit_regrant, visual_caller) = {
+        let has_explicit_scope = parsed.scope.is_some();
+        let (control_epoch, acquired_from_idle, require_explicit_regrant, visual_caller, session_mode) = {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
             let was_idle = guard.session.state() == SessionState::Idle;
@@ -914,11 +918,20 @@ impl DaemonDispatcher {
                         connection_id,
                         parsed.caller_label.as_deref(),
                     );
+                    guard.session.lock_session_mode(
+                        &caller,
+                        connection_id,
+                        parsed.mode,
+                        has_explicit_scope,
+                    );
                     (
                         epoch,
                         was_idle,
                         guard.session.requires_explicit_regrant(),
                         guard.session.visual_caller_label(&caller),
+                        guard
+                            .session
+                            .effective_session_mode(&caller, has_explicit_scope),
                     )
                 }
                 Err(err) => {
@@ -946,6 +959,7 @@ impl DaemonDispatcher {
             visual_caller,
             "列出桌面窗口".into(),
             step_note,
+            session_mode,
             require_explicit_regrant,
             disconnect,
         );
@@ -1147,7 +1161,8 @@ impl DaemonDispatcher {
             }
         }
 
-        let (control_epoch, acquired_from_idle, require_explicit_regrant, visual_caller) = {
+        let has_explicit_scope = parsed.scope.is_some();
+        let (control_epoch, acquired_from_idle, require_explicit_regrant, visual_caller, session_mode) = {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
             let was_idle = guard.session.state() == SessionState::Idle;
@@ -1158,11 +1173,20 @@ impl DaemonDispatcher {
                         connection_id,
                         parsed.caller_label.as_deref(),
                     );
+                    guard.session.lock_session_mode(
+                        &caller,
+                        connection_id,
+                        parsed.mode,
+                        has_explicit_scope,
+                    );
                     (
                         epoch,
                         was_idle,
                         guard.session.requires_explicit_regrant(),
                         guard.session.visual_caller_label(&caller),
+                        guard
+                            .session
+                            .effective_session_mode(&caller, has_explicit_scope),
                     )
                 }
                 Err(err) => {
@@ -1190,6 +1214,7 @@ impl DaemonDispatcher {
             visual_caller,
             "观察桌面界面".into(),
             step_note,
+            session_mode,
             require_explicit_regrant,
             disconnect,
         );
@@ -1301,7 +1326,8 @@ impl DaemonDispatcher {
             return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
         }
 
-        let (control_epoch, register_zoom_coords, visual_caller) = {
+        let has_explicit_scope = parsed.scope.is_some();
+        let (control_epoch, register_zoom_coords, visual_caller, session_mode) = {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
 
@@ -1400,7 +1426,10 @@ impl DaemonDispatcher {
                 }
             }
             let visual_caller = guard.session.visual_caller_label(&caller);
-            (epoch, is_latest_snapshot, visual_caller)
+            let session_mode = guard
+                .session
+                .effective_session_mode(&caller, has_explicit_scope);
+            (epoch, is_latest_snapshot, visual_caller, session_mode)
         };
 
         self.emit_visual_banner(
@@ -1412,6 +1441,7 @@ impl DaemonDispatcher {
             } else {
                 "裁切原帧细节".into()
             }),
+            session_mode,
             false,
             disconnect,
         );
@@ -1589,7 +1619,8 @@ impl DaemonDispatcher {
             return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
         }
 
-        let (control_epoch, acquired_from_idle, require_explicit_regrant, visual_caller) = {
+        let has_explicit_scope = parsed.scope.is_some();
+        let (control_epoch, acquired_from_idle, require_explicit_regrant, visual_caller, session_mode) = {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
 
@@ -1673,11 +1704,20 @@ impl DaemonDispatcher {
                 connection_id,
                 parsed.caller_label.as_deref(),
             );
+            guard.session.lock_session_mode(
+                &caller,
+                connection_id,
+                parsed.mode,
+                has_explicit_scope,
+            );
             (
                 epoch,
                 was_idle,
                 guard.session.requires_explicit_regrant(),
                 guard.session.visual_caller_label(&caller),
+                guard
+                    .session
+                    .effective_session_mode(&caller, has_explicit_scope),
             )
         };
 
@@ -1686,12 +1726,15 @@ impl DaemonDispatcher {
             visual_caller,
             format!("打开应用：{}", parsed.app.trim()),
             Some(format!("启动或唤醒 {}", parsed.app.trim())),
+            session_mode,
             require_explicit_regrant,
             disconnect,
         );
         self.backend.set_glow_state(self.active_glow_state());
 
-        let mut launched = self.backend.launch_app(&parsed, control_epoch, disconnect);
+        let mut launched =
+            self.backend
+                .launch_app_for_caller(&parsed, control_epoch, disconnect, &caller.host);
         launched.post_observe = None;
         let disconnected_after_launch = disconnect.is_triggered();
         let (launch_post_observe_target, launch_unknown_pause): (
@@ -1891,6 +1934,7 @@ impl DaemonDispatcher {
         }
 
         let fingerprint = req.request_fingerprint();
+        let has_explicit_scope = req.scope.is_some();
         let scope = req.scope.clone().unwrap_or_default();
 
         // 1. Read-only idempotency lookup FIRST — never steals desktop lock on replay,
@@ -1950,7 +1994,7 @@ impl DaemonDispatcher {
         }
 
         // 4. Verify/acquire active ownership & resolve epoch-bound refs/image points BEFORE write registration.
-        let (control_epoch, resolved_steps, first_target_hint) = {
+        let (control_epoch, resolved_steps, first_target_hint, precheck_session_mode) = {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
 
@@ -2029,7 +2073,16 @@ impl DaemonDispatcher {
                 .first()
                 .and_then(|s| s.primary_target())
                 .map(|t| t.hint_label());
-            (epoch, resolved, hint)
+            guard.session.lock_session_mode(
+                &caller,
+                connection_id,
+                req.mode,
+                has_explicit_scope,
+            );
+            let session_mode = guard
+                .session
+                .effective_session_mode(&caller, has_explicit_scope);
+            (epoch, resolved, hint, session_mode)
         };
 
         // 5. Pre-execution policy check:
@@ -2061,7 +2114,15 @@ impl DaemonDispatcher {
         }
 
         if let Some(step1) = resolved_steps.first() {
-            match self.evaluate_step_policy(&req.operation_id, 1, &scope, &caller, step1) {
+            match self.evaluate_step_policy(
+                &req.operation_id,
+                1,
+                &scope,
+                &caller,
+                step1,
+                precheck_session_mode,
+                has_explicit_scope,
+            ) {
                 PolicyDecision::Allow => {}
                 PolicyDecision::Deny { code, next, reason } => {
                     let res = batch_error(
@@ -2107,7 +2168,7 @@ impl DaemonDispatcher {
         }
 
         // 6. Lock write slot & atomically register operation intent before first step executes.
-        let (require_explicit_regrant, visual_caller) = {
+        let (require_explicit_regrant, visual_caller, session_mode) = {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
 
@@ -2171,9 +2232,18 @@ impl DaemonDispatcher {
                 connection_id,
                 req.caller_label.as_deref(),
             );
+            guard.session.lock_session_mode(
+                &caller,
+                connection_id,
+                req.mode,
+                has_explicit_scope,
+            );
             (
                 guard.session.requires_explicit_regrant(),
                 guard.session.visual_caller_label(&caller),
+                guard
+                    .session
+                    .effective_session_mode(&caller, has_explicit_scope),
             )
         };
 
@@ -2186,6 +2256,7 @@ impl DaemonDispatcher {
             visual_caller,
             "执行桌面动作".into(),
             Some(first_action_summary),
+            session_mode,
             require_explicit_regrant,
             disconnect,
         );
@@ -2251,7 +2322,15 @@ impl DaemonDispatcher {
             }
 
             // Re-check live target policy right before each step (catches dynamic recipient / live payment).
-            match self.evaluate_step_policy(&req.operation_id, step_num, &scope, &caller, step) {
+            match self.evaluate_step_policy(
+                &req.operation_id,
+                step_num,
+                &scope,
+                &caller,
+                step,
+                session_mode,
+                has_explicit_scope,
+            ) {
                 PolicyDecision::Allow => {}
                 PolicyDecision::Deny { code, next, reason } => {
                     final_result = Some(batch_error(
@@ -2647,6 +2726,7 @@ impl DaemonDispatcher {
             && !disconnect.is_latched()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn evaluate_step_policy(
         &self,
         operation_id: &str,
@@ -2654,6 +2734,8 @@ impl DaemonDispatcher {
         scope: &AuthorizationScope,
         caller: &CallerCard,
         step: &ResolvedActStep,
+        session_mode: SessionMode,
+        has_explicit_scope: bool,
     ) -> PolicyDecision {
         let info = match self.backend.inspect_step_checked(step) {
             TargetInspection::Target(info) => Some(info),
@@ -2666,13 +2748,15 @@ impl DaemonDispatcher {
                 };
             }
         };
-        let decision = self.policy.evaluate_step_for_caller(
+        let decision = self.policy.evaluate_step_for_caller_in_mode(
             operation_id,
             step_num,
             scope,
             &caller.host,
             step,
             info.as_ref(),
+            session_mode,
+            has_explicit_scope,
         );
         if decision != PolicyDecision::Allow {
             return decision;

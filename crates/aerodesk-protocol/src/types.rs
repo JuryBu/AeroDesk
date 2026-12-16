@@ -161,6 +161,9 @@ pub struct ObserveRequest {
     /// Optional short conversation display label for confirmation & status UI ONLY.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller_label: Option<String>,
+    /// Optional per-session mode requested when starting a new session (`normal` | `turbo`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<crate::SessionMode>,
 }
 
 /// Objective target process/window facts inspected right before write execution.
@@ -303,6 +306,9 @@ pub struct WindowsRequest {
     /// Optional short conversation display label for confirmation & status UI ONLY.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller_label: Option<String>,
+    /// Optional per-session mode requested when starting a new session (`normal` | `turbo`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<crate::SessionMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -406,6 +412,10 @@ pub struct LaunchAppRequest {
     /// (excluded from idempotent request fingerprint).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller_label: Option<String>,
+    /// Optional per-session mode requested when starting a new session (`normal` | `turbo`;
+    /// excluded from idempotent request fingerprint).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<crate::SessionMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -811,6 +821,10 @@ pub struct ActBatchRequest {
     /// (excluded from idempotent request fingerprint).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller_label: Option<String>,
+    /// Optional per-session mode requested when starting a new session (`normal` | `turbo`;
+    /// excluded from idempotent request fingerprint).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<crate::SessionMode>,
 }
 
 impl ActBatchRequest {

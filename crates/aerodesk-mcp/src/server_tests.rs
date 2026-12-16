@@ -2973,3 +2973,40 @@ fn mcp_forwards_optional_caller_label_without_mutating_caller_card() {
 
     let _ = std::fs::remove_dir_all(&paths.root);
 }
+
+#[test]
+fn mcp_forwards_optional_mode_turbo_without_overriding_enforced_scope_or_caller_card() {
+    let factory = Arc::new(MockFactory::new());
+    factory.push_hello(2);
+    factory.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":1,"result":{"ok":true,"windows":[],"control_epoch":2}}"#.into(),
+    ));
+
+    let paths = temp_paths("session_mode_forward");
+    let mut server = McpStdioServer::new(
+        McpBridgeConfig {
+            caller: CallerCard::new("antigravity", "conv-fixed", Some("Antigravity".into()), true),
+            data_paths: paths.clone(),
+            enforced_scope: Some(AuthorizationScope::ReadOnly),
+            connect_timeout: Duration::from_secs(1),
+            rpc_timeout: Duration::from_secs(1),
+        },
+        factory.clone(),
+    );
+
+    let resp = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"desktop_windows","arguments":{"mode":"turbo","caller_label":"睡前任务"}}}"#,
+        )
+        .unwrap();
+    assert_eq!(resp["result"]["structuredContent"]["ok"], true);
+
+    let sent = factory.written.lock().unwrap();
+    let win_req: Value = serde_json::from_str(sent.last().unwrap()).unwrap();
+    assert_eq!(win_req["method"], "desktop_windows");
+    assert_eq!(win_req["params"]["mode"], "turbo");
+    assert_eq!(win_req["params"]["scope"]["mode"], "read_only");
+    assert_eq!(win_req["caller"]["client_id"], "conv-fixed");
+
+    let _ = std::fs::remove_dir_all(&paths.root);
+}

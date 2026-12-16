@@ -6,7 +6,7 @@ use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetShellWindow,
-    GetWindowLongW, GetWindowTextW, IsIconic, IsWindowVisible, GWL_EXSTYLE, WS_EX_APPWINDOW,
+    GetWindowLongW, GetWindowTextW, IsWindowVisible, GWL_EXSTYLE, WS_EX_APPWINDOW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
@@ -158,9 +158,9 @@ pub(super) fn scan_launchable(allowed: &impl Fn() -> bool) -> Result<Vec<Target>
     Ok(targets)
 }
 
-pub(super) fn verify_hosted_app(handle: HWND, owner: &Process) -> Result<(), String> {
+pub(super) fn hosted_process(handle: HWND, owner: &Process) -> Result<Option<Process>, String> {
     if !owner.app.eq_ignore_ascii_case("ApplicationFrameHost.exe") {
-        return Ok(());
+        return Ok(None);
     }
     let mut children = Vec::new();
     unsafe {
@@ -170,20 +170,26 @@ pub(super) fn verify_hosted_app(handle: HWND, owner: &Process) -> Result<(), Str
             LPARAM(&mut children as *mut Vec<HWND> as isize),
         );
     }
-    let mut pids = Vec::new();
+    let mut hosted: Option<Process> = None;
     for child in children {
         if unsafe { IsWindowVisible(child) }.as_bool() {
             let (_, pid) = thread_and_pid(child);
-            if pid != 0 && pid != owner.pid && !pids.contains(&pid) {
-                Process::open(pid)?;
-                pids.push(pid);
+            if pid == 0 {
+                return Err(STALE.into());
+            }
+            if pid != owner.pid {
+                match hosted.as_ref() {
+                    Some(app) if app.pid != pid => return Err(STALE.into()),
+                    None => hosted = Some(Process::open(pid)?),
+                    _ => {}
+                }
             }
         }
     }
-    if pids.is_empty() && !unsafe { IsIconic(handle) }.as_bool() {
+    if hosted.is_none() {
         return Err(STALE.into());
     }
-    Ok(())
+    Ok(hosted)
 }
 
 pub(super) fn scan(
@@ -320,6 +326,13 @@ fn reference_parts(window_id: &str) -> Option<(u32, usize)> {
     let thread_id = u32::from_str_radix(parts.next()?, 16).ok()?;
     let started = u64::from_str_radix(parts.next()?, 16).ok()?;
     let class_atom = u32::from_str_radix(parts.next()?, 16).ok()?;
+    if let Some(child) = parts.next() {
+        let child_pid = u32::from_str_radix(child.strip_prefix('h')?, 16).ok()?;
+        let child_start = u64::from_str_radix(parts.next()?, 16).ok()?;
+        if child_pid == 0 || child_pid == pid || child_start == 0 {
+            return None;
+        }
+    }
     (pid != 0
         && hwnd != 0
         && thread_id != 0
@@ -352,6 +365,9 @@ mod tests {
         assert!(reference_parts("wff-ab").is_none());
         assert!(reference_parts("wff-ab-cd-0-13").is_none());
         assert!(reference_parts("wff-ab-cd-ef-13-extra").is_none());
+        assert_eq!(reference_parts("wff-ab-cd-ef-13-hab-59"), Some((255, 171)));
+        assert!(reference_parts("wff-ab-cd-ef-13-hff-59").is_none());
+        assert!(reference_parts("wff-ab-cd-ef-13-hab-0").is_none());
     }
 
     #[test]

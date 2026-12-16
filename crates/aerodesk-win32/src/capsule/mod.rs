@@ -5,7 +5,7 @@ mod surface;
 mod tests;
 
 use crate::input::Takeover;
-use aerodesk_protocol::{DisconnectSignal, VisualBannerUpdate};
+use aerodesk_protocol::{DisconnectSignal, SessionMode, VisualBannerUpdate};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -58,6 +58,7 @@ struct View {
     takeover: Takeover,
     countdown: Option<u32>,
     phase: Phase,
+    session_mode: SessionMode,
     expanded: bool,
     caller: String,
     summary: String,
@@ -65,11 +66,19 @@ struct View {
 }
 
 impl View {
+    fn visible_mode(&self) -> Option<SessionMode> {
+        match self.phase {
+            Phase::Request | Phase::Settling | Phase::Active => Some(self.session_mode),
+            Phase::Released | Phase::Stopped => None,
+        }
+    }
+
     fn same_request_layout(&self, next: &Self) -> bool {
         self.phase == Phase::Request
             && next.phase == Phase::Request
             && self.countdown.is_some() == next.countdown.is_some()
             && self.takeover == next.takeover
+            && self.session_mode == next.session_mode
             && self.caller == next.caller
             && self.summary == next.summary
     }
@@ -106,6 +115,7 @@ impl Ticket {
                 takeover: Takeover::default(),
                 countdown: (update.require_approval != Some(true)).then_some(COUNTDOWN_SECONDS),
                 phase: Phase::Request,
+                session_mode: update.session_mode,
                 caller: label(&update.caller_label, "AeroDesk", 48),
                 summary: label(&update.task_summary, "请求使用电脑", 80),
                 step: label(update.step_note.as_deref().unwrap_or(""), "", 64),
@@ -347,6 +357,7 @@ impl OverlayHost {
             return;
         }
         if let Some(old) = current.ticket.as_ref() {
+            next.view.session_mode = old.view.session_mode;
             next.view.expanded = old.view.expanded;
             next.auto_fold = old.auto_fold;
             if current.live.is_some() || next.view.countdown.is_some() {

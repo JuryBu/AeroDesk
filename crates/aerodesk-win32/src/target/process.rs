@@ -18,6 +18,11 @@ use windows::Win32::System::Threading::{
 pub(super) const FORBIDDEN: &str = "hard_forbidden:窗口进程受保护、已提权或无法核实身份";
 const HIGH_INTEGRITY_RID: u32 = 0x3000;
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetApplicationUserModelId(process: HANDLE, length: *mut u32, identifier: PWSTR) -> u32;
+}
+
 pub(super) struct Process {
     handle: OwnedHandle,
     pub(super) pid: u32,
@@ -124,5 +129,18 @@ impl Process {
 
     pub(super) fn alive(&self) -> bool {
         unsafe { WaitForSingleObject(raw(&self.handle), 0) == WAIT_TIMEOUT }
+    }
+
+    pub(super) fn application_id(&self) -> Option<String> {
+        let mut buffer = [0u16; 256];
+        let mut size = buffer.len() as u32;
+        let status = unsafe {
+            GetApplicationUserModelId(raw(&self.handle), &mut size, PWSTR(buffer.as_mut_ptr()))
+        };
+        if status != 0 || !self.alive() {
+            return None;
+        }
+        let units = buffer.get(..size as usize)?.strip_suffix(&[0])?;
+        String::from_utf16(units).ok().filter(|id| !id.is_empty())
     }
 }

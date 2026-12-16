@@ -6,6 +6,7 @@ fn ticket(epoch: u64) -> VisualBannerUpdate {
         caller_label: "试用助手".into(),
         task_summary: "浏览测试页面".into(),
         step_note: None,
+        session_mode: SessionMode::Normal,
         preauthorized: false,
         require_approval: None,
         expanded_panel: None,
@@ -30,6 +31,7 @@ fn explicit_regrant_overrides_preauthorization_and_stays_manual() {
     let host = OverlayHost::default();
     let mut request = ticket(8);
     request.preauthorized = true;
+    request.session_mode = SessionMode::Turbo;
     host.update(request.clone());
     request.require_approval = Some(true);
     host.update(request.clone());
@@ -38,6 +40,41 @@ fn explicit_regrant_overrides_preauthorization_and_stays_manual() {
     let actual = host.ticket(8).unwrap();
     assert!(actual.ask);
     assert_eq!(actual.view.countdown, None);
+    assert_eq!(actual.view.visible_mode(), Some(SessionMode::Turbo));
+}
+
+#[test]
+fn banner_mode_stays_with_its_session_through_refresh_and_rebind() {
+    let host = OverlayHost::default();
+    let mut requested = ticket(7);
+    requested.session_mode = SessionMode::Turbo;
+    host.update(requested.clone());
+    host.update(ticket(7));
+    let pending = host.ticket(7).unwrap();
+    assert!(pending.ask);
+    assert_eq!(pending.view.visible_mode(), Some(SessionMode::Turbo));
+    {
+        let mut current = host.current.lock().unwrap();
+        current.live = Some(Arc::new(|| panic!("不得丢失控制")));
+        current.ticket.as_mut().unwrap().view.phase = Phase::Active;
+    }
+    assert!(host.try_rebind(7, 8, || true));
+    let mut refresh = ticket(8);
+    refresh.step_note = Some("核对新步骤".into());
+    host.update(refresh);
+    let active = host.ticket(8).unwrap().view;
+    assert_eq!(active.visible_mode(), Some(SessionMode::Turbo));
+    assert_eq!(active.step, "核对新步骤");
+
+    host.finish_before(9, true);
+    host.update(requested.clone());
+    assert!(host.ticket(7).is_err());
+    assert!(host.ticket(8).is_err());
+    host.update(ticket(9));
+    host.update(requested);
+    let next = host.ticket(9).unwrap().view;
+    assert_eq!(next.phase, Phase::Request);
+    assert_eq!(next.visible_mode(), Some(SessionMode::Normal));
 }
 
 #[test]
@@ -276,12 +313,16 @@ fn only_a_live_explicit_release_can_report_a_normal_end() {
         (true, false, false, Phase::Stopped),
         (true, true, false, Phase::Released),
     ] {
+        let mut update = ticket(10);
+        update.session_mode = SessionMode::Turbo;
         let mut current = Current {
-            ticket: Some(Ticket::from_update(ticket(10), VisualOptions::default())),
+            ticket: Some(Ticket::from_update(update, VisualOptions::default())),
             releasing: release,
             live: if live { Some(Arc::new(|| {})) } else { None },
         };
-        assert_eq!(current.finish_before(11, interrupted).unwrap().phase, phase);
+        let returned = current.finish_before(11, interrupted).unwrap();
+        assert_eq!(returned.phase, phase);
+        assert_eq!(returned.visible_mode(), None);
         assert!(current.finish_before(11, false).is_none());
     }
 }
@@ -306,6 +347,9 @@ fn countdown_does_not_reposition_an_existing_request() {
     next.caller.push('甲');
     assert!(!first.same_request_layout(&next));
     next.caller = first.caller.clone();
+    next.session_mode = SessionMode::Turbo;
+    assert!(!first.same_request_layout(&next));
+    next.session_mode = first.session_mode;
     next.phase = Phase::Active;
     assert!(!first.same_request_layout(&next));
 }
@@ -332,16 +376,24 @@ fn render_real_layout_into_memory_without_a_desktop_window() {
     view.task_summary = "查看指定页面并整理截图".into();
     view.step_note = Some("核对窗口与本次截图".into());
     let mut view = Ticket::from_update(view, VisualOptions::default()).view;
-    for (name, phase, expanded) in [
-        ("request", Phase::Request, true),
-        ("ready", Phase::Settling, true),
-        ("active", Phase::Active, true),
-        ("compact", Phase::Active, false),
-        ("released", Phase::Released, false),
-        ("stopped", Phase::Stopped, false),
+    use SessionMode::{Normal, Turbo};
+    for (name, phase, expanded, session_mode) in [
+        ("request", Phase::Request, true, Normal),
+        ("ready", Phase::Settling, true, Normal),
+        ("active", Phase::Active, true, Normal),
+        ("compact", Phase::Active, false, Normal),
+        ("released", Phase::Released, false, Normal),
+        ("stopped", Phase::Stopped, false, Normal),
+        ("turbo-request", Phase::Request, true, Turbo),
+        ("turbo-ready", Phase::Settling, true, Turbo),
+        ("turbo-active", Phase::Active, true, Turbo),
+        ("turbo-compact", Phase::Active, false, Turbo),
+        ("turbo-released", Phase::Released, false, Turbo),
+        ("turbo-stopped", Phase::Stopped, false, Turbo),
     ] {
         view.phase = phase;
         view.expanded = expanded;
+        view.session_mode = session_mode;
         let layout = paint::Layout::new(&view, 144, 1920);
         let (width, height) = (layout.width, layout.height);
         let info = BITMAPINFO {
@@ -383,6 +435,11 @@ fn render_real_layout_into_memory_without_a_desktop_window() {
                 .filter(|pixel| pixel[1] < 160)
                 .count()
                 > 20,
+            "{name}"
+        );
+        assert_eq!(
+            pixels.chunks_exact(4).any(|pixel| pixel[..3] == [112, 58, 123]),
+            view.visible_mode() == Some(Turbo),
             "{name}"
         );
         if let Some(folder) = std::env::var_os("AERODESK_LAYOUT_PROOFS") {

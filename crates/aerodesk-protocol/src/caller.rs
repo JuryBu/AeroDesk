@@ -3,6 +3,28 @@ use serde::{Deserialize, Serialize};
 /// Maximum number of Unicode scalar values retained for a per-session display caller label.
 pub const MAX_SESSION_CALLER_LABEL_CHARS: usize = 28;
 
+/// Per-session execution mode selected when starting a new desktop control session.
+/// - `Normal` (default): stops before unauthorized irreversible critical steps for confirmation.
+/// - `Turbo`: skips ordinary critical-action confirmation ONLY under default unrestricted blacklist
+///   mode (no explicit host `--scope-file`/`--read-only`), while keeping ALL hard-forbidden safety
+///   boundaries, human takeover priority, and remote-control priority intact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionMode {
+    #[default]
+    Normal,
+    Turbo,
+}
+
+impl SessionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SessionMode::Normal => "normal",
+            SessionMode::Turbo => "turbo",
+        }
+    }
+}
+
 /// Sanitizes an optional model-provided conversation/task label for confirmation & status UI ONLY.
 /// Strips ASCII/Unicode control characters, zero-width marks, and bidirectional overrides, collapses
 /// whitespace, trims, and truncates to `MAX_SESSION_CALLER_LABEL_CHARS`.

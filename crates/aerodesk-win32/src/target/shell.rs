@@ -107,15 +107,15 @@ const GATE_COMMITTED: u8 = 2;
 /// Single-use revocable gate guaranteeing a timed-out or user-cancelled MTA worker thread
 /// can NEVER emit a late `Invoke()` call, and accurately reporting when `Invoke()` had already started.
 #[derive(Clone)]
-struct InvokeGate(Arc<AtomicU8>);
+pub(super) struct InvokeGate(Arc<AtomicU8>);
 
 impl InvokeGate {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self(Arc::new(AtomicU8::new(GATE_PENDING)))
     }
 
     /// Called by worker immediately before `inv.Invoke()`. Returns `true` iff execution is authorized.
-    fn try_commit(&self) -> bool {
+    pub(super) fn try_commit(&self) -> bool {
         self.0
             .compare_exchange(
                 GATE_PENDING,
@@ -128,7 +128,7 @@ impl InvokeGate {
 
     /// Called by caller on timeout or user takeover. Returns `true` iff cancelled BEFORE `Invoke()`,
     /// or `false` if worker had already committed to calling `Invoke()`.
-    fn cancel(&self) -> bool {
+    pub(super) fn cancel(&self) -> bool {
         self.0
             .compare_exchange(
                 GATE_PENDING,
@@ -139,7 +139,7 @@ impl InvokeGate {
             .is_ok()
     }
 
-    fn is_cancelled(&self) -> bool {
+    pub(super) fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::SeqCst) == GATE_CANCELLED
     }
 
@@ -886,12 +886,12 @@ fn discover_shell_containers() -> ShellContainers {
     containers
 }
 
-struct ComMtaGuard;
+pub(super) struct ComMtaGuard;
 impl ComMtaGuard {
-    fn enter() -> Result<Self, String> {
+    pub(super) fn enter() -> Result<Self, String> {
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
             .ok()
-            .map_err(|e| format!("初始化托盘 UIA MTA 失败：0x{:08x}", e.code().0 as u32))?;
+            .map_err(|e| format!("初始化系统应用查询线程失败：0x{:08x}", e.code().0 as u32))?;
         Ok(Self)
     }
 }

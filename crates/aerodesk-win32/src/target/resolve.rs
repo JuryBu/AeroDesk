@@ -21,6 +21,25 @@ const MAX_PATH_UNITS: usize = 32_768;
 
 mod app_paths;
 mod display;
+pub(super) mod packages;
+
+pub(super) enum LaunchTarget {
+    Native(Executable),
+    Packaged(packages::PackagedApp),
+}
+
+fn installed_packages(
+    allowed: &impl Fn() -> bool,
+) -> Result<Vec<packages::PackagedApp>, ResolveError> {
+    super::package_worker::run(std::time::Duration::from_secs(6), allowed, |live, _| {
+        Ok(packages::installed(&live))
+    })
+    .map_err(|error| ResolveError {
+        code: ErrorCode::InternalError,
+        message: error.message,
+        next: NextHint::FixRequest,
+    })?
+}
 
 pub(super) struct ResolveError {
     pub(super) code: ErrorCode,
@@ -463,7 +482,7 @@ pub(super) fn resolve(
     app: &str,
     document: Option<&str>,
     allowed: &impl Fn() -> bool,
-) -> Result<(Executable, Option<PathBuf>), ResolveError> {
+) -> Result<(LaunchTarget, Option<PathBuf>), ResolveError> {
     let spec = executable_spec(app)?;
     let name = match &spec {
         AppSpec::ExactExe(name) => name.as_str(),
@@ -483,9 +502,9 @@ pub(super) fn resolve(
         check_document_type(path)?;
     }
     let executable = match &spec {
-        AppSpec::Absolute(path) => checked_executable(path, name, with_document)?,
+        AppSpec::Absolute(path) => LaunchTarget::Native(checked_executable(path, name, with_document)?),
         AppSpec::ExactExe(exe) => match resolve_exact_exe(exe, with_document, allowed)? {
-            Some(found) => found,
+            Some(found) => LaunchTarget::Native(found),
             None => {
                 return Err(ResolveError::invalid(
                     "系统目录、本地 PATH、已注册应用与当前运行进程中均无法唯一解析这个 .exe 名称，请指定实际 .exe 的绝对路径",
@@ -493,11 +512,9 @@ pub(super) fn resolve(
             }
         },
         AppSpec::DisplayOrStem { raw, stem_exe } => {
-            if let Some(found) = resolve_exact_exe(stem_exe, with_document, allowed)? {
-                found
-            } else {
-                display::resolve_by_display_name(raw, with_document, allowed)?
-            }
+            let native = resolve_exact_exe(stem_exe, with_document, allowed)?;
+            let packages = installed_packages(allowed)?;
+            display::resolve_by_display_name(raw, with_document, allowed, &packages, native)?
         }
     };
     Ok((executable, document))
@@ -514,6 +531,55 @@ pub(super) fn same_image(path: &Path, executable: &Executable) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires the local installed app catalog, does not launch applications"]
+    fn live_app_catalog() {
+        let started = std::time::Instant::now();
+        let installed =
+            installed_packages(&|| true).unwrap_or_else(|error| panic!("{}", error.message));
+        let protected = installed
+            .iter()
+            .filter(|app| packages::blocked(app))
+            .count();
+        let known = installed
+            .iter()
+            .filter(|app| app.exe_name.is_some())
+            .count();
+        println!(
+            "entries={} exe_known={known} blocked={protected} elapsed_ms={}",
+            installed.len(),
+            started.elapsed().as_millis()
+        );
+        assert!(!installed.is_empty());
+        let total = installed.len();
+        let verified = super::super::package_worker::run(
+            std::time::Duration::from_secs(10),
+            &|| true,
+            move |live, _| {
+                Ok(installed
+                    .iter()
+                    .filter(|entry| packages::recheck(entry, live))
+                    .count())
+            },
+        )
+        .unwrap_or_else(|error| panic!("{}", error.message));
+        println!("rechecked={verified}");
+        assert_eq!(verified, total);
+        let probes = std::env::var("AERODESK_TEST_APP_LABELS").unwrap_or_default();
+        for query in probes.split(';').filter(|label| !label.is_empty()) {
+            let before = std::time::Instant::now();
+            let decision = match resolve(query, None, &|| true) {
+                Ok((LaunchTarget::Native(executable), _)) => format!("native:{}", executable.name),
+                Ok((LaunchTarget::Packaged(app), _)) => format!("packaged:{:?}", app.exe_name),
+                Err(error) => format!("failed:{:?}", error.code),
+            };
+            println!(
+                "app={query} match={decision} elapsed_ms={}",
+                before.elapsed().as_millis()
+            );
+        }
+    }
 
     #[test]
     fn accepts_only_single_app_names_and_local_executable_paths() {

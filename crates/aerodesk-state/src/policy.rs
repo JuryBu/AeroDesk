@@ -1,7 +1,7 @@
 use aerodesk_protocol::{
     is_hard_forbidden_hotkey, is_hard_forbidden_process_name, normalize_executable_name,
     AuthorizationScope, ConfirmationPrompt, CriticalActionIntent, ErrorCode, NextHint,
-    ResolvedActStep, StepTargetInfo, TargetContext,
+    ResolvedActStep, SessionMode, StepTargetInfo, TargetContext,
 };
 use chrono::{Duration, Utc};
 
@@ -118,6 +118,34 @@ impl MinimalPolicy {
         step: &ResolvedActStep,
         target_info: Option<&StepTargetInfo>,
     ) -> PolicyDecision {
+        self.evaluate_step_for_caller_in_mode(
+            operation_id,
+            step_num,
+            scope,
+            caller_host,
+            step,
+            target_info,
+            SessionMode::Normal,
+            false,
+        )
+    }
+
+    /// Evaluates a resolved step with explicit per-session mode and host-scope provenance.
+    /// `SessionMode::Turbo` skips ONLY ordinary critical-action confirmation when NO explicit host
+    /// scope was provided (`!has_explicit_scope`, default unrestricted blacklist mode). It NEVER
+    /// bypasses hard-forbidden targets/hotkeys, self-host write protection, or explicit host scopes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_step_for_caller_in_mode(
+        &self,
+        operation_id: &str,
+        step_num: usize,
+        scope: &AuthorizationScope,
+        caller_host: &str,
+        step: &ResolvedActStep,
+        target_info: Option<&StepTargetInfo>,
+        session_mode: SessionMode,
+        has_explicit_scope: bool,
+    ) -> PolicyDecision {
         if let deny @ PolicyDecision::Deny { .. } = self.evaluate_scope_write(scope) {
             return deny;
         }
@@ -175,16 +203,27 @@ impl MinimalPolicy {
             }
 
             if let Some(critical) = info.critical_action.as_ref() {
+                let turbo_skips_ordinary_confirmation = session_mode == SessionMode::Turbo
+                    && !has_explicit_scope
+                    && matches!(
+                        scope,
+                        AuthorizationScope::FullDesktopBlacklist {
+                            owner_preauthorized: true,
+                            allowed_critical_actions,
+                        } if allowed_critical_actions.is_empty()
+                    );
                 let app_basename = info
                     .context
                     .process_name
                     .as_deref()
                     .map(normalize_executable_name);
-                if scope.allows_critical_action(
-                    critical.kind,
-                    critical.recipient_or_target.as_deref(),
-                    app_basename.as_deref(),
-                ) {
+                if turbo_skips_ordinary_confirmation
+                    || scope.allows_critical_action(
+                        critical.kind,
+                        critical.recipient_or_target.as_deref(),
+                        app_basename.as_deref(),
+                    )
+                {
                     return PolicyDecision::Allow;
                 }
                 return self.build_confirmation_decision(operation_id, step_num, step, critical);
@@ -262,6 +301,7 @@ impl MinimalPolicy {
                 "antigravity" => Some("antigravity.exe"),
                 "codex" => Some("codex.exe"),
                 "claude" | "claude-code" | "cc" => Some("claude.exe"),
+                "windsurf" | "wsf" | "devin" => Some("windsurf.exe"),
                 _ => None,
             };
             if self_host_exe == Some(basename.as_str()) {
@@ -444,6 +484,26 @@ mod tests {
             policy.evaluate_write_for_caller(&scope, "codex", &agy_win),
             PolicyDecision::Allow
         );
+        // Windsurf / WSF / Devin self-host write protection
+        let wsf_win = TargetContext {
+            process_name: Some("Windsurf.exe".into()),
+            pid: Some(4322),
+            ..Default::default()
+        };
+        for host in ["windsurf", "wsf", "devin"] {
+            assert!(matches!(
+                policy.evaluate_write_for_caller(&scope, host, &wsf_win),
+                PolicyDecision::Deny {
+                    code: ErrorCode::HardForbidden,
+                    next: NextHint::HandoffToUser,
+                    ..
+                }
+            ));
+        }
+        assert_eq!(
+            policy.evaluate_write_for_caller(&scope, "antigravity", &wsf_win),
+            PolicyDecision::Allow
+        );
 
         // ReadOnly scope returns distinct ScopeDenied (not HardForbidden)
         let notepad = TargetContext {
@@ -577,6 +637,206 @@ mod tests {
             policy.evaluate_launch_for_caller(&AuthorizationScope::ReadOnly, "winter", "notepad.exe"),
             PolicyDecision::Deny {
                 code: ErrorCode::ScopeDenied,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn turbo_skips_ordinary_critical_confirmation_only_without_explicit_scope_and_keeps_hard_bans() {
+        use aerodesk_protocol::{CriticalActionKind, ElementRef, ResolvedTarget};
+
+        let policy = MinimalPolicy::new(vec![7777]);
+        let default_scope = AuthorizationScope::default();
+        let click_send = ResolvedActStep::Click {
+            target: ResolvedTarget::Element(ElementRef::parse("@s1:e_send").unwrap()),
+            button: aerodesk_protocol::MouseButton::Left,
+            count: 1,
+            prefer_control: true,
+            before: None,
+            expect: None,
+        };
+        let send_info = StepTargetInfo {
+            context: TargetContext {
+                process_name: Some("qq.exe".into()),
+                window_title: Some("好友聊天".into()),
+                ..Default::default()
+            },
+            critical_action: Some(CriticalActionIntent {
+                kind: CriticalActionKind::SendMessage,
+                recipient_or_target: Some("好友".into()),
+                action_label: "发送消息".into(),
+                summary: "晚安".into(),
+                binding_payload: Some("len=2".into()),
+            }),
+        };
+
+        // 1. Normal mode stops for confirmation
+        assert!(matches!(
+            policy.evaluate_step_for_caller_in_mode(
+                "op-n1",
+                1,
+                &default_scope,
+                "antigravity",
+                &click_send,
+                Some(&send_info),
+                SessionMode::Normal,
+                false,
+            ),
+            PolicyDecision::RequireConfirmation { .. }
+        ));
+
+        // 2. Turbo mode WITHOUT explicit host scope allows ordinary SendMessage
+        assert_eq!(
+            policy.evaluate_step_for_caller_in_mode(
+                "op-t1",
+                1,
+                &default_scope,
+                "antigravity",
+                &click_send,
+                Some(&send_info),
+                SessionMode::Turbo,
+                false,
+            ),
+            PolicyDecision::Allow
+        );
+
+        // 3. Explicit host scope (even an empty-grant FullDesktopBlacklist from --scope-file) MUST NOT be bypassed by Turbo
+        assert!(matches!(
+            policy.evaluate_step_for_caller_in_mode(
+                "op-t-explicit",
+                1,
+                &default_scope,
+                "antigravity",
+                &click_send,
+                Some(&send_info),
+                SessionMode::Turbo,
+                true,
+            ),
+            PolicyDecision::RequireConfirmation { .. }
+        ));
+
+        // 4. Restricted / ReadOnly scopes are NEVER bypassed by Turbo
+        let restricted = AuthorizationScope::Restricted {
+            allow_write: true,
+            owner_preauthorized: true,
+            allowed_apps: vec!["qq.exe".into()],
+            allowed_critical_actions: Vec::new(),
+        };
+        assert!(matches!(
+            policy.evaluate_step_for_caller_in_mode(
+                "op-t-rest",
+                1,
+                &restricted,
+                "antigravity",
+                &click_send,
+                Some(&send_info),
+                SessionMode::Turbo,
+                true,
+            ),
+            PolicyDecision::RequireConfirmation { .. }
+        ));
+        assert!(matches!(
+            policy.evaluate_step_for_caller_in_mode(
+                "op-t-ro",
+                1,
+                &AuthorizationScope::ReadOnly,
+                "antigravity",
+                &click_send,
+                Some(&send_info),
+                SessionMode::Turbo,
+                true,
+            ),
+            PolicyDecision::Deny {
+                code: ErrorCode::ScopeDenied,
+                ..
+            }
+        ));
+
+        // 5. ALL hard-forbidden boundaries stay strictly enforced in Turbo mode
+        let hard_cases = [
+            StepTargetInfo {
+                context: TargetContext {
+                    process_name: Some("chrome.exe".into()),
+                    is_live_payment_action: true,
+                    ..Default::default()
+                },
+                critical_action: None,
+            },
+            StepTargetInfo {
+                context: TargetContext {
+                    process_name: Some("KeePassXC.exe".into()),
+                    ..Default::default()
+                },
+                critical_action: None,
+            },
+            StepTargetInfo {
+                context: TargetContext {
+                    process_name: Some("mmc.exe".into()),
+                    is_elevated: true,
+                    ..Default::default()
+                },
+                critical_action: None,
+            },
+            StepTargetInfo {
+                context: TargetContext {
+                    process_name: Some("antigravity.exe".into()),
+                    pid: Some(1234),
+                    ..Default::default()
+                },
+                critical_action: None,
+            },
+            StepTargetInfo {
+                context: TargetContext {
+                    process_name: Some("custom.exe".into()),
+                    pid: Some(7777),
+                    ..Default::default()
+                },
+                critical_action: None,
+            },
+        ];
+        for (i, hard_info) in hard_cases.iter().enumerate() {
+            assert!(
+                matches!(
+                    policy.evaluate_step_for_caller_in_mode(
+                        &format!("op-hard-{i}"),
+                        1,
+                        &default_scope,
+                        "antigravity",
+                        &click_send,
+                        Some(hard_info),
+                        SessionMode::Turbo,
+                        false,
+                    ),
+                    PolicyDecision::Deny {
+                        code: ErrorCode::HardForbidden,
+                        next: NextHint::HandoffToUser,
+                        ..
+                    }
+                ),
+                "hard ban case #{i} must stay HardForbidden in Turbo mode"
+            );
+        }
+
+        let forbidden_hotkey = ResolvedActStep::Hotkey {
+            keys: vec!["Ctrl".into(), "Alt".into(), "Shift".into(), "Esc".into()],
+            target: None,
+            before: None,
+            expect: None,
+        };
+        assert!(matches!(
+            policy.evaluate_step_for_caller_in_mode(
+                "op-hard-hk",
+                1,
+                &default_scope,
+                "antigravity",
+                &forbidden_hotkey,
+                None,
+                SessionMode::Turbo,
+                false,
+            ),
+            PolicyDecision::Deny {
+                code: ErrorCode::HardForbidden,
                 ..
             }
         ));

@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use aerodesk_protocol::{CallerCard, ErrorCode, NextHint, PublicOwnerSummary};
+use aerodesk_protocol::{CallerCard, ErrorCode, NextHint, PublicOwnerSummary, SessionMode};
 use chrono::Utc;
 
 /// Handle representing an acquired machine-wide active desktop control mutex (`Global\AeroDesk.ActiveControl.v1`).
@@ -134,6 +134,11 @@ struct ActiveOwnership {
     /// Optional per-session UI display note (e.g. conversation title); never replaces CallerCard or scope,
     /// and is strictly cleared on disconnect, connection switch, takeover, stop, release, or owner change.
     request_caller_note: Option<String>,
+    /// Effective per-session mode locked once when a live session starts (`Normal` by default).
+    /// Strictly cleared back to `Normal` on disconnect, connection switch, takeover, explicit pause,
+    /// failed soft-rebind, remote hold, release, or stop — NEVER upgraded mid-session.
+    session_mode: SessionMode,
+    mode_locked: bool,
     since_utc: String,
     _global_lock: Box<dyn GlobalMutexHandle>,
 }
@@ -320,6 +325,8 @@ impl SessionManager {
             current.live_approved = false;
             current.approved_connection_id = None;
             current.rebound_soft_pause = false;
+            current.session_mode = SessionMode::Normal;
+            current.mode_locked = true;
         }
         if bump_for_cleanup {
             Some(self.bump_epoch())
@@ -376,6 +383,8 @@ impl SessionManager {
             current.approved_connection_id = None;
             current.rebound_soft_pause = false;
             current.in_flight_write_op = None;
+            current.session_mode = SessionMode::Normal;
+            current.mode_locked = true;
         }
         Some(new_epoch)
     }
@@ -520,6 +529,8 @@ impl SessionManager {
                         current.approved_connection_id = None;
                         current.rebound_soft_pause = false;
                         current.request_caller_note = None;
+                        current.session_mode = SessionMode::Normal;
+                        current.mode_locked = false;
                     }
                     current.connection_stale = false;
                     // When recovering from a live-disconnect `StaleOwner` or a different bridge connection,
@@ -557,6 +568,8 @@ impl SessionManager {
             active_connection_id: connection_id,
             in_flight_write_op: None,
             request_caller_note: None,
+            session_mode: SessionMode::Normal,
+            mode_locked: false,
             since_utc: Utc::now().to_rfc3339(),
             _global_lock: lock,
         });
@@ -623,6 +636,8 @@ impl SessionManager {
             current.rebound_soft_pause = false;
             current.in_flight_write_op = None;
             current.request_caller_note = None;
+            current.session_mode = SessionMode::Normal;
+            current.mode_locked = false;
         }
         new_epoch
     }
@@ -638,6 +653,8 @@ impl SessionManager {
             current.rebound_soft_pause = false;
             current.in_flight_write_op = None;
             current.request_caller_note = None;
+            current.session_mode = SessionMode::Normal;
+            current.mode_locked = false;
         }
     }
 
@@ -671,6 +688,8 @@ impl SessionManager {
             current.rebound_soft_pause = false;
             current.in_flight_write_op = None;
             current.request_caller_note = None;
+            current.session_mode = SessionMode::Normal;
+            current.mode_locked = false;
         } else {
             self.ownership = None;
         }
@@ -726,6 +745,55 @@ impl SessionManager {
         }
     }
 
+    /// Locks the per-session execution mode once when a live session starts.
+    /// - Strictly requires matching active owner, non-stale connection, and matching `active_connection_id`.
+    /// - Any explicit host scope (`has_explicit_scope == true`, including `--read-only` or `--scope-file`
+    ///   with even an empty-grant `FullDesktopBlacklist`) ALWAYS forces `SessionMode::Normal`.
+    /// - Once locked for this live session, subsequent requests CANNOT silently upgrade `Normal` to `Turbo`.
+    pub fn lock_session_mode(
+        &mut self,
+        caller: &CallerCard,
+        connection_id: Option<u64>,
+        requested: Option<SessionMode>,
+        has_explicit_scope: bool,
+    ) {
+        let Some(current) = self.ownership.as_mut() else {
+            return;
+        };
+        if current.caller.identity_key() != caller.identity_key()
+            || current.control_state != SessionState::Active
+            || current.connection_stale
+            || current.active_connection_id != connection_id
+        {
+            return;
+        }
+        if !current.mode_locked {
+            current.session_mode = if has_explicit_scope {
+                SessionMode::Normal
+            } else {
+                requested.unwrap_or(SessionMode::Normal)
+            };
+            current.mode_locked = true;
+        }
+    }
+
+    /// Returns the effective session mode for policy evaluation and visual banner display.
+    /// Any explicit host scope ALWAYS forces `SessionMode::Normal` (never showing fake Turbo UI).
+    pub fn effective_session_mode(
+        &self,
+        caller: &CallerCard,
+        has_explicit_scope: bool,
+    ) -> SessionMode {
+        if has_explicit_scope {
+            return SessionMode::Normal;
+        }
+        self.ownership
+            .as_ref()
+            .filter(|o| o.caller.identity_key() == caller.identity_key() && !o.connection_stale)
+            .map(|o| o.session_mode)
+            .unwrap_or(SessionMode::Normal)
+    }
+
     /// Pauses current session (owner only).
     pub fn pause(&mut self, caller: &CallerCard) -> Result<u64, OwnershipError> {
         self.verify_owner(caller)?;
@@ -740,6 +808,8 @@ impl SessionManager {
             current.approved_connection_id = None;
             current.rebound_soft_pause = false;
             current.in_flight_write_op = None;
+            current.session_mode = SessionMode::Normal;
+            current.mode_locked = true;
         }
         Ok(new_epoch)
     }
@@ -817,6 +887,8 @@ impl SessionManager {
                     current.live_approved = false;
                     current.approved_connection_id = None;
                     current.rebound_soft_pause = false;
+                    current.session_mode = SessionMode::Normal;
+                    current.mode_locked = false;
                 }
                 Ok(ResumeOutcome::StandardResume(new_epoch))
             }
@@ -876,6 +948,8 @@ impl SessionManager {
                     current.approved_connection_id = None;
                     current.rebound_soft_pause = false;
                     current.connection_stale = false;
+                    current.session_mode = SessionMode::Normal;
+                    current.mode_locked = true;
                 }
                 Ok(ResumeOutcome::StandardResume(new_epoch))
             }

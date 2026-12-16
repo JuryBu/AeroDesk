@@ -112,6 +112,8 @@ pub struct VisualBannerUpdate {
     pub caller_label: String,
     pub task_summary: String,
     pub step_note: Option<String>,
+    /// Effective per-session mode (`Normal` or `Turbo`), forced to `Normal` under any explicit host scope.
+    pub session_mode: crate::SessionMode,
     /// Derived strictly by trusted host/daemon config (never trusted from model arguments).
     pub preauthorized: bool,
     /// Optional per-session preference for pre-start approval prompt (`None` = daemon default).
@@ -489,6 +491,19 @@ pub trait DesktopBackend: Send + Sync {
             owner: None,
             post_observe: None,
         }
+    }
+
+    /// Launches or reuses an application window with the trusted `caller_host` identifier
+    /// (NEVER display name) so OS backends can re-check Restricted scope and self-host write
+    /// protection against the final resolved executable/UWP package after alias resolution.
+    fn launch_app_for_caller(
+        &self,
+        req: &LaunchAppRequest,
+        control_epoch: u64,
+        disconnect: &DisconnectSignal,
+        _caller_host: &str,
+    ) -> LaunchAppResult {
+        self.launch_app(req, control_epoch, disconnect)
     }
 
     /// Checks whether a target is currently hard-forbidden before writing (legacy convenience hook).

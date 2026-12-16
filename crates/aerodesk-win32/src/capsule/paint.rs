@@ -1,4 +1,4 @@
-use super::{Button, Phase, View};
+use super::{Button, Phase, SessionMode, View};
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -17,6 +17,7 @@ pub(super) struct Layout {
     pub(super) radius: i32,
     phase: Phase,
     scale: Scale,
+    mode: Option<ModeHeader>,
     dot: RECT,
     title: RECT,
     caller: Option<RECT>,
@@ -52,6 +53,80 @@ struct Action {
 const BUTTON_HEIGHT: i32 = 32;
 const BUTTON_LABEL_PADDING: i32 = 6;
 const RETURN_TEXT: &str = "电脑已交还给你";
+const TURBO_DETAIL: &str = "本次授权内，发送、上传、永久删除和提交不再询问。付款和提权仍需本人操作。";
+
+struct ModeHeader {
+    session_mode: SessionMode,
+    badge: RECT,
+    label: (RECT, Vec<String>),
+    detail: Option<(RECT, Vec<String>)>,
+}
+
+impl ModeHeader {
+    fn new(
+        session_mode: SessionMode,
+        explain: bool,
+        scale: Scale,
+        left: i32,
+        right: i32,
+        next_y: &mut i32,
+    ) -> Self {
+        let (label, preferred_width) = match session_mode {
+            SessionMode::Normal => ("普通模式", 80),
+            SessionMode::Turbo => ("Turbo 自由模式", 154),
+        };
+        let badge_width = scale.px(preferred_width).min(right - left);
+        let padding = scale.px(8).min(badge_width / 8);
+        let lines = measure_lines(label, scale, badge_width - 2 * padding, true);
+        let line_height = scale.px(22);
+        let badge = take_row(
+            left,
+            left + badge_width,
+            next_y,
+            line_height * lines.len() as i32,
+        );
+        let label = (
+            rect(
+                badge.left + padding,
+                badge.top,
+                badge.right - padding,
+                badge.bottom,
+            ),
+            lines,
+        );
+        let detail = (session_mode == SessionMode::Turbo && explain).then(|| {
+            let lines = measure_lines(TURBO_DETAIL, scale, right - left, false);
+            let bounds = take_row(left, right, next_y, line_height * lines.len() as i32);
+            (bounds, lines)
+        });
+        *next_y += scale.px(4);
+        Self {
+            session_mode,
+            badge,
+            label,
+            detail,
+        }
+    }
+
+    fn paint(&self, painter: &Painter, scale: Scale) -> Result<(), String> {
+        let fill = match self.session_mode {
+            SessionMode::Normal => rgb(246, 237, 242),
+            SessionMode::Turbo => rgb(123, 58, 112),
+        };
+        painter.fill(self.badge, scale.px(10), fill)?;
+        painter.lines(
+            self.label.0,
+            &self.label.1,
+            scale.px(22),
+            TextStyle::Mode(self.session_mode),
+        )?;
+        if let Some((bounds, lines)) = &self.detail {
+            painter.lines(*bounds, lines, scale.px(22), TextStyle::Body)?;
+        }
+        Ok(())
+    }
+}
+
 fn takeover_hint(view: &View, split: bool) -> (String, &'static str) {
     let action = if view.takeover.any_input {
         "晃动鼠标".to_owned()
@@ -92,8 +167,6 @@ impl Layout {
         let top = scale.px(8);
         let title_height = scale.px(24);
         let line_height = scale.px(22);
-        let dot_top = top + (title_height - dot_size) / 2;
-        let dot = rect(side, dot_top, side + dot_size, dot_top + dot_size);
 
         let button_sizes = [
             (
@@ -115,6 +188,19 @@ impl Layout {
         };
 
         let mut next_y = top;
+        let mode = view.visible_mode().map(|session_mode| {
+            ModeHeader::new(
+                session_mode,
+                view.phase == Phase::Request || expanded_active,
+                scale,
+                side,
+                right,
+                &mut next_y,
+            )
+        });
+        let body_top = next_y;
+        let dot_top = body_top + (title_height - dot_size) / 2;
+        let dot = rect(side, dot_top, side + dot_size, dot_top + dot_size);
         let header = take_row(left, text_right, &mut next_y, title_height);
         let status_width = scale.px(match view.phase {
             Phase::Request if view.countdown.is_some() => 146,
@@ -150,7 +236,7 @@ impl Layout {
         let mut caller_lines = Vec::new();
         let caller = caller.map(|mut bounds| {
             let name = preview(&view.caller, "调用者未提供");
-            caller_lines = measure_caller(&name, scale, rect_width(bounds));
+            caller_lines = measure_lines(&name, scale, rect_width(bounds), false);
             let added = caller_lines.len().saturating_sub(1) as i32 * line_height;
             bounds.bottom += added;
             next_y += added;
@@ -181,7 +267,7 @@ impl Layout {
         let buttons = if view.phase == Phase::Request && right - side >= scale.px(44) {
             let button_left = if beside { right - buttons_width } else { side };
             let button_top = if beside {
-                (next_y + top - scale.px(BUTTON_HEIGHT)) / 2
+                (next_y + body_top - scale.px(BUTTON_HEIGHT)) / 2
             } else {
                 next_y + scale.px(6)
             };
@@ -207,6 +293,7 @@ impl Layout {
             radius: scale.px(18).min(width / 2).min(height / 2),
             phase: view.phase,
             scale,
+            mode,
             dot,
             title,
             caller,
@@ -219,7 +306,7 @@ impl Layout {
         }
     }
 
-    pub(super) fn request_points(&self) -> Option<[(i32, i32); 6]> {
+    pub(super) fn request_points(&self) -> Option<impl Iterator<Item = ((i32, i32), &'static str)>> {
         let center = |bounds: RECT| {
             (
                 (bounds.left + bounds.right) / 2,
@@ -227,14 +314,24 @@ impl Layout {
             )
         };
         let [start, decline, toggle] = self.buttons?;
-        Some([
-            center(self.title),
-            center(self.hint?),
-            center(start.bounds),
-            center(decline.bounds),
-            center(toggle.bounds),
-            center(self.caller?),
-        ])
+        let mode = self.mode.as_ref()?;
+        Some(
+            [
+                (center(self.title), "title_covered"),
+                (center(self.hint?), "hint_covered"),
+                (center(start.bounds), "start_covered"),
+                (center(decline.bounds), "decline_covered"),
+                (center(toggle.bounds), "toggle_covered"),
+                (center(self.caller?), "caller_covered"),
+                (center(mode.badge), "mode_covered"),
+            ]
+            .into_iter()
+            .chain(
+                mode.detail
+                    .as_ref()
+                    .map(|(bounds, _)| (center(*bounds), "mode_detail_covered")),
+            ),
+        )
     }
 
     pub(super) fn hit(&self, client_x: i32, client_y: i32) -> Option<Button> {
@@ -247,6 +344,7 @@ impl Layout {
 
     pub(super) fn draw(&self, dc: HDC, view: &View) -> Result<(), String> {
         if self.phase != view.phase
+            || self.mode.as_ref().map(|mode| mode.session_mode) != view.visible_mode()
             || (self.phase == Phase::Active && self.step.is_some() != view.expanded)
         {
             return Err("胶囊状态已变化，需要重新布局".into());
@@ -321,6 +419,9 @@ impl Layout {
         let rim = self.scale.px(1);
         painter.fill(panel, 0, colors.edge)?;
         painter.fill(inset(panel, rim), (self.radius - rim).max(0), colors.face)?;
+        if let Some(mode) = &self.mode {
+            mode.paint(painter, self.scale)?;
+        }
         painter.fill(self.dot, rect_width(self.dot) / 2, colors.halo)?;
         let center = inset(self.dot, (rect_width(self.dot) / 4).max(1));
         painter.fill(center, rect_width(center) / 2, colors.dot)?;
@@ -337,14 +438,13 @@ impl Layout {
                 TextStyle::Title,
             )?;
         }
-        if let Some(mut bounds) = self.caller {
-            let line_height = self.scale.px(22);
-            bounds.bottom -= line_height * self.caller_lines.len().saturating_sub(1) as i32;
-            for line in &self.caller_lines {
-                painter.text(bounds, line, TextStyle::Body)?;
-                bounds.top += line_height;
-                bounds.bottom += line_height;
-            }
+        if let Some(bounds) = self.caller {
+            painter.lines(
+                bounds,
+                &self.caller_lines,
+                self.scale.px(22),
+                TextStyle::Body,
+            )?;
         }
         if let Some(bounds) = self.summary {
             let text = format!("摘要 · {}", preview(&view.summary, "未提供"));
@@ -505,11 +605,16 @@ fn wrap_caller(mut name: &str, fits: impl Fn(&str) -> bool) -> Vec<String> {
     lines
 }
 
-fn measure_caller(name: &str, scale: Scale, width: i32) -> Vec<String> {
+fn measure_lines(text: &str, scale: Scale, width: i32, bold: bool) -> Vec<String> {
     let dc = MemoryDc(unsafe { CreateCompatibleDC(None) });
-    let font = make_font(scale.px(14), FW_NORMAL.0 as i32).ok();
+    let (size, weight) = if bold {
+        (15, FW_SEMIBOLD)
+    } else {
+        (14, FW_NORMAL)
+    };
+    let font = make_font(scale.px(size), weight.0 as i32).ok();
     let selected = font.as_ref().and_then(|font| Selected::new(dc.0, font).ok());
-    wrap_caller(name, |candidate| {
+    wrap_caller(text, |candidate| {
         if selected.is_some() {
             let mut wide: Vec<u16> = candidate.encode_utf16().collect();
             let mut bounds = RECT::default();
@@ -593,6 +698,7 @@ enum TextStyle {
     Title,
     Body,
     Hint,
+    Mode(SessionMode),
     Primary,
     Secondary,
 }
@@ -646,6 +752,8 @@ impl Painter {
             TextStyle::Title => (&self.title, INK, DT_LEFT),
             TextStyle::Body => (&self.body, SOFT_INK, DT_LEFT),
             TextStyle::Hint => (&self.body, ACCENT_INK, DT_LEFT),
+            TextStyle::Mode(SessionMode::Normal) => (&self.title, SOFT_INK, DT_CENTER),
+            TextStyle::Mode(SessionMode::Turbo) => (&self.title, FACE, DT_CENTER),
             TextStyle::Primary => (&self.title, rgb(86, 36, 54), DT_CENTER),
             TextStyle::Secondary => (&self.body, INK, DT_CENTER),
         };
@@ -660,6 +768,22 @@ impl Painter {
             unsafe { DrawTextW(self.dc, &mut wide, &mut bounds, flags) } != 0,
             "DrawTextW",
         )
+    }
+
+    fn lines(
+        &self,
+        mut bounds: RECT,
+        lines: &[String],
+        line_height: i32,
+        style: TextStyle,
+    ) -> Result<(), String> {
+        bounds.bottom -= line_height * lines.len().saturating_sub(1) as i32;
+        for line in lines {
+            self.text(bounds, line, style)?;
+            bounds.top += line_height;
+            bounds.bottom += line_height;
+        }
+        Ok(())
     }
 
     fn button(&self, action: Action, scale: Scale, view: &View) -> Result<(), String> {
@@ -854,6 +978,7 @@ mod tests {
             takeover: crate::Takeover::default(),
             countdown: Some(super::super::COUNTDOWN_SECONDS),
             phase,
+            session_mode: SessionMode::Normal,
             expanded,
             caller: "调用者 & 审核任务".into(),
             summary: "查看当前说明".into(),
@@ -897,7 +1022,9 @@ mod tests {
         assert_eq!(wrap_caller("甲乙丙丁戊", |part| part.chars().count() <= 2), ["甲乙", "丙丁", "戊"]);
         assert_eq!(wrap_caller("甲乙", |_| false), ["甲", "乙"]);
         current.caller = "示例助手".into();
-        assert_eq!(Layout::new(&current, 144, 1920).height, 60);
+        let short = Layout::new(&current, 144, 1920);
+        assert_eq!(short.caller_lines, ["示例助手"]);
+        assert!(short.height < compact.height);
     }
 
     #[test]
@@ -915,24 +1042,89 @@ mod tests {
     }
 
     #[test]
-    fn visibility_probes_match_the_three_real_buttons_and_three_text_areas() {
+    fn visibility_probes_match_buttons_and_mode_text_areas() {
         for (dpi, width) in [(96, 2560), (144, 2560), (192, 800), (144, 480)] {
-            let layout = Layout::new(&view(Phase::Request, true), dpi, width);
-            let points = layout.request_points().unwrap();
-            assert_eq!(
-                points.map(|(left, top)| layout.hit(left, top)),
-                [
+            let mut request = view(Phase::Request, true);
+            for session_mode in [SessionMode::Normal, SessionMode::Turbo] {
+                request.session_mode = session_mode;
+                let layout = Layout::new(&request, dpi, width);
+                let mut expected = vec![
                     None,
                     None,
                     Some(Button::Start),
                     Some(Button::Decline),
                     Some(Button::Toggle),
                     None,
-                ]
-            );
+                    None,
+                ];
+                if session_mode == SessionMode::Turbo {
+                    expected.push(None);
+                }
+                assert!(layout
+                    .request_points()
+                    .unwrap()
+                    .map(|((left, top), _)| layout.hit(left, top))
+                    .eq(expected));
+            }
             assert!(Layout::new(&view(Phase::Active, true), dpi, width)
                 .request_points()
                 .is_none());
+        }
+    }
+
+    #[test]
+    fn mode_header_stays_above_caller_hotkey_and_controls_without_clipping() {
+        for (dpi, width) in [(96, 240), (144, 480), (192, 800), (144, 1920)] {
+            for (phase, expanded) in [
+                (Phase::Request, false),
+                (Phase::Settling, true),
+                (Phase::Active, true),
+                (Phase::Active, false),
+                (Phase::Released, false),
+                (Phase::Stopped, false),
+            ] {
+                for session_mode in [SessionMode::Normal, SessionMode::Turbo] {
+                    let mut current = view(phase, expanded);
+                    current.caller = format!("Desktop Assistant · {}尾", "甲".repeat(27));
+                    current.session_mode = session_mode;
+                    let layout = Layout::new(&current, dpi, width);
+                    let Some(header) = layout.mode.as_ref() else {
+                        assert!(matches!(phase, Phase::Released | Phase::Stopped));
+                        continue;
+                    };
+                    assert_eq!(header.session_mode, session_mode);
+                    assert_eq!(
+                        header.label.1.concat().replace(' ', ""),
+                        match session_mode {
+                            SessionMode::Normal => "普通模式",
+                            SessionMode::Turbo => "Turbo自由模式",
+                        }
+                    );
+                    assert!(layout.caller_lines.last().unwrap().ends_with('尾'));
+                    let explain = session_mode == SessionMode::Turbo
+                        && (phase == Phase::Request || (phase == Phase::Active && expanded));
+                    assert_eq!(header.detail.is_some(), explain);
+                    let bottom = if let Some((bounds, lines)) = &header.detail {
+                        assert_eq!(lines.concat(), TURBO_DETAIL);
+                        assert!(bounds.top >= header.badge.bottom);
+                        assert!(bounds.right <= layout.width);
+                        if width == 240 {
+                            assert!(lines.len() > 1);
+                        }
+                        bounds.bottom
+                    } else {
+                        header.badge.bottom
+                    };
+                    assert!(layout.title.top >= bottom);
+                    assert!(layout.caller.unwrap().top >= bottom);
+                    assert!(layout.hint.is_none_or(|hint| hint.top >= bottom));
+                    assert!(layout
+                        .buttons
+                        .into_iter()
+                        .flatten()
+                        .all(|button| button.bounds.top >= bottom));
+                }
+            }
         }
     }
 
@@ -1028,6 +1220,12 @@ mod tests {
                     let rows = [
                         Some(layout.title),
                         Some(layout.dot),
+                        layout.mode.as_ref().map(|mode| mode.badge),
+                        layout.mode.as_ref().map(|mode| mode.label.0),
+                        layout
+                            .mode
+                            .as_ref()
+                            .and_then(|mode| mode.detail.as_ref().map(|detail| detail.0)),
                         layout.caller,
                         layout.summary,
                         layout.step,

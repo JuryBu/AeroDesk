@@ -368,6 +368,7 @@ fn run(receiver: mpsc::Receiver<Command>, wake: &OwnedHandle) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::SessionMode;
     use super::*;
 
     fn view(phase: Phase) -> View {
@@ -375,6 +376,7 @@ mod tests {
             takeover: crate::Takeover::default(),
             countdown: Some(super::super::COUNTDOWN_SECONDS),
             phase,
+            session_mode: SessionMode::Normal,
             expanded: true,
             caller: "测试".into(),
             summary: String::new(),
@@ -483,19 +485,28 @@ mod tests {
     #[test]
     fn current_task_folds_without_ending_and_return_notice_expires() {
         let now = Instant::now();
-        let mut active = Panel::finished(view(Phase::Active), now);
+        let mut turbo = view(Phase::Active);
+        turbo.session_mode = SessionMode::Turbo;
+        let mut active = Panel::finished(turbo.clone(), now);
         active.deadline = Some(now + FOLD_AFTER);
         active.auto_fold = true;
         assert!(active
             .advance(now + FOLD_AFTER, native::Interaction::default())
             .unwrap());
         assert!(!active.view.expanded);
+        assert_eq!(active.view.visible_mode(), Some(SessionMode::Turbo));
         assert!(active.timeout(now + FOLD_AFTER).is_none());
         let mut state = Some(active);
-        handle(&mut state, Command::Refresh(view(Phase::Active), true));
+        handle(&mut state, Command::Refresh(turbo.clone(), true));
         assert!(!state.as_ref().unwrap().view.expanded);
-        handle(&mut state, Command::Finish(Some(view(Phase::Stopped))));
+        assert_eq!(
+            state.as_ref().unwrap().view.visible_mode(),
+            Some(SessionMode::Turbo)
+        );
+        turbo.phase = Phase::Stopped;
+        handle(&mut state, Command::Finish(Some(turbo)));
         let ended = state.as_mut().unwrap();
+        assert_eq!(ended.view.visible_mode(), None);
         let until = ended.deadline.unwrap();
         assert!(ended
             .advance(
@@ -506,5 +517,13 @@ mod tests {
         assert!(!ended
             .advance(until, native::Interaction::default())
             .unwrap());
+        handle(
+            &mut state,
+            Command::Show(Panel::finished(view(Phase::Request), now)),
+        );
+        assert_eq!(
+            state.as_ref().unwrap().view.visible_mode(),
+            Some(SessionMode::Normal)
+        );
     }
 }

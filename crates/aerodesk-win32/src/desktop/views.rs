@@ -156,6 +156,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
         request: &LaunchAppRequest,
         epoch: u64,
         disconnect: &DisconnectSignal,
+        caller_host: &str,
     ) -> LaunchAppResult {
         let failed = |code, reason: &str| LaunchAppResult {
             ok: false,
@@ -190,7 +191,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
         work.snapshot = None;
         work.last_picture_window = None;
         self.pictures.forget_window();
-        let mut result = target::launch(request, epoch, allowed);
+        let mut result = target::launch(request, epoch, allowed, caller_host);
         if !allowed() {
             result.ok = false;
             result.window = None;
