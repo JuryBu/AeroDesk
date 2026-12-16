@@ -38,6 +38,25 @@ pub(super) fn is_browser_process(process_name: &str) -> bool {
         .any(|candidate| base.eq_ignore_ascii_case(candidate))
 }
 
+fn mark_address_bar(snapshot: &mut Snapshot, summary: &UiElementSummary) {
+    if summary.role != "Edit"
+        || !summary.editable
+        || summary.enabled == Some(false)
+        || summary.aria_role.as_deref() == Some("searchbox")
+        || !matches!(
+            summary.name.trim().to_ascii_lowercase().as_str(),
+            "地址和搜索栏" | "地址栏" | "搜索或输入网址"
+                | "address and search bar" | "address bar" | "search or enter web address"
+        )
+    {
+        return;
+    }
+    if let Some(entry) = snapshot.entries.get_mut(&summary.element_ref.element_id) {
+        entry.address_bar = true;
+        entry.anchor_name = Some(BSTR::from(summary.name.as_str()));
+    }
+}
+
 pub(super) fn is_interactive_aria_role(role: &str) -> bool {
     matches!(
         role,
@@ -506,6 +525,11 @@ impl NativeUia {
                 .as_ref()
                 .is_some_and(|focused| self.same_element(&addr, focused).unwrap_or(false))
             {
+                if let Some(candidate) = candidates.iter().find(|item| item.summary.focused) {
+                    if candidate.source == WebSource::AddressBar {
+                        mark_address_bar(snapshot, &candidate.summary);
+                    }
+                }
                 continue;
             }
             let edit_style = match self.check_protection(&addr, &snapshot.window, false) {
@@ -522,6 +546,7 @@ impl NativeUia {
                     if summary.value_preview.is_none() {
                         summary.value_preview = addr_preview;
                     }
+                    mark_address_bar(snapshot, &summary);
                     candidates.push(WebCandidate {
                         summary,
                         source: WebSource::AddressBar,
