@@ -1,4 +1,6 @@
-use super::{native, Button, Lost, Phase, Ready, Response, View, FOLD_AFTER, RETURN_FOR, SETTLE};
+use super::{
+    native, Approval, Button, Lost, Phase, Ready, Response, View, FOLD_AFTER, RETURN_FOR, SETTLE,
+};
 use crate::identity::{owned, raw};
 use std::os::windows::io::OwnedHandle;
 use std::sync::{mpsc, Arc, OnceLock};
@@ -82,6 +84,7 @@ impl Surface {
             auto_fold,
             toggled: false,
             quiet: None,
+            automatic_at: None,
         };
         self.0
             .get()
@@ -111,6 +114,7 @@ struct Panel {
     auto_fold: bool,
     toggled: bool,
     quiet: Option<(u32, Instant)>,
+    automatic_at: Option<Instant>,
 }
 
 impl Panel {
@@ -123,6 +127,7 @@ impl Panel {
             auto_fold: false,
             toggled: false,
             quiet: None,
+            automatic_at: None,
         }
     }
 
@@ -144,13 +149,13 @@ impl Panel {
         }
     }
 
-    fn ready(&mut self, stamp: Option<u32>) -> Result<(), String> {
+    fn ready(&mut self, approval: Option<Approval>) -> Result<(), String> {
         if let Some(reply) = self.reply.take() {
             reply
                 .send(Ok(Ready {
                     expanded: self.view.expanded,
                     toggled: self.toggled,
-                    stamp,
+                    approval,
                 }))
                 .map_err(|_| "本次屏幕请求已失效")?;
         }
@@ -158,6 +163,12 @@ impl Panel {
     }
 
     fn after_paint(&mut self, now: Instant) -> Result<(), String> {
+        if self.view.phase == Phase::Request && self.automatic_at.is_none() {
+            self.automatic_at = self
+                .view
+                .countdown
+                .map(|seconds| now + Duration::from_secs(u64::from(seconds)));
+        }
         if self.view.phase == Phase::Active && self.reply.is_some() {
             self.ready(None)?;
             self.deadline = (self.auto_fold && self.view.expanded).then_some(now + FOLD_AFTER);
@@ -181,6 +192,21 @@ impl Panel {
         }
     }
 
+    fn approval_on_release(
+        &mut self,
+        now: Instant,
+        read: impl FnOnce() -> Result<u32, String>,
+        held: impl FnOnce() -> bool,
+    ) -> Result<Option<Approval>, String> {
+        if !self.view.takeover.any_input {
+            return Ok(Some(Approval::ClickReleased));
+        }
+        let stamp = read()?;
+        Ok(self
+            .quiet_enough(now, stamp, held())
+            .then_some(Approval::Quiet(stamp)))
+    }
+
     fn timeout(&self, now: Instant) -> Option<Duration> {
         let remaining = self
             .deadline
@@ -191,6 +217,31 @@ impl Panel {
             }
             _ => remaining,
         }
+    }
+
+    fn countdown_due(&mut self, now: Instant, input: native::Interaction) -> bool {
+        let Some(end) = self.automatic_at else {
+            return false;
+        };
+        if self.view.phase != Phase::Request {
+            return false;
+        }
+        let remaining = end.saturating_duration_since(now);
+        self.view.countdown = Some(remaining.as_millis().div_ceil(1000).max(1) as u32);
+        now >= end && !input.closed && !input.pressing && input.button.is_none()
+    }
+
+    fn accept_timeout(&mut self, visible: bool) -> Result<(), String> {
+        if !visible || self.view.countdown.is_none() || self.view.phase != Phase::Request {
+            return Err("user_control:开始请求未能保持在最上层，未接管电脑".into());
+        }
+        let stamp = self
+            .view
+            .takeover
+            .any_input
+            .then(crate::input::last_input_stamp)
+            .transpose()?;
+        self.ready(Some(Approval::Countdown(stamp)))
     }
 
     fn advance(&mut self, now: Instant, input: native::Interaction) -> Result<bool, String> {
@@ -208,16 +259,19 @@ impl Panel {
             return Err("user_control:屏幕提示已关闭".into());
         }
         if matches!(self.view.phase, Phase::Request | Phase::Settling) {
-            if native::escape_down() {
+            if self.view.takeover.any_input && native::escape_down() {
                 return Err("user_control:已取消开跑请求".into());
             }
             if let Some(button) = input.button {
                 self.pressed(button)?;
             }
             if self.view.phase == Phase::Settling {
-                let stamp = crate::input::last_input_stamp()?;
-                if self.quiet_enough(now, stamp, native::input_held()) {
-                    self.ready(Some(stamp))?;
+                if let Some(approval) = self.approval_on_release(
+                    now,
+                    crate::input::last_input_stamp,
+                    native::input_held,
+                )? {
+                    self.ready(Some(approval))?;
                     return Ok(false);
                 }
             }
@@ -281,6 +335,10 @@ fn run(receiver: mpsc::Receiver<Command>, wake: &OwnedHandle) {
             if !live.advance(Instant::now(), input)? {
                 return Ok(false);
             }
+            if live.countdown_due(Instant::now(), input) && !window.request_input_pending() {
+                live.accept_timeout(window.confirm_request_visible())?;
+                return Ok(false);
+            }
             if matches!(live.view.phase, Phase::Released | Phase::Stopped)
                 && !crate::input::input_settled()
             {
@@ -311,6 +369,8 @@ mod tests {
 
     fn view(phase: Phase) -> View {
         View {
+            takeover: crate::Takeover::default(),
+            countdown: Some(super::super::COUNTDOWN_SECONDS),
             phase,
             expanded: true,
             caller: "测试".into(),
@@ -320,9 +380,80 @@ mod tests {
     }
 
     #[test]
-    fn rejection_is_immediate_and_pressed_start_requires_a_full_quiet_period() {
+    fn countdown_only_runs_after_paint_and_a_visible_prompt_can_default_to_start() {
         let now = Instant::now();
         let mut panel = Panel::finished(view(Phase::Request), now);
+        let (sender, receiver) = mpsc::sync_channel(1);
+        panel.reply = Some(sender);
+        let input = native::Interaction::default();
+        assert!(!panel.countdown_due(now + Duration::from_secs(90), input));
+        panel.after_paint(now).unwrap();
+        let end = now + Duration::from_secs(15);
+        assert!(!panel.countdown_due(end - Duration::from_millis(1), input));
+        assert_eq!(panel.view.countdown, Some(1));
+        assert!(panel.countdown_due(end, input));
+        assert!(panel.accept_timeout(false).is_err());
+        assert!(receiver.try_recv().is_err());
+        panel.accept_timeout(true).unwrap();
+        assert_eq!(
+            receiver.try_recv().unwrap().unwrap().approval,
+            Some(Approval::Countdown(None))
+        );
+        assert!(!Approval::Countdown(None).explicit());
+    }
+
+    #[test]
+    fn decline_close_and_press_win_the_last_tick_and_recovery_never_defaults() {
+        let now = Instant::now();
+        let mut panel = Panel::finished(view(Phase::Request), now);
+        panel.deadline = Some(now + Duration::from_secs(23));
+        panel.after_paint(now).unwrap();
+        let end = now + Duration::from_secs(15);
+        let decline = native::Interaction {
+            button: Some(Button::Decline),
+            ..Default::default()
+        };
+        let close = native::Interaction {
+            closed: true,
+            ..Default::default()
+        };
+        let hold = native::Interaction {
+            pressing: true,
+            ..Default::default()
+        };
+        for input in [decline, close, hold] {
+            assert!(!panel.countdown_due(end, input));
+        }
+        assert!(panel.advance(end, decline).is_err());
+        assert!(panel.advance(end, close).is_err());
+        let mut recovery = Panel::finished(view(Phase::Request), now);
+        recovery.view.countdown = None;
+        recovery.after_paint(now).unwrap();
+        assert!(!recovery.countdown_due(end, native::Interaction::default()));
+        assert!(recovery.accept_timeout(true).is_err());
+    }
+
+    #[test]
+    fn hotkey_start_on_button_up_ignores_other_keys_and_movement() {
+        let now = Instant::now();
+        let mut panel = Panel::finished(view(Phase::Request), now);
+        panel.pressed(Button::Start).unwrap();
+        let approval = panel
+            .approval_on_release(
+                now,
+                || panic!("不应读取时间戳"),
+                || panic!("不应检查其他按键"),
+            )
+            .unwrap();
+        assert_eq!(approval, Some(Approval::ClickReleased));
+        assert_eq!(approval.unwrap().stamp(), None);
+    }
+
+    #[test]
+    fn any_input_start_requires_a_full_quiet_period() {
+        let now = Instant::now();
+        let mut panel = Panel::finished(view(Phase::Request), now);
+        panel.view.takeover = crate::Takeover::parse("any_input", "").unwrap();
         assert!(panel
             .pressed(Button::Decline)
             .unwrap_err()
@@ -335,7 +466,12 @@ mod tests {
         assert!(!panel.quiet_enough(now, 10, false));
         assert!(!panel.quiet_enough(now + SETTLE, 11, false));
         assert!(!panel.quiet_enough(now + SETTLE * 2 - Duration::from_millis(1), 11, false));
-        assert!(panel.quiet_enough(now + SETTLE * 2, 11, false));
+        assert_eq!(
+            panel
+                .approval_on_release(now + SETTLE * 2, || Ok(11), || false)
+                .unwrap(),
+            Some(Approval::Quiet(11))
+        );
     }
 
     #[test]

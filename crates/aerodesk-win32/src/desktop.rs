@@ -72,7 +72,7 @@ pub struct WindowsDesktop<Reader> {
     work: Mutex<Work<Reader>>,
     active: Mutex<Option<Active>>,
     light: AtomicU8,
-    hotkey: String,
+    takeover: Result<input::Takeover, String>,
     snapshots: AtomicU64,
     pictures: Pictures,
 }
@@ -187,9 +187,26 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
     }
 
     pub fn with_visuals(reader: Reader, hotkey: String, options: VisualOptions) -> Self {
+        Self::configured(reader, input::Takeover::parse("hotkey", &hotkey), options)
+    }
+
+    pub fn with_takeover(
+        reader: Reader,
+        takeover: input::Takeover,
+        options: VisualOptions,
+    ) -> Self {
+        Self::configured(reader, Ok(takeover), options)
+    }
+
+    fn configured(
+        reader: Reader,
+        takeover: Result<input::Takeover, String>,
+        options: VisualOptions,
+    ) -> Self {
         Self {
             control: OnceLock::new(),
-            overlay: OverlayHost::new(options),
+            overlay: OverlayHost::new(options)
+                .with_takeover(takeover.as_ref().copied().unwrap_or_default()),
             work: Mutex::new(Work {
                 reader,
                 snapshot: None,
@@ -198,7 +215,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
             }),
             active: Mutex::new(None),
             light: AtomicU8::new(0),
-            hotkey,
+            takeover,
             snapshots: AtomicU64::new(RandomState::new().hash_one(std::process::id())),
             pictures: Pictures::default(),
         }
@@ -235,6 +252,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
     }
 
     fn activate(&self, epoch: u64) -> Result<(Arc<AtomicBool>, Arc<Handoff>), String> {
+        let takeover = self.takeover.clone()?;
         let control = self.control.get().ok_or("桌面控制未连接")?;
         let _opening = self.overlay.reserve()?;
         if !self.current(epoch) {
@@ -253,15 +271,17 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
             }
             active.take();
         }
-        let approved = self
-            .overlay
-            .approve(epoch, || self.current(epoch))
-            .inspect_err(|_| {
-                (control.retire)(epoch);
-            })?;
-        if !self.current(epoch) {
-            return Err("本次开跑许可已撤回".into());
-        }
+        let approve = |cancel: &AtomicBool| {
+            self.overlay
+                .approve(epoch, || {
+                    self.current(epoch) && !cancel.load(Ordering::Acquire)
+                })
+                .inspect_err(|_| {
+                    if !cancel.load(Ordering::Acquire) {
+                        (control.retire)(epoch);
+                    }
+                })
+        };
         let state = match self.light.load(Ordering::Acquire) {
             1 => GlowVisualState::ActiveMonochrome,
             2 => GlowVisualState::ActiveFlowing,
@@ -271,7 +291,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
                 return Err("屏幕提示未启用，本次不接管".into());
             }
         };
-        let session = match Active::start(control, epoch, &self.hotkey, state, approved) {
+        let (session, confirmed) = match Active::start(control, epoch, takeover, state, approve) {
             Ok(session) => session,
             Err(reason) => {
                 if !reason.starts_with("user_control:") {
@@ -301,7 +321,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
         }
         let signals = (session.cancel.clone(), session.handoff.clone());
         *active = Some(session);
-        self.overlay.confirm_started(epoch, approved);
+        self.overlay.confirm_started(epoch, confirmed);
         Ok(signals)
     }
 }
@@ -333,6 +353,21 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
         epoch: u64,
         disconnect: &DisconnectSignal,
     ) -> LaunchAppResult {
+        if !input::yield_before_action() {
+            return LaunchAppResult {
+                ok: false,
+                phase: aerodesk_protocol::ActionPhase::Failed,
+                effect: aerodesk_protocol::ActionEffect::None,
+                code: Some(ErrorCode::StaleRef),
+                message: Some("手动输入中，未启动或切换窗口".into()),
+                next: Some(NextHint::Reobserve),
+                control_epoch: Some(epoch),
+                window: None,
+                reused: false,
+                skill_hints: Vec::new(),
+                owner: None,
+            };
+        }
         self.launch_verified(request, epoch, disconnect)
     }
 
@@ -360,6 +395,11 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
     }
 
     fn execute_step(&self, step: &Step, epoch: u64, disconnect: &DisconnectSignal) -> ResultStep {
+        if !input::yield_before_action() {
+            return ResultStep::FailedNoEffect {
+                reason: "手动输入中，未执行动作，请重新观察目标".into(),
+            };
+        }
         self.perform(step, epoch, disconnect)
     }
 

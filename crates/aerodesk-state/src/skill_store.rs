@@ -136,11 +136,11 @@ impl SkillStore {
                 counter_examples: vec!["登录".into(), "设置".into(), "支付".into()],
                 required_scope: SkillScopeTag::DraftOnly,
                 requests_permission_expansion: false,
-                summary_hint: "先用 desktop_observe(view=\"image\", copy_to_clipboard=true) 或 desktop_zoom(copy_to_clipboard=true) 复制裁片，切入目标会话聚焦输入框按 Ctrl+V 待缩略图预览就绪，再优先点击界面发送按钮发出（发送快捷键依配置可为 Enter 或 Ctrl+Enter，不盲按）。".into(),
+                summary_hint: "先用 desktop_observe(view=\"image\", copy_to_clipboard=true) 或 desktop_zoom(copy_to_clipboard=true) 复制裁片，切入目标会话聚焦输入框按 Ctrl+V 待缩略图预览就绪；关闭预览后若输入框失焦，点回原对话输入框，重核标题和待发图后再优先点击界面发送按钮发出（发送快捷键依配置可为 Enter 或 Ctrl+Enter，不盲按）。".into(),
                 steps: vec![
                     "对已核实的目标画面调用 desktop_observe(view=\"image\", copy_to_clipboard=true) 或 desktop_zoom(copy_to_clipboard=true)".into(),
                     "切至目标会话并核清收件人标题，聚焦输入框发送 Ctrl+V".into(),
-                    "观察确认图片缩略图进入待发区后，优先点击发送按钮并读回发送气泡".into(),
+                    "观察确认图片缩略图进入待发区；关闭预览后若输入框失焦，点回原对话输入框重核标题和待发图，再优先点击发送按钮并读回发送气泡".into(),
                 ],
                 checkpoints: vec![
                     "copied_to_clipboard=true 且粘贴后可见待发预览图，发送后界面出现新消息气泡".into(),
@@ -164,6 +164,61 @@ impl SkillStore {
                 },
             );
         }
+
+        let address_bar_seed_id = "web.address_bar_set_value";
+        if !self.records.contains_key(address_bar_seed_id) {
+            let seed = DesktopSkill {
+                skill_id: address_bar_seed_id.into(),
+                version: 1,
+                status: SkillStatus::Active,
+                title: "浏览器地址栏整段写入防自动补全".into(),
+                match_apps: vec![
+                    "chrome.exe".into(),
+                    "msedge.exe".into(),
+                    "brave.exe".into(),
+                    "vivaldi.exe".into(),
+                    "opera.exe".into(),
+                    "chromium.exe".into(),
+                ],
+                match_title_keywords: Vec::new(),
+                applicable_scope: "在具备可写地址栏（支持 set_value）的浏览器窗口输入网址导航"
+                    .into(),
+                counter_examples: vec![
+                    "谁在使用 chrome".into(),
+                    "who's using chrome".into(),
+                    "支付".into(),
+                    "付款".into(),
+                ],
+                required_scope: SkillScopeTag::DraftOnly,
+                requests_permission_expansion: false,
+                summary_hint: "地址栏会自动补全，整段写网址优先 set_value + value_equals，核实际网址后再回车；有站点入口可直点。".into(),
+                steps: vec![
+                    "若页面已有明确站点快捷入口，优先直接点击进入".into(),
+                    "需向浏览器地址栏写网址时，优先对地址栏控件执行 set_value 并配 value_equals 核对整段网址，避免逐字输入触发历史补全高亮".into(),
+                    "确认地址栏实际网址无补全偏差后再按回车导航".into(),
+                ],
+                checkpoints: vec![
+                    "set_value 后地址栏读回值与目标网址完全一致，无多余历史补全后缀".into(),
+                ],
+                failure_fallback: "若地址栏不支持 set_value 或读回与目标不符，先停手观察实际内容再调整，不盲按回车".into(),
+                winter_binding: None,
+                source_event_id: Some("builtin_feature_guide_unverified".into()),
+                stats: SkillStats {
+                    success_count: 0,
+                    failure_count: 0,
+                    consecutive_failures: 0,
+                    last_verified_at_utc: None,
+                    last_failure_note: None,
+                },
+            };
+            self.records.insert(
+                address_bar_seed_id.into(),
+                SkillRecord {
+                    current: seed,
+                    history: Vec::new(),
+                },
+            );
+        }
     }
 
     /// Proactively recalls up to `limit` compact `SkillHint` items for the live window `(app, title)`.
@@ -174,6 +229,19 @@ impl SkillStore {
         app: &str,
         title: &str,
         scope: &AuthorizationScope,
+        limit: usize,
+    ) -> Vec<SkillHint> {
+        self.recall_hints_for_context(app, title, scope, false, limit)
+    }
+
+    /// Context-aware proactive hint recall. Skills gated on verified editable browser address bars
+    /// (such as `web.address_bar_set_value`) are surfaced ONLY when `has_editable_address_bar` is true.
+    pub fn recall_hints_for_context(
+        &self,
+        app: &str,
+        title: &str,
+        scope: &AuthorizationScope,
+        has_editable_address_bar: bool,
         limit: usize,
     ) -> Vec<SkillHint> {
         if limit == 0 {
@@ -197,6 +265,9 @@ impl SkillStore {
         for rec in self.records.values() {
             let skill = &rec.current;
             if skill.status != SkillStatus::Active {
+                continue;
+            }
+            if skill.skill_id == "web.address_bar_set_value" && !has_editable_address_bar {
                 continue;
             }
             if !skill.required_scope.compatible_with(scope) {
@@ -467,6 +538,33 @@ mod tests {
 
         let catlink_ro = store.recall_hints("CatLink.exe", "猫猫连线 · CatLink", &ro, 3);
         assert!(catlink_ro.is_empty());
+
+        // Browser address-bar set_value hint requires both verified editable address bar and writable scope
+        let addr_ok = store.recall_hints_for_context(
+            "chrome.exe",
+            "新标签页 - Google Chrome",
+            &full,
+            true,
+            3,
+        );
+        assert_eq!(addr_ok.len(), 1);
+        assert_eq!(addr_ok[0].skill_id, "web.address_bar_set_value");
+        assert!(addr_ok[0].summary_hint.contains("set_value"));
+        assert!(addr_ok[0].summary_hint.contains("value_equals"));
+
+        // Without editable address bar, in ReadOnly, on profile picker, or on non-browser -> NOT surfaced
+        assert!(store
+            .recall_hints_for_context("chrome.exe", "新标签页 - Google Chrome", &full, false, 3)
+            .is_empty());
+        assert!(store
+            .recall_hints_for_context("chrome.exe", "新标签页 - Google Chrome", &ro, true, 3)
+            .is_empty());
+        assert!(store
+            .recall_hints_for_context("chrome.exe", "谁在使用 Chrome?", &full, true, 3)
+            .is_empty());
+        assert!(store
+            .recall_hints_for_context("notepad.exe", "无标题 - 记事本", &full, true, 3)
+            .is_empty());
     }
 
     #[test]

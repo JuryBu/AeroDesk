@@ -14,6 +14,18 @@ fn ticket(epoch: u64) -> VisualBannerUpdate {
 }
 
 #[test]
+fn banner_updates_preserve_the_hosts_actual_key_for_the_whole_session() {
+    let key = Takeover::parse("hotkey", "Ctrl+Alt+P").unwrap();
+    let host = OverlayHost::default().with_takeover(key);
+    host.update(ticket(2));
+    assert_eq!(host.ticket(2).unwrap().view.takeover, key);
+    let mut refresh = ticket(2);
+    refresh.step_note = Some("继续核对".into());
+    host.update(refresh);
+    assert_eq!(host.ticket(2).unwrap().view.takeover.label(), "Ctrl+Alt+P");
+}
+
+#[test]
 fn start_policy_is_evaluated_once_per_existing_session() {
     let mut request = ticket(3);
     let options = VisualOptions::default();
@@ -59,13 +71,14 @@ fn physical_handoff_survives_dead_bridge_until_a_fresh_start_is_confirmed() {
     active.store(7, Ordering::Release);
     offered(7);
     assert!(host.ticket(7).unwrap().ask);
-    host.confirm_started(7, None);
+    assert_eq!(host.ticket(7).unwrap().view.countdown, None);
+    host.confirm_started(7, false);
     assert!(host.ticket(7).unwrap().ask);
     host.finish_before(8, true);
     active.store(9, Ordering::Release);
     offered(9);
     assert!(host.ticket(9).unwrap().ask);
-    host.confirm_started(9, Some(0));
+    host.confirm_started(9, true);
     signal(5);
     assert!(!host.ticket(9).unwrap().ask);
     host.mark_release(9);
@@ -85,13 +98,13 @@ fn late_start_confirmation_cannot_consume_a_new_takeover() {
     let signal = host.takeover_signal(active.clone(), |_| {});
     host.update(ticket(12));
     signal(12);
-    host.confirm_started(12, Some(8));
+    host.confirm_started(12, true);
     host.finish_before(13, true);
     active.store(14, Ordering::Release);
     host.update(ticket(14));
     assert!(host.ticket(14).unwrap().ask);
     signal(14);
-    host.confirm_started(13, Some(23));
+    host.confirm_started(13, true);
     host.finish_before(15, true);
     host.update(ticket(16));
     assert!(host.ticket(16).unwrap().ask);
@@ -104,7 +117,7 @@ fn cancellation_and_late_response_never_start_a_new_control_session() {
         .send(Ok(Ready {
             expanded: true,
             toggled: false,
-            stamp: Some(2),
+            approval: Some(Approval::Quiet(2)),
         }))
         .unwrap();
     let called = std::cell::Cell::new(false);
@@ -122,7 +135,7 @@ fn cancellation_and_late_response_never_start_a_new_control_session() {
         .send(Ok(Ready {
             expanded: true,
             toggled: false,
-            stamp: None
+            approval: None
         }))
         .is_err());
     let host = OverlayHost::default();

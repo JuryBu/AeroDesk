@@ -260,6 +260,13 @@ impl NativeUia {
         self.verify_target(snapshot, entry, false, false)
             .map_err(after_write)?;
         if let Some(reason) = expected.mismatch(&actual) {
+            if matches!(action, Action::SetValue(_)) && actual.value.as_deref() != expected.equals {
+                return Ok(Evidence {
+                    check: Some("uia_value_pending".into()),
+                    matched: Some(false),
+                    ..Evidence::default()
+                });
+            }
             return Err(after_write(reason));
         }
         if invocation {
@@ -309,9 +316,9 @@ fn read_selected_or_toggled(element: &IUIAutomationElement) -> Result<bool, Stri
                         .map_err(|error| ui_error("读回控件的勾选状态", error))?;
                     Ok(toggle_state_is_selected(state))
                 }
-                Err(toggle_error) if missing_pattern(&toggle_error) => {
-                    Err(unsupported("控件不支持 SelectionItemPattern 或 TogglePattern"))
-                }
+                Err(toggle_error) if missing_pattern(&toggle_error) => Err(unsupported(
+                    "控件不支持 SelectionItemPattern 或 TogglePattern",
+                )),
                 Err(toggle_error) => Err(ui_error("TogglePattern", toggle_error)),
             }
         }

@@ -1,6 +1,7 @@
+use crate::capsule::Approval;
 use crate::capture::{clipboard::ClipboardImage, Capture};
 use crate::glow::Glow;
-use crate::input::{InputGuard, StopCause};
+use crate::input::{InputGuard, StopCause, Takeover};
 use aerodesk_protocol::{GlowVisualState, ImagePayload};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
@@ -66,28 +67,52 @@ pub(crate) struct Active {
     _guard: InputGuard,
 }
 
+fn arm_and_approve<Guard>(
+    takeover: Takeover,
+    arm: impl FnOnce(Option<u32>) -> Result<Guard, String>,
+    approve: impl FnOnce() -> Result<Option<Approval>, String>,
+) -> Result<(Guard, bool), String> {
+    if takeover.any_input {
+        let approval = approve()?;
+        let guard = arm(approval.and_then(Approval::stamp))?;
+        Ok((guard, approval.is_some_and(Approval::explicit)))
+    } else {
+        let guard = arm(None)?;
+        let approval = approve()?;
+        Ok((guard, approval.is_some_and(Approval::explicit)))
+    }
+}
+
 impl Active {
     pub fn start(
         control: &Control,
         epoch: u64,
-        hotkey: &str,
+        takeover: Takeover,
         state: GlowVisualState,
-        approved_stamp: Option<u32>,
-    ) -> Result<Self, String> {
+        approve: impl FnOnce(&AtomicBool) -> Result<Option<Approval>, String>,
+    ) -> Result<(Self, bool), String> {
         let cancel = Arc::new(AtomicBool::new(false));
         let handoff = Arc::new(Handoff::default());
         let notice = handoff.clone();
         let signal = control.signal.clone();
         let fault_epoch = control.fault_epoch.clone();
-        let guard = InputGuard::start(cancel.clone(), hotkey, approved_stamp, move |cause| {
+        let notify = move |cause: StopCause| {
             if cause.is_takeover() {
                 signal(epoch);
             } else {
                 fault_epoch.fetch_max(epoch, Ordering::Release);
             }
             notice.notify(cause);
-        })
+        };
+        let (mut guard, confirmed) = arm_and_approve(
+            takeover,
+            |stamp| InputGuard::start(cancel.clone(), takeover, stamp, notify),
+            || approve(&cancel),
+        )
         .map_err(|error| handoff.diagnostic("启动监视").unwrap_or(error))?;
+        guard
+            .watch_after_approval()
+            .map_err(|error| handoff.diagnostic("等待确认").unwrap_or(error))?;
         if let Some(reason) = handoff.diagnostic("启动监视") {
             return Err(reason);
         }
@@ -140,15 +165,18 @@ impl Active {
                 }
             })
             .map_err(|err| err.to_string())?;
-        Ok(Self {
-            epoch,
-            cancel,
-            handoff,
-            ended,
-            watcher: Some(watcher),
-            glow,
-            _guard: guard,
-        })
+        Ok((
+            Self {
+                epoch,
+                cancel,
+                handoff,
+                ended,
+                watcher: Some(watcher),
+                glow,
+                _guard: guard,
+            },
+            confirmed,
+        ))
     }
 
     pub fn panel_fault(&self, control: &Control) -> Arc<dyn Fn() + Send + Sync> {
@@ -176,6 +204,38 @@ impl Active {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hotkey_registration_must_succeed_before_the_start_button_is_available() {
+        let result = arm_and_approve::<()>(
+            Takeover::default(),
+            |_| Err("注册冲突".into()),
+            || panic!("没有接管键时不能展示开始按钮"),
+        );
+        assert_eq!(result.unwrap_err(), "注册冲突");
+        let armed = AtomicBool::new(false);
+        let (_, confirmed) = arm_and_approve(
+            Takeover::default(),
+            |stamp| {
+                assert_eq!(stamp, None);
+                armed.store(true, Ordering::Release);
+                Ok(())
+            },
+            || {
+                assert!(armed.load(Ordering::Acquire));
+                Ok(Some(Approval::ClickReleased))
+            },
+        )
+        .unwrap();
+        assert!(confirmed);
+        let (stamp, confirmed) =
+            arm_and_approve(Takeover::parse("any_input", "").unwrap(), Ok, || {
+                Ok(Some(Approval::Quiet(17)))
+            })
+            .unwrap();
+        assert!(confirmed);
+        assert_eq!(stamp, Some(17));
+    }
 
     #[test]
     fn stop_reason_survives_teardown_and_does_not_blame_user_for_io_errors() {

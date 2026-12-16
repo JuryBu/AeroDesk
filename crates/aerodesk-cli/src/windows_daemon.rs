@@ -11,8 +11,8 @@ use aerodesk_state::{
 };
 use aerodesk_uia::{Inspection, Worker};
 use aerodesk_win32::{
-    enable_physical_pixels, session_id, Accessibility, DesktopMutex, PipeListener, VisualOptions,
-    WindowsDesktop,
+    enable_physical_pixels, session_id, Accessibility, DesktopMutex, PipeListener, Takeover,
+    VisualOptions, WindowsDesktop,
 };
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -103,6 +103,10 @@ fn visuals(glow: &str, panel: &str, confirm: &str) -> Result<(bool, VisualOption
 }
 
 pub fn daemon(paths: &DataPaths) -> Result<(), String> {
+    let takeover = Takeover::parse(
+        &std::env::var("AERODESK_TAKEOVER").unwrap_or_else(|_| "hotkey".into()),
+        &std::env::var("AERODESK_HOTKEY").unwrap_or_else(|_| DEFAULT_EMERGENCY_HOTKEY.into()),
+    )?;
     let (dynamic_glow_enabled, options) = visuals(
         &std::env::var("AERODESK_GLOW").unwrap_or_else(|_| "pink".into()),
         &std::env::var("AERODESK_PANEL").unwrap_or_else(|_| "auto".into()),
@@ -119,13 +123,11 @@ pub fn daemon(paths: &DataPaths) -> Result<(), String> {
     let listener = PipeListener::bind().map_err(|err| err.to_string())?;
     let session_id = session_id().map_err(|err| err.to_string())?;
     std::fs::create_dir_all(&paths.root).map_err(|err| err.to_string())?;
-    let hotkey =
-        std::env::var("AERODESK_HOTKEY").unwrap_or_else(|_| DEFAULT_EMERGENCY_HOTKEY.into());
     let worker = Worker::new();
     let interrupt = worker.interrupt_handle();
-    let backend = Arc::new(WindowsDesktop::with_visuals(
+    let backend = Arc::new(WindowsDesktop::with_takeover(
         Reader(worker),
-        hotkey,
+        takeover,
         options,
     ));
     let ledger = OperationLedger::load_or_new(&paths.ledger_file);

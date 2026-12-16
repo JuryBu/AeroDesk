@@ -453,6 +453,15 @@ pub(crate) fn launch(
         );
     }
     let mut command = Command::new(&executable.path);
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("AERODESK_")
+        {
+            command.env_remove(key);
+        }
+    }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())

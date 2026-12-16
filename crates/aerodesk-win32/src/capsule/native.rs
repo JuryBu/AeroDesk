@@ -1,14 +1,14 @@
 use super::{paint::Layout, Button, Phase, View};
 use std::cell::{Cell, RefCell};
 use std::mem::size_of;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::{w, Error, PCWSTR};
 use windows::Win32::Foundation::{
-    COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WAIT_FAILED, WPARAM,
+    COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WAIT_FAILED, WPARAM,
 };
-use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::Graphics::Dwm::{DwmFlush, DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateRoundRectRgn, DeleteObject, EndPaint, GetMonitorInfoW, MonitorFromPoint,
+    BeginPaint, CreateRoundRectRgn, DeleteObject, EndPaint, GetMonitorInfoW, MonitorFromWindow,
     RedrawWindow, SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT, RDW_INVALIDATE,
     RDW_NOERASE, RDW_UPDATENOW,
 };
@@ -19,11 +19,12 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowDisplayAffinity,
-    GetWindowLongPtrW, IsWindowVisible, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW,
-    RegisterClassW, SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos,
-    UnregisterClassW, GWL_EXSTYLE, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA,
-    MA_NOACTIVATE, MSG, MWMO_INPUTAVAILABLE, PM_REMOVE, QS_ALLINPUT, SWP_NOACTIVATE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
+    GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible,
+    LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, RegisterClassW,
+    SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos, UnregisterClassW,
+    WindowFromPoint, GWL_EXSTYLE, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA,
+    MA_NOACTIVATE, MSG, MWMO_INPUTAVAILABLE, PM_NOREMOVE, PM_REMOVE, QS_ALLINPUT, SWP_NOACTIVATE,
     SWP_NOOWNERZORDER, SWP_SHOWWINDOW, WDA_EXCLUDEFROMCAPTURE, WM_CANCELMODE, WM_CLOSE,
     WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
     WM_NCHITTEST, WM_PAINT, WM_QUIT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
@@ -33,6 +34,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const CLASS: PCWSTR = w!("AeroDesk.SessionPanel");
 
 thread_local! {
+    static PAINTED: Cell<bool> = const { Cell::new(false) };
+    static CLICKS: Cell<(u32, u32, Option<Button>)> = const { Cell::new((0, 0, None)) };
     static CONTENT: RefCell<Option<(View, Layout)>> = const { RefCell::new(None) };
     static PRESSED: Cell<Option<Button>> = const { Cell::new(None) };
     static CLICK: Cell<Option<Button>> = const { Cell::new(None) };
@@ -44,6 +47,7 @@ thread_local! {
 #[derive(Default, Clone, Copy)]
 pub(super) struct Interaction {
     pub(super) closed: bool,
+    pub(super) pressing: bool,
     pub(super) button: Option<Button>,
     pub(super) relayout: bool,
 }
@@ -111,7 +115,9 @@ unsafe extern "system" fn panel_proc(
                     })
                 })
             });
-            if !matches!(drawn, Ok(true)) {
+            if matches!(drawn, Ok(true)) {
+                PAINTED.set(true);
+            } else {
                 FAILED.set(true);
             }
             let _ = EndPaint(hwnd, &paint);
@@ -125,12 +131,17 @@ unsafe extern "system" fn panel_proc(
             HTTRANSPARENT as isize
         }),
         WM_LBUTTONDOWN => {
+            let (downs, ups, matched) = CLICKS.get();
+            CLICKS.set((downs.saturating_add(1), ups, matched));
             PRESSED.set(hit(lparam));
             LRESULT(0)
         }
         WM_LBUTTONUP => {
             let button = PRESSED.take();
+            let (downs, ups, matched) = CLICKS.get();
+            CLICKS.set((downs, ups.saturating_add(1), matched));
             if button.is_some() && button == hit(lparam) {
+                CLICKS.set((downs, ups.saturating_add(1), button));
                 CLICK.set(button);
             }
             LRESULT(0)
@@ -155,10 +166,19 @@ struct Pane {
     hwnd: HWND,
     instance: HINSTANCE,
     accepts_click: bool,
+    shown: Cell<Option<Instant>>,
+    next_check: Cell<Option<Instant>>,
+    traced: bool,
 }
 
 impl Drop for Pane {
     fn drop(&mut self) {
+        if self.traced && self.accepts_click {
+            let (downs, ups, matched) = CLICKS.get();
+            let shown_ms = self.shown.get().map(|since| since.elapsed().as_millis());
+            eprintln!("[aerodesk-request] visible_ms={shown_ms:?} downs={downs} ups={ups} matched={matched:?}");
+        }
+        CLICKS.set((0, 0, None));
         unsafe {
             let _ = DestroyWindow(self.hwnd);
             let _ = UnregisterClassW(CLASS, Some(self.instance));
@@ -169,6 +189,76 @@ impl Drop for Pane {
         CLOSED.set(false);
         RELAYOUT.set(false);
         FAILED.set(false);
+    }
+}
+
+fn place(area: RECT, width: i32, height: i32, dpi: u32, request: bool) -> (i32, i32) {
+    let left = area.left + (area.right - area.left - width) / 2;
+    let room = area.bottom - area.top - height;
+    let top = area.top
+        + if request {
+            room / 2
+        } else {
+            ((44 * dpi as i32 + 48) / 96).min(room)
+        };
+    (left, top)
+}
+
+fn request_uncovered(bounds: RECT, layout: &Layout, mut hits: impl FnMut(POINT) -> bool) -> bool {
+    bounds.right - bounds.left == layout.width
+        && bounds.bottom - bounds.top == layout.height
+        && layout.request_points().is_some_and(|points| {
+            points.into_iter().all(|(left, top)| {
+                hits(POINT {
+                    x: bounds.left + left,
+                    y: bounds.top + top,
+                })
+            })
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_request_is_centered_in_the_current_work_area() {
+        let area = RECT {
+            left: -2560,
+            top: -24,
+            right: 0,
+            bottom: 1516,
+        };
+        assert_eq!(place(area, 976, 126, 144, true), (-1768, 683));
+        assert_eq!(place(area, 720, 159, 144, false), (-1640, 42));
+    }
+
+    #[test]
+    fn even_one_obscured_button_or_wrong_size_fails_the_visible_check() {
+        let view = View {
+            phase: Phase::Request,
+            takeover: crate::Takeover::default(),
+            countdown: Some(super::super::COUNTDOWN_SECONDS),
+            expanded: true,
+            caller: "测试".into(),
+            summary: String::new(),
+            step: String::new(),
+        };
+        let layout = Layout::new(&view, 144, 1920);
+        let mut bounds = RECT {
+            left: -1420,
+            top: 420,
+            right: -1420 + layout.width,
+            bottom: 420 + layout.height,
+        };
+        assert!(request_uncovered(bounds, &layout, |point| point.x < 0 && point.y >= 420));
+        for (left, top) in layout.request_points().unwrap() {
+            assert!(!request_uncovered(bounds, &layout, |point| {
+                point.x != bounds.left + left || point.y != bounds.top + top
+            }));
+        }
+        bounds.right -= 1;
+        assert!(!request_uncovered(bounds, &layout, |_| true));
     }
 }
 
@@ -219,6 +309,10 @@ impl Pane {
             hwnd,
             instance,
             accepts_click,
+            shown: Cell::new(None),
+            next_check: Cell::new(None),
+            traced: std::env::var_os("AERODESK_TRACE_HANDOFF").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
         };
         unsafe {
             SetLayeredWindowAttributes(hwnd, COLORREF(0), 247, LWA_ALPHA)
@@ -247,18 +341,52 @@ impl Pane {
         Ok(())
     }
 
+    fn request_visible(&self) -> bool {
+        let mut bounds = RECT::default();
+        let mut cloaked = 0u32;
+        let foreground = unsafe { GetForegroundWindow() };
+        if !PAINTED.get()
+            || unsafe { IsIconic(self.hwnd) }.as_bool()
+            || unsafe { GetWindowRect(self.hwnd, &mut bounds) }.is_err()
+            || unsafe {
+                DwmGetWindowAttribute(
+                    self.hwnd,
+                    DWMWA_CLOAKED,
+                    (&mut cloaked as *mut u32).cast(),
+                    size_of::<u32>() as u32,
+                )
+            }
+            .is_err()
+            || cloaked != 0
+            || (!foreground.is_invalid()
+                && unsafe { MonitorFromWindow(foreground, MONITOR_DEFAULTTOPRIMARY) }
+                    != unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTOPRIMARY) })
+        {
+            return false;
+        }
+        CONTENT.with_borrow(|content| {
+            content.as_ref().is_some_and(|(_, layout)| {
+                request_uncovered(
+                    bounds,
+                    layout,
+                    |point| unsafe { WindowFromPoint(point) } == self.hwnd,
+                )
+            })
+        })
+    }
+
     fn show(&self, view: &View) -> Result<(), String> {
         let dpi = unsafe { GetDpiForWindow(self.hwnd) };
         if !(1..=960).contains(&dpi) {
             return Err("屏幕提示缩放无效".into());
         }
-        let monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
+        let monitor = unsafe { MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY) };
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
         if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
-            return Err("无法确定主屏工作区".into());
+            return Err("无法确定当前窗口所在屏幕的工作区".into());
         }
         let area = info.rcWork;
         let gap = (12 * dpi as i32 + 48) / 96;
@@ -268,8 +396,8 @@ impl Pane {
         if width <= 0 || width > space || height <= 0 || height > area.bottom - area.top - gap {
             return Err("当前工作区放不下控制提示".into());
         }
-        let left = area.left + (area.right - area.left - width) / 2;
-        let top = area.top + ((44 * dpi as i32 + 48) / 96).min(area.bottom - area.top - height);
+        let (left, top) = place(area, width, height, dpi, self.accepts_click);
+        PAINTED.set(false);
         CONTENT.set(Some((view.clone(), layout)));
         let region =
             unsafe { CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2) };
@@ -304,7 +432,21 @@ impl Pane {
             }
             DwmFlush().map_err(|err| err.to_string())?;
         }
-        self.verify(true)
+        self.verify(true)?;
+        if self.accepts_click {
+            if !self.request_visible() {
+                return Err("user_control:开跑确认框没有显示在当前屏幕最上层，未接管电脑".into());
+            }
+            if self.shown.get().is_none() {
+                self.shown.set(Some(Instant::now()));
+                if self.traced {
+                    eprintln!("[aerodesk-request] ready dpi={dpi} size={width}x{height} painted=true reachable=5/5");
+                }
+            }
+            self.next_check
+                .set(Some(Instant::now() + Duration::from_millis(200)));
+        }
+        Ok(())
     }
 }
 
@@ -312,6 +454,25 @@ impl Pane {
 pub(super) struct Window(Option<Pane>);
 
 impl Window {
+    pub(super) fn request_input_pending(&self) -> bool {
+        let mut message = MSG::default();
+        [
+            (WM_LBUTTONDOWN, WM_LBUTTONUP),
+            (WM_CLOSE, WM_CLOSE),
+            (WM_CANCELMODE, WM_CANCELMODE),
+        ]
+        .into_iter()
+        .any(|(first, last)| unsafe {
+            PeekMessageW(&mut message, None, first, last, PM_NOREMOVE).as_bool()
+        })
+    }
+
+    pub(super) fn confirm_request_visible(&self) -> bool {
+        self.0.as_ref().is_some_and(|pane| {
+            pane.accepts_click && pane.verify(true).is_ok() && pane.request_visible()
+        })
+    }
+
     pub(super) fn clear(&mut self) {
         self.0.take();
     }
@@ -332,6 +493,7 @@ impl Window {
         }
         Ok(Interaction {
             button: CLICK.take(),
+            pressing: PRESSED.get().is_some(),
             closed: CLOSED.take(),
             relayout: RELAYOUT.take(),
         })
@@ -349,6 +511,20 @@ impl Window {
         if self.0.is_none() {
             self.0 = Some(Pane::create(wants_click)?);
         }
+        let pane = self.0.as_ref().ok_or("没有可用的屏幕提示")?;
+        if wants_click && pane.shown.get().is_some() {
+            let due = pane
+                .next_check
+                .get()
+                .is_none_or(|next| Instant::now() >= next);
+            if relayout || due {
+                if !pane.request_visible() {
+                    return Err("user_control:开始请求被遮挡或换屏，取消本次自动开始".into());
+                }
+                pane.next_check
+                    .set(Some(Instant::now() + Duration::from_millis(200)));
+            }
+        }
         if !relayout
             && CONTENT.with_borrow(|content| {
                 content
@@ -358,6 +534,6 @@ impl Window {
         {
             return Ok(());
         }
-        self.0.as_ref().ok_or("没有可用的屏幕提示")?.show(view)
+        pane.show(view)
     }
 }

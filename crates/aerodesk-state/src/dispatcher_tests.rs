@@ -1773,3 +1773,178 @@ fn browser_page_url_rejects_non_address_edits_accounts_and_excludes_lookalike_ch
 
     let _ = std::fs::remove_file(&ledger_path);
 }
+
+#[test]
+fn editable_browser_address_bar_surfaces_set_value_hint_once_and_respects_scope_and_non_editable() {
+    let ledger_path = test_ledger("browser_addr_bar_hint");
+    let skill_path = ledger_path.with_extension("skills.json");
+    let backend = Arc::new(FakeBackend::new());
+    let dispatcher = DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        Arc::new(LocalTestMutexProvider::new()),
+        OperationLedger::load_or_new(&ledger_path),
+        backend.clone(),
+    )
+    .with_skill_store(SkillStore::open(&skill_path).unwrap());
+    let caller = CallerCard::new("antigravity", "conv-addr-hint", Some("AGY".into()), true);
+    let disc = DisconnectSignal::new();
+
+    let chrome_window = WindowSummary {
+        window_id: "w_chrome_ntp".into(),
+        hwnd: 902,
+        pid: 9002,
+        app: "chrome.exe".into(),
+        title: "新标签页 - Google Chrome".into(),
+        focused: true,
+        bounds: [0, 0, 1280, 800],
+    };
+
+    // 1. Read-only address bar (`editable: false`) or page searchbox must NOT surface set_value hint
+    backend.set_next_observe(ObserveResult {
+        ok: true,
+        snapshot_id: Some("s_addr_1".into()),
+        control_epoch: Some(1),
+        window: Some(chrome_window.clone()),
+        elements: vec![
+            UiElementSummary {
+                element_ref: ElementRef::parse("@s_addr_1:e1").unwrap(),
+                role: "Edit".into(),
+                name: "地址和搜索栏".into(),
+                value_preview: None,
+                editable: false,
+                focused: false,
+                enabled: None,
+                selected: None,
+                checked: None,
+                expanded: None,
+                aria_role: None,
+                bounds: [160, 52, 720, 32],
+            },
+            UiElementSummary {
+                element_ref: ElementRef::parse("@s_addr_1:e2").unwrap(),
+                role: "Edit".into(),
+                name: "地址栏搜索".into(),
+                value_preview: None,
+                editable: true,
+                focused: false,
+                enabled: None,
+                selected: None,
+                checked: None,
+                expanded: None,
+                aria_role: Some("searchbox".into()),
+                bounds: [160, 52, 720, 32],
+            },
+        ],
+        ..Default::default()
+    });
+    let obs_non_editable: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(1, "desktop_observe", json!({"view": "tree"}), Some(caller.clone())),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(obs_non_editable.ok);
+    assert!(
+        !obs_non_editable
+            .skill_hints
+            .iter()
+            .any(|h| h.skill_id == "web.address_bar_set_value"),
+        "non-editable address bar or searchbox must NOT surface address-bar set_value hint"
+    );
+
+    // 2. Editable verified address bar under ReadOnly scope must NOT surface write hint
+    let editable_addr_obs = ObserveResult {
+        ok: true,
+        snapshot_id: Some("s_addr_2".into()),
+        control_epoch: Some(1),
+        window: Some(chrome_window.clone()),
+        elements: vec![UiElementSummary {
+            element_ref: ElementRef::parse("@s_addr_2:e1").unwrap(),
+            role: "Edit".into(),
+            name: "地址和搜索栏".into(),
+            value_preview: None,
+            editable: true,
+            focused: true,
+            enabled: None,
+            selected: None,
+            checked: None,
+            expanded: None,
+            aria_role: None,
+            bounds: [160, 52, 720, 32],
+        }],
+        ..Default::default()
+    };
+    backend.set_next_observe(editable_addr_obs.clone());
+    let obs_ro: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    2,
+                    "desktop_observe",
+                    json!({"view": "tree", "scope": {"mode": "read_only"}}),
+                    Some(caller.clone()),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(obs_ro.ok);
+    assert!(
+        !obs_ro
+            .skill_hints
+            .iter()
+            .any(|h| h.skill_id == "web.address_bar_set_value"),
+        "ReadOnly scope must NOT surface writable address-bar set_value hint"
+    );
+
+    // 3. Editable verified address bar under writable scope surfaces hint once, then deduplicates
+    backend.set_next_observe(editable_addr_obs.clone());
+    let obs_writable: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(3, "desktop_observe", json!({"view": "tree"}), Some(caller.clone())),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(obs_writable.ok);
+    let addr_hint = obs_writable
+        .skill_hints
+        .iter()
+        .find(|h| h.skill_id == "web.address_bar_set_value")
+        .expect("editable verified address bar must surface web.address_bar_set_value");
+    assert!(addr_hint.summary_hint.contains("set_value"));
+    assert!(addr_hint.summary_hint.contains("value_equals"));
+
+    backend.set_next_observe(editable_addr_obs);
+    let obs_repeat: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(4, "desktop_observe", json!({"view": "tree"}), Some(caller)),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(obs_repeat.ok);
+    assert!(
+        !obs_repeat
+            .skill_hints
+            .iter()
+            .any(|h| h.skill_id == "web.address_bar_set_value"),
+        "repeated observe on same window title must deduplicate web.address_bar_set_value"
+    );
+
+    let _ = std::fs::remove_file(&skill_path);
+    let _ = std::fs::remove_file(&ledger_path);
+}

@@ -51,7 +51,20 @@ struct Action {
 const BUTTON_HEIGHT: i32 = 32;
 const BUTTON_LABEL_PADDING: i32 = 6;
 const RETURN_TEXT: &str = "电脑已交还给你";
-const TAKEOVER_TEXT: &str = "晃动鼠标随时接管";
+fn takeover_hint(view: &View, split: bool) -> (String, &'static str) {
+    let action = if view.takeover.any_input {
+        "晃动鼠标".to_owned()
+    } else {
+        format!("按 {}", view.takeover.label())
+    };
+    if split {
+        (action, "随时接管")
+    } else if view.takeover.any_input {
+        (format!("{action}随时接管"), "")
+    } else {
+        (format!("{action} 随时接管"), "")
+    }
+}
 
 impl Layout {
     pub(super) fn new(view: &View, dpi: u32, available_width: i32) -> Self {
@@ -80,13 +93,18 @@ impl Layout {
         let dot = rect(side, dot_top, side + dot_size, dot_top + dot_size);
 
         let button_sizes = [
-            (Button::Start, scale.px(146)),
+            (
+                Button::Start,
+                scale.px(if view.takeover.any_input { 146 } else { 92 }),
+            ),
             (Button::Decline, scale.px(54)),
             (Button::Toggle, scale.px(110)),
         ];
         let buttons_width =
             button_sizes.iter().map(|(_, width)| *width).sum::<i32>() + 2 * scale.px(8);
-        let beside = view.phase == Phase::Request && right - left >= buttons_width + scale.px(246);
+        let text_min = if view.takeover.any_input { 246 } else { 316 };
+        let beside =
+            view.phase == Phase::Request && right - left >= buttons_width + scale.px(text_min);
         let text_right = if beside {
             right - buttons_width - scale.px(12)
         } else {
@@ -96,6 +114,7 @@ impl Layout {
         let mut next_y = top;
         let header = take_row(left, text_right, &mut next_y, title_height);
         let status_width = scale.px(match view.phase {
+            Phase::Request if view.countdown.is_some() => 146,
             Phase::Request => 104,
             Phase::Settling => 88,
             _ => 54,
@@ -125,10 +144,18 @@ impl Layout {
         let summary = (view.phase == Phase::Request || expanded_active)
             .then(|| take_row(left, text_right, &mut next_y, line_height));
         let step = expanded_active.then(|| take_row(left, text_right, &mut next_y, line_height));
-        let separate_hint = expanded_active || (returned && rect_width(header) < scale.px(186));
+        let separate_hint = view.phase == Phase::Request
+            || expanded_active
+            || (returned && rect_width(header) < scale.px(186));
         let (hint, hint_tail) = if separate_hint {
             let line = take_row(left, text_right, &mut next_y, line_height);
-            let single_line = scale.px(if returned { 106 } else { 120 });
+            let single_line = scale.px(if returned {
+                106
+            } else if view.takeover.any_input {
+                120
+            } else {
+                304
+            });
             let tail = (rect_width(line) < single_line)
                 .then(|| take_row(left, text_right, &mut next_y, line_height));
             (Some(line), tail)
@@ -143,7 +170,14 @@ impl Layout {
             } else {
                 next_y + scale.px(6)
             };
-            let actions = place_buttons(scale, button_left, right, button_top, button_sizes);
+            let actions = place_buttons(
+                scale,
+                button_left,
+                right,
+                button_top,
+                button_sizes,
+                view.takeover.any_input,
+            );
             next_y = actions
                 .iter()
                 .fold(next_y, |bottom, action| bottom.max(action.bounds.bottom));
@@ -167,6 +201,23 @@ impl Layout {
             hint_tail,
             buttons,
         }
+    }
+
+    pub(super) fn request_points(&self) -> Option<[(i32, i32); 5]> {
+        let center = |bounds: RECT| {
+            (
+                (bounds.left + bounds.right) / 2,
+                (bounds.top + bounds.bottom) / 2,
+            )
+        };
+        let [start, decline, toggle] = self.buttons?;
+        Some([
+            center(self.title),
+            center(self.hint?),
+            center(start.bounds),
+            center(decline.bounds),
+            center(toggle.bounds),
+        ])
     }
 
     pub(super) fn hit(&self, client_x: i32, client_y: i32) -> Option<Button> {
@@ -235,10 +286,11 @@ impl Layout {
         .map_err(|error| format!("绘制胶囊失败（BitBlt）：{error}"))
     }
 
-    fn title_text(&self) -> &'static str {
+    fn title_text(&self, any_input: bool) -> &'static str {
         match self.phase {
             Phase::Request => "请求开始操作",
-            Phase::Settling => "请松开键鼠",
+            Phase::Settling if any_input => "请松开键鼠",
+            Phase::Settling => "正在开始",
             Phase::Active => "操作中",
             Phase::Released if self.hint.is_some() => "已结束",
             Phase::Stopped if self.hint.is_some() => "已停手",
@@ -255,7 +307,19 @@ impl Layout {
         painter.fill(self.dot, rect_width(self.dot) / 2, colors.halo)?;
         let center = inset(self.dot, (rect_width(self.dot) / 4).max(1));
         painter.fill(center, rect_width(center) / 2, colors.dot)?;
-        painter.text(self.title, self.title_text(), TextStyle::Title)?;
+        if let (Phase::Request, Some(seconds)) = (self.phase, view.countdown) {
+            painter.text(
+                self.title,
+                &format!("{seconds} 秒后自动开始"),
+                TextStyle::Title,
+            )?;
+        } else {
+            painter.text(
+                self.title,
+                self.title_text(view.takeover.any_input),
+                TextStyle::Title,
+            )?;
+        }
         if let Some(bounds) = self.caller {
             painter.text(
                 bounds,
@@ -272,20 +336,23 @@ impl Layout {
             painter.text(bounds, &text, TextStyle::Body)?;
         }
         if let Some(bounds) = self.hint {
-            let (head, tail, style) = match (self.phase, self.hint_tail.is_some()) {
-                (Phase::Active, false) => (TAKEOVER_TEXT, "", TextStyle::Hint),
-                (Phase::Active, true) => ("晃动鼠标", "随时接管", TextStyle::Hint),
-                (_, false) => (RETURN_TEXT, "", TextStyle::Body),
-                (_, true) => ("电脑", "已交还给你", TextStyle::Body),
+            let split = self.hint_tail.is_some();
+            let (head, tail, style) = match self.phase {
+                Phase::Request | Phase::Active => {
+                    let (head, tail) = takeover_hint(view, split);
+                    (head, tail, TextStyle::Hint)
+                }
+                _ if split => ("电脑".to_owned(), "已交还给你", TextStyle::Body),
+                _ => (RETURN_TEXT.to_owned(), "", TextStyle::Body),
             };
-            painter.text(bounds, head, style)?;
+            painter.text(bounds, &head, style)?;
             if let Some(bounds) = self.hint_tail {
                 painter.text(bounds, tail, style)?;
             }
         }
         if let Some(actions) = self.buttons {
             for action in actions {
-                painter.button(action, self.scale, view.expanded)?;
+                painter.button(action, self.scale, view)?;
             }
         }
         Ok(())
@@ -298,6 +365,7 @@ fn place_buttons(
     right: i32,
     top: i32,
     sizes: [(Button, i32); 3],
+    any_input: bool,
 ) -> [Action; 3] {
     let gap = scale.px(8);
     let mut cursor_left = left;
@@ -309,7 +377,7 @@ fn place_buttons(
             cursor_left = left;
             cursor_top = row_bottom + gap;
         }
-        let height = if button == Button::Start && width < scale.px(140) {
+        let height = if any_input && button == Button::Start && width < scale.px(140) {
             scale.px(44)
         } else {
             scale.px(BUTTON_HEIGHT)
@@ -531,7 +599,8 @@ impl Painter {
         )
     }
 
-    fn button(&self, action: Action, scale: Scale, expanded: bool) -> Result<(), String> {
+    fn button(&self, action: Action, scale: Scale, view: &View) -> Result<(), String> {
+        let expanded = view.expanded;
         let primary = action.button == Button::Start;
         let (outer, inner) = match action.button {
             Button::Start => (PRIMARY, PRIMARY),
@@ -581,7 +650,8 @@ impl Painter {
         }
         let narrow = rect_width(text_area) < scale.px(80);
         let text = match action.button {
-            Button::Start => "开始（松开键鼠）",
+            Button::Start if view.takeover.any_input => "开始（松开键鼠）",
+            Button::Start => "开始",
             Button::Decline => "暂不",
             Button::Toggle if narrow && expanded => "收起",
             Button::Toggle if narrow => "展开",
@@ -718,11 +788,60 @@ mod tests {
 
     fn view(phase: Phase, expanded: bool) -> View {
         View {
+            takeover: crate::Takeover::default(),
+            countdown: Some(super::super::COUNTDOWN_SECONDS),
             phase,
             expanded,
             caller: "调用者 & 审核任务".into(),
             summary: "查看当前说明".into(),
             step: "正在读取第二段内容".into(),
+        }
+    }
+
+    #[test]
+    fn request_and_active_show_the_effective_takeover_instruction() {
+        for phase in [Phase::Request, Phase::Active] {
+            let mut current = view(phase, true);
+            for (mode, key, expected) in [
+                ("hotkey", "", "按 Ctrl+Alt+Shift+Esc 随时接管"),
+                (
+                    "hotkey",
+                    " win + control + f10 ",
+                    "按 Ctrl+Win+F10 随时接管",
+                ),
+                ("any_input", "Ctrl+Alt+P", "晃动鼠标随时接管"),
+            ] {
+                current.takeover = crate::Takeover::parse(mode, key).unwrap();
+                for dpi in [96, 120, 144, 192] {
+                    let layout = Layout::new(&current, dpi, 1600);
+                    assert!(layout.hint.is_some() && layout.hint_tail.is_none());
+                    assert_eq!(takeover_hint(&current, false).0, expected);
+                    for button in layout.buttons.into_iter().flatten() {
+                        assert!(intersection(layout.hint.unwrap(), button.bounds).is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn visibility_probes_match_the_three_real_buttons_and_two_text_rows() {
+        for (dpi, width) in [(96, 2560), (144, 2560), (192, 800), (144, 480)] {
+            let layout = Layout::new(&view(Phase::Request, true), dpi, width);
+            let points = layout.request_points().unwrap();
+            assert_eq!(
+                points.map(|(left, top)| layout.hit(left, top)),
+                [
+                    None,
+                    None,
+                    Some(Button::Start),
+                    Some(Button::Decline),
+                    Some(Button::Toggle)
+                ]
+            );
+            assert!(Layout::new(&view(Phase::Active, true), dpi, width)
+                .request_points()
+                .is_none());
         }
     }
 

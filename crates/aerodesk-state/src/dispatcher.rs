@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -20,8 +19,8 @@ use crate::coords::ImageRegistry;
 use crate::ledger::{BeginOperationOutcome, OperationLedger};
 use crate::policy::{MinimalPolicy, PolicyDecision};
 use crate::remote_guard::{
-    RemoteControlGuard, CATLINK_REMOTE_GLOBAL_EVENT_NAME, CATLINK_REMOTE_LOCAL_EVENT_NAME,
-    DEFAULT_APOLLO_SERVERINFO_ADDR,
+    process_hold_enabled_from_env, RemoteControlGuard, CATLINK_REMOTE_GLOBAL_EVENT_NAME,
+    CATLINK_REMOTE_LOCAL_EVENT_NAME,
 };
 use crate::session::{GlobalMutexProvider, SessionManager, SessionState};
 use crate::skill_store::SkillStore;
@@ -53,9 +52,9 @@ struct DaemonInner {
     images: ImageRegistry,
     /// Window IDs surfaced in the current active control epoch.
     known_window_ids: HashSet<String>,
-    /// Deduplicates proactive `skill_hints` by `(control_epoch, window_id, title)` so repeated
-    /// observations on the same unchanged window never waste context repeating the same hint.
-    surfaced_skill_hints: HashSet<(u64, String, String)>,
+    /// Deduplicates proactive `skill_hints` by `(control_epoch, window_id, title, skill_id)` so repeated
+    /// observations on the same unchanged window never repeat the same hint while newly relevant context hints still surface.
+    surfaced_skill_hints: HashSet<(u64, String, String, String)>,
 }
 
 impl DaemonInner {
@@ -190,16 +189,14 @@ impl DaemonDispatcher {
     /// startup probe so an already-active remote session blocks AI before the first RPC arrives.
     pub fn start_remote_poller(
         self: &Arc<Self>,
-        apollo_addr: Option<SocketAddr>,
         event_names: Vec<String>,
-        require_apollo_process: bool,
+        hold_on_apollo_process: bool,
         interval: Duration,
     ) {
         let weak = Arc::downgrade(self);
         self.remote_guard.start_background_poller(
-            apollo_addr,
             event_names,
-            require_apollo_process,
+            hold_on_apollo_process,
             interval,
             Arc::new(move |active, reason| {
                 if let Some(disp) = weak.upgrade() {
@@ -209,18 +206,18 @@ impl DaemonDispatcher {
         );
     }
 
-    /// Starts the default CatLink/Apollo remote-control background poller (checks both Global/Local
-    /// named events and local Apollo `/serverinfo` gated by `sunshine.exe`/`apollo.exe` presence).
+    /// Starts the default CatLink/Apollo remote-control background poller:
+    /// - Global/Local named events for zero-gap formal gateway handoff;
+    /// - On-demand `sunshine.exe`/`apollo.exe` process presence hold (configurable via
+    ///   `AERODESK_REMOTE_PROCESS_HOLD`, enabled by default; does NOT rely on plaintext HTTP 47989).
     pub fn start_default_remote_poller(self: &Arc<Self>) {
-        let addr = DEFAULT_APOLLO_SERVERINFO_ADDR.parse::<SocketAddr>().ok();
         self.start_remote_poller(
-            addr,
             vec![
                 CATLINK_REMOTE_GLOBAL_EVENT_NAME.to_string(),
                 CATLINK_REMOTE_LOCAL_EVENT_NAME.to_string(),
             ],
-            true,
-            Duration::from_millis(450),
+            process_hold_enabled_from_env(),
+            Duration::from_millis(250),
         );
     }
 
@@ -881,11 +878,14 @@ impl DaemonDispatcher {
                     }
                     if observed.skill_hints.is_empty() {
                         let effective_scope = parsed.scope.clone().unwrap_or_default();
+                        let has_address_bar =
+                            has_editable_browser_address_bar(win, &observed.elements);
                         observed.skill_hints = recall_dedup_hints(
                             &mut guard,
                             control_epoch,
                             win,
                             observed.page_url.as_deref(),
+                            has_address_bar,
                             &effective_scope,
                         );
                     }
@@ -2651,24 +2651,48 @@ fn host_matches_domain(host: &str, domain: &str) -> bool {
             .is_some_and(|prefix| prefix.ends_with('.'))
 }
 
+fn is_supported_browser_app(app: &str) -> bool {
+    let normalized = aerodesk_protocol::normalize_executable_name(app);
+    matches!(
+        normalized.as_str(),
+        "chrome.exe" | "msedge.exe" | "brave.exe" | "vivaldi.exe" | "opera.exe" | "chromium.exe"
+    )
+}
+
+fn is_verified_address_bar_element(
+    window: &WindowSummary,
+    elem: &aerodesk_protocol::UiElementSummary,
+) -> bool {
+    let top_limit = window.bounds[1].saturating_add(360);
+    elem.role == "Edit"
+        && elem.bounds[1] <= top_limit
+        && elem.aria_role.as_deref() != Some("searchbox")
+        && is_verified_address_bar_name(&elem.name)
+}
+
+fn has_editable_browser_address_bar(
+    window: &WindowSummary,
+    elements: &[aerodesk_protocol::UiElementSummary],
+) -> bool {
+    if !is_supported_browser_app(&window.app) {
+        return false;
+    }
+    elements.iter().any(|elem| {
+        is_verified_address_bar_element(window, elem)
+            && elem.editable
+            && elem.enabled != Some(false)
+    })
+}
+
 fn extract_browser_page_url(
     window: &WindowSummary,
     elements: &[aerodesk_protocol::UiElementSummary],
 ) -> Option<String> {
-    let app = aerodesk_protocol::normalize_executable_name(&window.app);
-    if !matches!(
-        app.as_str(),
-        "chrome.exe" | "msedge.exe" | "brave.exe" | "vivaldi.exe" | "opera.exe" | "chromium.exe"
-    ) {
+    if !is_supported_browser_app(&window.app) {
         return None;
     }
-    let top_limit = window.bounds[1].saturating_add(360);
     for elem in elements {
-        if elem.role != "Edit"
-            || elem.bounds[1] > top_limit
-            || elem.aria_role.as_deref() == Some("searchbox")
-            || !is_verified_address_bar_name(&elem.name)
-        {
+        if !is_verified_address_bar_element(window, elem) {
             continue;
         }
         let Some(raw) = elem.value_preview.as_deref() else {
@@ -2737,20 +2761,37 @@ fn recall_dedup_hints(
     epoch: u64,
     window: &WindowSummary,
     page_url: Option<&str>,
+    has_editable_address_bar: bool,
     scope: &AuthorizationScope,
 ) -> Vec<SkillHint> {
-    let key = (epoch, window.window_id.clone(), window.title.clone());
-    if guard.surfaced_skill_hints.contains(&key) {
-        return Vec::new();
-    }
-    let hints = filter_hints_by_verified_page_url(
-        guard.skills.recall_hints(&window.app, &window.title, scope, 2),
+    let candidates = filter_hints_by_verified_page_url(
+        guard.skills.recall_hints_for_context(
+            &window.app,
+            &window.title,
+            scope,
+            has_editable_address_bar,
+            8,
+        ),
         page_url,
     );
-    if !hints.is_empty() {
+    let mut surfaced = Vec::new();
+    for hint in candidates {
+        let key = (
+            epoch,
+            window.window_id.clone(),
+            window.title.clone(),
+            hint.skill_id.clone(),
+        );
+        if guard.surfaced_skill_hints.contains(&key) {
+            continue;
+        }
         guard.surfaced_skill_hints.insert(key);
+        surfaced.push(hint);
+        if surfaced.len() >= 2 {
+            break;
+        }
     }
-    hints
+    surfaced
 }
 
 fn launch_result_from_ledger_outcome(outcome: BeginOperationOutcome) -> LaunchAppResult {

@@ -19,7 +19,7 @@ pub use ledger::{BeginOperationOutcome, OperationLedger};
 pub use policy::{MinimalPolicy, PolicyDecision};
 pub use remote_guard::{
     RemoteControlGuard, CATLINK_REMOTE_GLOBAL_EVENT_NAME, CATLINK_REMOTE_LOCAL_EVENT_NAME,
-    DEFAULT_APOLLO_SERVERINFO_ADDR,
+    REMOTE_PROCESS_HOLD_ENV,
 };
 pub use session::{
     GlobalMutexHandle, GlobalMutexProvider, LocalTestMutexProvider, SessionManager, SessionState,

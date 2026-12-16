@@ -3,6 +3,7 @@ use super::*;
 struct Silent {
     calls: Vec<String>,
     reply: Result<Evidence, String>,
+    readbacks: std::collections::VecDeque<Result<Evidence, String>>,
 }
 
 impl Accessibility for Silent {
@@ -21,14 +22,21 @@ impl Accessibility for Silent {
 
     fn control(
         &mut self,
-        _: &ElementRef,
-        (action, _): (&str, Option<&str>),
-        _: Option<&BeforeCondition>,
-        _: Option<&ExpectCondition>,
-        _: Duration,
+        target: &ElementRef,
+        (action, value): (&str, Option<&str>),
+        before: Option<&BeforeCondition>,
+        expect: Option<&ExpectCondition>,
+        budget: Duration,
         _: &dyn Fn() -> bool,
     ) -> Result<Evidence, String> {
         self.calls.push(action.into());
+        if action == "readback" {
+            assert!(value.is_none() && before.is_none());
+            assert_eq!(target.element_id, "e7");
+            assert_eq!(expect.unwrap().value_equals.as_deref(), Some("蓝色"));
+            assert!(budget < CONTROL_BUDGET && !budget.is_zero());
+            return self.readbacks.pop_front().expect("多余的回读");
+        }
         self.reply.clone()
     }
 
@@ -36,6 +44,91 @@ impl Accessibility for Silent {
         unreachable!()
     }
     fn reset(&mut self) {}
+}
+
+fn pending_value() -> Silent {
+    Silent {
+        calls: Vec::new(),
+        reply: Ok(Evidence {
+            check: Some("uia_value_pending".into()),
+            matched: Some(false),
+            ..Evidence::default()
+        }),
+        readbacks: Default::default(),
+    }
+}
+
+fn change_once(reader: &mut Silent, active: impl Fn() -> bool) -> ResultStep {
+    let reference = ElementRef {
+        snapshot_id: "s3".into(),
+        element_id: "e7".into(),
+    };
+    perform_control(
+        reader,
+        ControlAction {
+            reference: &reference,
+            action: "set_value",
+            value: Some("蓝色"),
+            before: None,
+            expect: None,
+        },
+        active,
+    )
+}
+
+#[test]
+fn delayed_editor_checks_the_same_value_without_resubmitting() {
+    let mut reader = pending_value();
+    reader
+        .readbacks
+        .push_back(Err("precondition_failed:内容不符".into()));
+    reader.readbacks.push_back(Ok(evidence("uia_target")));
+    assert!(matches!(
+        change_once(&mut reader, || true),
+        ResultStep::Confirmed { .. }
+    ));
+    assert_eq!(reader.calls, ["set_value", "readback", "readback"]);
+}
+
+#[test]
+fn missing_confirmation_stays_unknown_and_never_retries_a_write() {
+    let mut reader = pending_value();
+    reader
+        .readbacks
+        .resize(4, Err("precondition_failed:内容不符".into()));
+    assert!(matches!(
+        change_once(&mut reader, || true),
+        ResultStep::UnknownInFlight { .. }
+    ));
+    assert_eq!(
+        reader.calls,
+        ["set_value", "readback", "readback", "readback", "readback"]
+    );
+    let mut lost = pending_value();
+    lost.reply = Err("unknown:失联".into());
+    assert!(matches!(
+        change_once(&mut lost, || true),
+        ResultStep::UnknownInFlight { .. }
+    ));
+    assert_eq!(lost.calls, ["set_value"]);
+}
+
+#[test]
+fn interruption_or_stale_control_ends_delayed_checks() {
+    let mut stale = pending_value();
+    stale.readbacks.push_back(Err("stale_ref:已换页".into()));
+    assert!(matches!(
+        change_once(&mut stale, || true),
+        ResultStep::UnknownInFlight { .. }
+    ));
+    assert_eq!(stale.calls, ["set_value", "readback"]);
+    let mut interrupted = pending_value();
+    let permitted = std::cell::Cell::new(true);
+    assert!(matches!(
+        change_once(&mut interrupted, || permitted.replace(false)),
+        ResultStep::UnknownInFlight { .. }
+    ));
+    assert_eq!(interrupted.calls, ["set_value"]);
 }
 
 fn control_click(count: u8) -> Step {
@@ -63,6 +156,7 @@ fn an_unconfirmed_invocation_is_never_attempted_twice() {
         let mut reader = Silent {
             calls: Vec::new(),
             reply,
+            readbacks: Default::default(),
         };
         let invocation = as_control(&step).unwrap().unwrap();
         let outcome = perform_control(&mut reader, invocation, || true);
@@ -80,6 +174,7 @@ fn cancellation_stops_before_dispatch_and_missing_capability_never_uses_mouse() 
     let step = control_click(1);
     let mut reader = Silent {
         calls: Vec::new(),
+        readbacks: Default::default(),
         reply: Err("unsupported:无调用模式".into()),
     };
     let invocation = as_control(&step).unwrap().unwrap();
@@ -100,6 +195,7 @@ fn cancellation_stops_before_dispatch_and_missing_capability_never_uses_mouse() 
 fn clean_submission_and_interrupted_submission_are_not_the_same_result() {
     let mut reader = Silent {
         calls: Vec::new(),
+        readbacks: Default::default(),
         reply: Ok(Evidence {
             check: Some("uia_invoke_submitted".into()),
             ..Evidence::default()

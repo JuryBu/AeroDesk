@@ -4,12 +4,14 @@ mod surface;
 #[cfg(test)]
 mod tests;
 
+use crate::input::Takeover;
 use aerodesk_protocol::{DisconnectSignal, VisualBannerUpdate};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const REQUEST_BUDGET: Duration = Duration::from_secs(15);
+const REQUEST_BUDGET: Duration = Duration::from_secs(23);
+const COUNTDOWN_SECONDS: u32 = 15;
 const READY_BUDGET: Duration = Duration::from_secs(2);
 const SETTLE: Duration = Duration::from_millis(250);
 const RETURN_FOR: Duration = Duration::from_secs(3);
@@ -52,6 +54,8 @@ enum Button {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct View {
+    takeover: Takeover,
+    countdown: Option<u32>,
     phase: Phase,
     expanded: bool,
     caller: String,
@@ -88,6 +92,8 @@ impl Ticket {
                 && update.require_approval.unwrap_or(options.require_approval),
             auto_fold: options.auto_fold && update.expanded_panel.is_none(),
             view: View {
+                takeover: Takeover::default(),
+                countdown: (update.require_approval != Some(true)).then_some(COUNTDOWN_SECONDS),
                 phase: Phase::Request,
                 caller: label(&update.caller_label, "AeroDesk", 32),
                 summary: label(&update.task_summary, "请求使用电脑", 80),
@@ -138,6 +144,7 @@ impl Current {
 
 #[derive(Default)]
 pub(crate) struct OverlayHost {
+    takeover: Takeover,
     options: VisualOptions,
     current: Mutex<Current>,
     remote: AtomicBool,
@@ -156,10 +163,31 @@ impl Drop for Opening<'_> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Approval {
+    ClickReleased,
+    Quiet(u32),
+    Countdown(Option<u32>),
+}
+
+impl Approval {
+    pub(crate) fn stamp(self) -> Option<u32> {
+        match self {
+            Self::ClickReleased => None,
+            Self::Quiet(stamp) => Some(stamp),
+            Self::Countdown(stamp) => stamp,
+        }
+    }
+
+    pub(crate) fn explicit(self) -> bool {
+        !matches!(self, Self::Countdown(_))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Ready {
     expanded: bool,
     toggled: bool,
-    stamp: Option<u32>,
+    approval: Option<Approval>,
 }
 
 type Response = Result<Ready, String>;
@@ -187,6 +215,11 @@ fn wait_for(
 }
 
 impl OverlayHost {
+    pub(crate) fn with_takeover(mut self, takeover: Takeover) -> Self {
+        self.takeover = takeover;
+        self
+    }
+
     pub(crate) fn border_enabled(&self) -> bool {
         self.options.border_enabled
     }
@@ -227,8 +260,8 @@ impl OverlayHost {
         })
     }
 
-    pub(crate) fn confirm_started(&self, epoch: u64, approval_stamp: Option<u32>) {
-        if approval_stamp.is_some() {
+    pub(crate) fn confirm_started(&self, epoch: u64, confirmed: bool) {
+        if confirmed {
             let _ =
                 self.takeover_epoch
                     .fetch_update(Ordering::AcqRel, Ordering::Acquire, |prior| {
@@ -244,6 +277,7 @@ impl OverlayHost {
 
     pub(crate) fn update(&self, update: VisualBannerUpdate) {
         let mut next = Ticket::from_update(update, self.options);
+        next.view.takeover = self.takeover;
         let Ok(mut current) = self.current.lock() else {
             return;
         };
@@ -267,6 +301,7 @@ impl OverlayHost {
         }
         if let Some(old) = current.ticket.as_ref() {
             next.view.expanded = old.view.expanded;
+            next.view.countdown = old.view.countdown;
             next.auto_fold = old.auto_fold;
             next.ask = old.ask;
             next.view.phase = old.view.phase;
@@ -311,7 +346,10 @@ impl OverlayHost {
         if takeover != 0 && epoch <= takeover {
             return Err("user_control:本次控制已经交还，不能继续旧操作".into());
         }
-        ticket.ask |= takeover != 0;
+        if takeover != 0 {
+            ticket.ask = true;
+            ticket.view.countdown = None;
+        }
         Ok(ticket)
     }
 
@@ -319,7 +357,7 @@ impl OverlayHost {
         &self,
         epoch: u64,
         valid: impl Fn() -> bool,
-    ) -> Result<Option<u32>, String> {
+    ) -> Result<Option<Approval>, String> {
         let ticket = self.ticket(epoch)?;
         let allowed = || self.allowed(epoch) && valid() && !ticket.disconnect.is_triggered();
         if !allowed() {
@@ -355,7 +393,10 @@ impl OverlayHost {
         {
             saved.view.expanded = result.expanded;
             saved.auto_fold &= !result.toggled;
-            Ok(result.stamp)
+            if ticket.view.countdown.is_none() && !result.approval.is_some_and(Approval::explicit) {
+                return Err("user_control:接管后需要本人明确同意".into());
+            }
+            Ok(result.approval)
         } else {
             Err("user_control:本次确认已经失效".into())
         }

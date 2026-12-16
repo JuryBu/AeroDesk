@@ -19,6 +19,8 @@ use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsD
 const DRIVE_FIXED: u32 = 3;
 const MAX_PATH_UNITS: usize = 32_768;
 
+mod app_paths;
+
 pub(super) struct ResolveError {
     pub(super) code: ErrorCode,
     pub(super) message: String,
@@ -463,6 +465,10 @@ pub(super) fn resolve(
                     search_group(std::env::split_paths(&path), name, with_document, allowed)?
                 {
                     found
+                } else if let Some(path) =
+                    allowed().then(|| app_paths::machine_path(name)).flatten()
+                {
+                    checked_executable(&path, name, with_document)?
                 } else {
                     match super::shell::find_unique_running_image_path(name, allowed) {
                         Ok(Some(live_path)) => checked_executable(&live_path, name, with_document)?,
@@ -471,7 +477,7 @@ pub(super) fn resolve(
                         }
                         _ => {
                             return Err(ResolveError::invalid(
-                                "系统目录、本地 PATH 与当前运行进程中均无法唯一解析这个应用名，请指定实际 .exe 的绝对路径",
+                                "系统目录、本地 PATH、已注册应用与当前运行进程中均无法唯一解析这个应用名，请指定实际 .exe 的绝对路径",
                             ))
                         }
                     }

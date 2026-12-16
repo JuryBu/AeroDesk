@@ -45,7 +45,7 @@ mod gestures;
 pub(crate) use cause::StopCause;
 pub(crate) use gestures::{gesture, Gesture};
 
-const DEFAULT_HOTKEY: &str = "Ctrl+Alt+Shift+Esc";
+use aerodesk_protocol::DEFAULT_EMERGENCY_HOTKEY as DEFAULT_HOTKEY;
 const HOTKEY_ID: i32 = 1;
 const RAW_WINDOW_CLASS: PCWSTR = w!("AeroDesk.InputMonitor");
 const HID_GENERIC: u16 = 1;
@@ -53,6 +53,7 @@ const INPUT_USAGES: [u16; 2] = [2, 6];
 const RAW_DEVICE_SIZE: u32 = size_of::<RAWINPUTDEVICE>() as u32;
 const WAIT_MS: u32 = 40;
 const STALE_MS: u64 = 400;
+const YIELD_MS: u64 = 80;
 const START_TIMEOUT: Duration = Duration::from_secs(2);
 
 static ACTIVE: Mutex<Weak<Monitor>> = Mutex::new(Weak::new());
@@ -79,8 +80,11 @@ struct Monitor {
     ready: AtomicBool,
     marker: usize,
     emergency: Hotkey,
+    any_input: bool,
     started: Instant,
     pulses: [AtomicU64; 2],
+    hooks_live: AtomicBool,
+    yield_until: AtomicU64,
     writer: Mutex<()>,
 }
 
@@ -92,6 +96,13 @@ impl Monitor {
     }
 
     fn interrupt(&self, cause: StopCause) {
+        if !accepts_interrupt(self.any_input, cause) {
+            if matches!(cause, StopCause::KeyboardHook | StopCause::MouseHook) {
+                self.yield_until
+                    .store(self.elapsed_ms() + YIELD_MS, Ordering::Release);
+            }
+            return;
+        }
         if !self.cancel.swap(true, Ordering::AcqRel) {
             (self.notify)(cause);
         }
@@ -115,10 +126,24 @@ impl Monitor {
     }
 
     fn healthy(&self) -> bool {
-        self.pulses.iter().all(|pulse| {
-            let last = pulse.load(Ordering::Acquire);
-            self.elapsed_ms().saturating_sub(last) <= STALE_MS
-        })
+        self.pulses
+            .iter()
+            .skip(usize::from(!self.hooks_live.load(Ordering::Acquire)))
+            .all(|pulse| {
+                let last = pulse.load(Ordering::Acquire);
+                self.elapsed_ms().saturating_sub(last) <= STALE_MS
+            })
+    }
+
+    fn yield_to_input(&self) -> bool {
+        let started = self.elapsed_ms();
+        while self.elapsed_ms() < self.yield_until.load(Ordering::Acquire) {
+            if self.stopped() || self.elapsed_ms().saturating_sub(started) >= 500 {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(4));
+        }
+        !self.stopped()
     }
 
     fn check(&self) -> Result<(), String> {
@@ -133,6 +158,9 @@ impl Monitor {
             self.stop();
             return Err("本次桌面输入已停止".into());
         }
+        if !self.yield_to_input() {
+            return Err("stale_ref:正在手动使用键鼠，先让出当前动作，请重新观察目标".into());
+        }
         Ok(())
     }
 }
@@ -145,11 +173,12 @@ pub struct InputGuard {
 impl InputGuard {
     pub fn start(
         cancel: Arc<AtomicBool>,
-        hotkey: &str,
+        takeover: Takeover,
         approved_stamp: Option<u32>,
         notify: impl Fn(StopCause) + Send + Sync + 'static,
     ) -> Result<Self, String> {
-        let hotkey = parse_hotkey(hotkey)?;
+        let hotkey = takeover.hotkey;
+        let any_input = takeover.any_input;
         if cancel.load(Ordering::Acquire) {
             return Err("本次桌面操控已取消".into());
         }
@@ -168,8 +197,11 @@ impl InputGuard {
                 ready: AtomicBool::new(false),
                 marker: next_marker(),
                 emergency: hotkey,
+                any_input,
                 started: Instant::now(),
                 pulses: [AtomicU64::new(0), AtomicU64::new(0)],
+                hooks_live: AtomicBool::new(any_input),
+                yield_until: AtomicU64::new(0),
                 writer: Mutex::new(()),
             });
             *active = Arc::downgrade(&monitor);
@@ -179,46 +211,83 @@ impl InputGuard {
             monitor,
             threads: Vec::with_capacity(2),
         };
-        let baseline = last_input_stamp()?;
-        if let Some(approved) = approved_stamp.filter(|approved| *approved != baseline) {
-            guard.monitor.interrupt(StopCause::StartupStamp(
-                baseline.wrapping_sub(approved) as i32
-            ));
-            return Err("确认后又检测到键鼠操作，本次不接管".into());
+        let mut pending = Vec::with_capacity(2);
+        let baseline = takeover.input_stamp(last_input_stamp)?;
+        if let Some(baseline) = baseline {
+            if let Some(approved) = approved_stamp.filter(|approved| *approved != baseline) {
+                guard.monitor.interrupt(StopCause::StartupStamp(
+                    baseline.wrapping_sub(approved) as i32
+                ));
+                return Err("确认后又检测到键鼠操作，本次不接管".into());
+            }
+            let (hooks, hooks_ready) = spawn_monitor(
+                &guard.monitor,
+                "aerodesk-input-hooks",
+                0,
+                Hooks::install,
+                |_| true,
+            )?;
+            guard.threads.push(hooks);
+            pending.push(hooks_ready);
         }
-        let (hooks, hooks_ready) = spawn_monitor(
-            &guard.monitor,
-            "aerodesk-input-hooks",
-            0,
-            Hooks::install,
-            |_| true,
-        )?;
-        guard.threads.push(hooks);
         let (raw, raw_ready) = spawn_monitor(
             &guard.monitor,
             "aerodesk-input-raw",
             1,
-            move || RawMonitor::install(hotkey),
+            move || RawMonitor::install(hotkey, any_input),
             RawMonitor::registered,
         )?;
         guard.threads.push(raw);
         let deadline = Instant::now() + START_TIMEOUT;
-        for readiness in [hooks_ready, raw_ready] {
+        pending.push(raw_ready);
+        for readiness in pending {
             readiness
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .map_err(|error| format!("键鼠接管监视未能启动：{error}"))??;
         }
-        let observed = last_input_stamp()?;
-        if observed != baseline {
-            guard.monitor.interrupt(StopCause::StartupStamp(
-                observed.wrapping_sub(baseline) as i32
-            ));
-            return Err("启动键鼠监视时检测到其它输入，本次不接管".into());
+        if let Some(baseline) = baseline {
+            let observed = last_input_stamp()?;
+            if observed != baseline {
+                guard.monitor.interrupt(StopCause::StartupStamp(
+                    observed.wrapping_sub(baseline) as i32
+                ));
+                return Err("启动键鼠监视时检测到其它输入，本次不接管".into());
+            }
+        } else if hotkey.pressed() {
+            guard.monitor.interrupt(StopCause::Emergency);
+            return Err("启动时已按下接管快捷键".into());
         }
         guard.monitor.ready.store(true, Ordering::Release);
         guard.monitor.check()?;
         Ok(guard)
     }
+
+    pub(crate) fn watch_after_approval(&mut self) -> Result<(), String> {
+        if self.monitor.any_input {
+            return Ok(());
+        }
+        let (hooks, ready) = spawn_monitor(
+            &self.monitor,
+            "aerodesk-input-yield",
+            0,
+            Hooks::install,
+            |_| true,
+        )?;
+        self.threads.push(hooks);
+        ready
+            .recv_timeout(START_TIMEOUT)
+            .map_err(|error| format!("输入让行监视未能启动：{error}"))??;
+        self.monitor.hooks_live.store(true, Ordering::Release);
+        Ok(())
+    }
+}
+
+pub(crate) fn yield_before_action() -> bool {
+    let monitor = match ACTIVE.lock() {
+        Ok(active) => active.upgrade(),
+        Err(_) => return false,
+    };
+    monitor.is_none_or(|monitor| monitor.yield_to_input())
 }
 
 impl Drop for InputGuard {
@@ -628,13 +697,15 @@ struct RawMonitor {
 }
 
 impl RawMonitor {
-    fn install(hotkey: Hotkey) -> Result<Self, String> {
-        if raw_registrations(|devices| {
-            devices.iter().any(|device| {
-                device.usUsagePage == HID_GENERIC
-                    && (device.usUsage == 0 || INPUT_USAGES.contains(&device.usUsage))
-            })
-        })? {
+    fn install(hotkey: Hotkey, any_input: bool) -> Result<Self, String> {
+        if any_input
+            && raw_registrations(|devices| {
+                devices.iter().any(|device| {
+                    device.usUsagePage == HID_GENERIC
+                        && (device.usUsage == 0 || INPUT_USAGES.contains(&device.usUsage))
+                })
+            })?
+        {
             return Err("进程已有键鼠 Raw Input 注册，本次不覆盖".into());
         }
         let module = instance()?;
@@ -674,10 +745,12 @@ impl RawMonitor {
         }
         .map_err(|error| format!("无法创建键鼠监视消息窗口：{error}"))?;
         monitor.window = Some(hwnd);
-        let devices = INPUT_USAGES.map(|usage| raw_device(usage, RIDEV_INPUTSINK, hwnd));
-        monitor.raw = true;
-        unsafe { RegisterRawInputDevices(&devices, RAW_DEVICE_SIZE) }
-            .map_err(|error| format!("无法注册 Raw Input 接管监视：{error}"))?;
+        if any_input {
+            let devices = INPUT_USAGES.map(|usage| raw_device(usage, RIDEV_INPUTSINK, hwnd));
+            unsafe { RegisterRawInputDevices(&devices, RAW_DEVICE_SIZE) }
+                .map_err(|error| format!("无法注册 Raw Input 接管监视：{error}"))?;
+            monitor.raw = true;
+        }
         unsafe { RegisterHotKey(Some(hwnd), HOTKEY_ID, hotkey.modifiers, hotkey.key) }
             .map_err(|error| format!("无法注册急停热键：{error}"))?;
         monitor.hotkey = true;
@@ -688,6 +761,9 @@ impl RawMonitor {
     }
 
     fn registered(&self) -> bool {
+        if !self.raw {
+            return self.hotkey && self.window.is_some();
+        }
         self.window.is_some_and(|hwnd| {
             raw_registrations(|devices| {
                 INPUT_USAGES
@@ -821,10 +897,91 @@ fn raw_registrations<Value>(
     ))
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Hotkey {
     modifiers: HOT_KEY_MODIFIERS,
     key: u32,
+}
+
+impl Hotkey {
+    fn pressed(self) -> bool {
+        let down = |key: u32| (unsafe { GetAsyncKeyState(key as i32) }) < 0;
+        let modifier = |key: VIRTUAL_KEY| down(u32::from(key.0));
+        down(self.key)
+            && [
+                (MOD_CONTROL, modifier(VK_CONTROL)),
+                (MOD_ALT, modifier(VK_MENU)),
+                (MOD_SHIFT, modifier(VK_SHIFT)),
+                (MOD_WIN, modifier(VK_LWIN) || modifier(VK_RWIN)),
+            ]
+            .into_iter()
+            .all(|(flag, held)| (self.modifiers.0 & flag.0 != 0) == held)
+    }
+
+    fn label(self) -> String {
+        let mut label = String::new();
+        for (flag, name) in [
+            (MOD_CONTROL, "Ctrl+"),
+            (MOD_ALT, "Alt+"),
+            (MOD_SHIFT, "Shift+"),
+            (MOD_WIN, "Win+"),
+        ] {
+            if self.modifiers.0 & flag.0 != 0 {
+                label.push_str(name);
+            }
+        }
+        if self.key == u32::from(VK_ESCAPE.0) {
+            label.push_str("Esc");
+        } else if self.key == u32::from(VK_PAUSE.0) {
+            label.push_str("Pause");
+        } else if self.key >= u32::from(VK_F1.0) {
+            label.push_str(&format!("F{}", self.key - u32::from(VK_F1.0) + 1));
+        } else {
+            label.push(self.key as u8 as char);
+        }
+        label
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Takeover {
+    hotkey: Hotkey,
+    pub(crate) any_input: bool,
+}
+
+impl Takeover {
+    pub fn parse(mode: &str, hotkey: &str) -> Result<Self, String> {
+        let any_input = match mode.trim() {
+            "hotkey" => false,
+            "any_input" => true,
+            _ => return Err("AERODESK_TAKEOVER 可选 hotkey 或 any_input".into()),
+        };
+        Ok(Self {
+            hotkey: parse_hotkey(hotkey)?,
+            any_input,
+        })
+    }
+
+    pub(crate) fn label(self) -> String {
+        self.hotkey.label()
+    }
+
+    fn input_stamp(
+        self,
+        read: impl FnOnce() -> Result<u32, String>,
+    ) -> Result<Option<u32>, String> {
+        self.any_input.then(read).transpose()
+    }
+}
+
+impl Default for Takeover {
+    fn default() -> Self {
+        Self::parse("hotkey", DEFAULT_HOTKEY).expect("默认接管键必须有效")
+    }
+}
+
+fn accepts_interrupt(any_input: bool, cause: StopCause) -> bool {
+    any_input || cause == StopCause::Emergency || !cause.is_takeover()
 }
 
 fn parse_hotkey(hotkey: &str) -> Result<Hotkey, String> {
@@ -997,6 +1154,95 @@ mod tests {
             ),
             1
         );
+    }
+
+    #[test]
+    fn physical_jitter_only_yields_and_hotkey_latches_once_without_a_desktop() {
+        let (sender, receiver) = mpsc::channel();
+        let monitor = Monitor {
+            cancel: Arc::new(AtomicBool::new(false)),
+            notify: Box::new(move |cause| sender.send(cause).unwrap()),
+            quit: unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
+                .and_then(owned)
+                .unwrap(),
+            stopped: AtomicBool::new(false),
+            ready: AtomicBool::new(true),
+            marker: 7,
+            emergency: Takeover::default().hotkey,
+            any_input: false,
+            started: Instant::now(),
+            pulses: [AtomicU64::new(0), AtomicU64::new(0)],
+            hooks_live: AtomicBool::new(false),
+            yield_until: AtomicU64::new(0),
+            writer: Mutex::new(()),
+        };
+        monitor.interrupt(StopCause::StartupStamp(1));
+        monitor.interrupt(StopCause::HeldInput);
+        assert_eq!(monitor.yield_until.load(Ordering::Acquire), 0);
+        monitor.interrupt(StopCause::MouseHook);
+        assert!(monitor.yield_until.load(Ordering::Acquire) >= YIELD_MS);
+        assert!(!monitor.stopped());
+        assert!(receiver.try_recv().is_err());
+        monitor.interrupt(StopCause::Emergency);
+        monitor.interrupt(StopCause::Emergency);
+        assert!(monitor.stopped());
+        assert!(!monitor.yield_to_input());
+        assert_eq!(receiver.try_recv().unwrap(), StopCause::Emergency);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn hotkey_only_does_not_sample_a_startup_stamp_or_take_over_on_input() {
+        let strict = Takeover::default();
+        let legacy = Takeover::parse("any_input", "").unwrap();
+        assert_eq!(
+            strict
+                .input_stamp(|| panic!("unexpected stamp read"))
+                .unwrap(),
+            None
+        );
+        assert_eq!(legacy.input_stamp(|| Ok(42)).unwrap(), Some(42));
+        for cause in [
+            StopCause::StartupStamp(1),
+            StopCause::KeyboardHook,
+            StopCause::MouseHook,
+            StopCause::ExternalKeyboard,
+            StopCause::ExternalMouse,
+            StopCause::RawKeyboard,
+            StopCause::RelativeMotion,
+            StopCause::AbsoluteMotion,
+            StopCause::ButtonOrWheel,
+            StopCause::HeldInput,
+        ] {
+            assert!(!accepts_interrupt(strict.any_input, cause), "{cause:?}");
+            assert!(accepts_interrupt(legacy.any_input, cause), "{cause:?}");
+        }
+        for cause in [
+            StopCause::Emergency,
+            StopCause::MonitorFault,
+            StopCause::GlowFault,
+        ] {
+            assert!(accepts_interrupt(strict.any_input, cause));
+            assert!(accepts_interrupt(legacy.any_input, cause));
+        }
+    }
+
+    #[test]
+    fn key_label_is_derived_from_the_registered_chord() {
+        assert_eq!(Takeover::default().label(), DEFAULT_HOTKEY);
+        assert!(Takeover::parse("unknown", "").is_err());
+        assert!(Takeover::parse("hotkey", "Ctrl+F12").is_err());
+        for (spec, normalized) in [
+            ("alt + CONTROL + shift + escape", "Ctrl+Alt+Shift+Esc"),
+            ("Win+ctrl+alt+Shift+Pause", "Ctrl+Alt+Shift+Win+Pause"),
+            ("shift + f24", "Shift+F24"),
+            ("ctrl+alt+p", "Ctrl+Alt+P"),
+            ("win+3", "Win+3"),
+        ] {
+            let parsed = Takeover::parse("hotkey", spec).unwrap();
+            assert_eq!(parsed.label(), normalized);
+            assert_eq!(Takeover::parse("hotkey", normalized).unwrap(), parsed);
+        }
     }
 
     #[test]

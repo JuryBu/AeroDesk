@@ -148,6 +148,63 @@ fn as_control(step: &Step) -> Result<Option<ControlAction<'_>>, ResultStep> {
     }))
 }
 
+fn verify_delayed_value(
+    reader: &mut impl Accessibility,
+    action: &ControlAction<'_>,
+    ready: &impl Fn() -> bool,
+    deadline: Instant,
+) -> ResultStep {
+    let Some(value) = action.value.filter(|_| action.action == "set_value") else {
+        return uncertain();
+    };
+    let mut expected = action.expect.cloned().unwrap_or_default();
+    expected.value_equals = Some(value.to_owned());
+    for delay in [12, 24, 48, 80] {
+        let wait = Duration::from_millis(delay);
+        if !ready() || deadline.saturating_duration_since(Instant::now()) <= wait {
+            break;
+        }
+        std::thread::sleep(wait);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if !ready() || remaining.is_zero() {
+            break;
+        }
+        let check = reader.control(
+            action.reference,
+            ("readback", None),
+            None,
+            Some(&expected),
+            remaining,
+            ready,
+        );
+        match check {
+            Ok(proof)
+                if proof.matched == Some(true)
+                    && ready()
+                    && Instant::now() < deadline
+                    && window_matches(expected.window_focused.as_deref()) =>
+            {
+                return ResultStep::Confirmed {
+                    evidence: evidence("uia_value"),
+                };
+            }
+            Err(reason) if reason.starts_with("precondition_failed:") => continue,
+            _ => {
+                return ResultStep::UnknownInFlight {
+                    reason:
+                        "控件已接收写入，复查时目标或读取连接失效。请查原操作号并重新观察，不要补写"
+                            .into(),
+                }
+            }
+        }
+    }
+    ResultStep::UnknownInFlight {
+        reason:
+            "控件已接收写入，但期限内读回的内容未与预期完全一致。请查原操作号并重新观察，不要补写"
+                .into(),
+    }
+}
+
 fn perform_control(
     reader: &mut impl Accessibility,
     action: ControlAction<'_>,
@@ -169,6 +226,7 @@ fn perform_control(
         .expect
         .and_then(|condition| condition.window_focused.as_deref())
         .filter(|window| !window_matches(Some(window)));
+    let deadline = Instant::now() + CONTROL_BUDGET;
     let result = reader.control(
         action.reference,
         (action.action, action.value),
@@ -178,6 +236,12 @@ fn perform_control(
         &ready,
     );
     match result {
+        Ok(proof)
+            if proof.check.as_deref() == Some("uia_value_pending")
+                && proof.matched == Some(false) =>
+        {
+            verify_delayed_value(reader, &action, &ready, deadline)
+        }
         Ok(submission) if submission.check.as_deref() == Some("uia_invoke_submitted") => {
             if let Some(window) = focus_change {
                 let deadline = Instant::now() + Duration::from_millis(600);
@@ -220,6 +284,9 @@ fn perform_control(
         {
             reject(reason)
         }
+        Err(_) if action.action == "set_value" => ResultStep::UnknownInFlight {
+            reason: "控件写入调用没有返回可核实的结果。请查原操作号并重新观察，不要补写".into(),
+        },
         _ => uncertain(),
     }
 }
