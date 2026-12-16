@@ -6,10 +6,11 @@ use std::time::Duration;
 
 use aerodesk_protocol::{
     decode_jsonl_line, encode_jsonl_line, ActBatchRequest, ActBatchResult, ActionEffect,
-    ActionPhase, AuthorizationScope, CallerCard, DataPaths, DisconnectSignal, ErrorCode,
-    HelloParams, HelloResult, IpcChannelKind, IpcRequest, IpcResponse, LaunchAppRequest,
-    LaunchAppResult, NextHint, ObserveRequest, ObserveResult, OperationRecordSummary,
-    PipeClientFactory, PipeConnection, PipeError, StatusRequest, StatusResult, WindowsRequest,
+    ActionPhase, AuthorizationScope, CallerCard, ControlAction, ControlRequest, DataPaths,
+    DisconnectSignal, ErrorCode, HelloParams, HelloResult, IpcChannelKind, IpcRequest,
+    IpcResponse, LaunchAppRequest, LaunchAppResult, NextHint, ObserveRequest, ObserveResult,
+    OperationRecordSummary, PipeClientFactory, PipeConnection, PipeError, SkillAction, SkillHint,
+    SkillRequest, SkillResult, SkillStatus, StatusRequest, StatusResult, WindowsRequest,
     WindowsResult, ZoomRequest, ZoomResult, MCP_SERVER_NAME, PROTOCOL_VERSION,
 };
 use serde_json::{json, Value};
@@ -86,6 +87,17 @@ impl McpStdioServer {
         self.eof_reached
             .as_ref()
             .is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }
+
+    fn scope_denies_write(&self) -> bool {
+        matches!(
+            self.config.enforced_scope,
+            Some(AuthorizationScope::ReadOnly)
+                | Some(AuthorizationScope::Restricted {
+                    allow_write: false,
+                    ..
+                })
+        )
     }
 
     pub fn run_stdio<R: BufRead, W: Write + Send + 'static>(
@@ -572,6 +584,7 @@ impl McpStdioServer {
             "desktop_act_batch" => self.call_act_batch(args),
             "desktop_launch_app" => self.call_launch_app(args),
             "desktop_control" => self.call_control(args),
+            "desktop_skill" => self.call_skill(args),
             unknown => mcp_tool_reply(
                 format!("工具 `{unknown}` 当前未开放，仅提供守护进程实际已实现并上报的工具。"),
                 json!({
@@ -587,7 +600,7 @@ impl McpStdioServer {
     }
 
     fn call_windows(&mut self, args: Value) -> Value {
-        let parsed: WindowsRequest = match serde_json::from_value(if args.is_null() {
+        let mut parsed: WindowsRequest = match serde_json::from_value(if args.is_null() {
             json!({})
         } else {
             args
@@ -607,22 +620,17 @@ impl McpStdioServer {
                 );
             }
         };
+        parsed.scope = self.config.enforced_scope.clone();
 
-        let id = self.alloc_ipc_id();
-        let req = IpcRequest {
-            id,
-            method: "desktop_windows".into(),
-            params: serde_json::to_value(&parsed).unwrap(),
-            caller: Some(self.config.caller.clone()),
-            channel: IpcChannelKind::Business,
-        };
-
-        match self.send_on_business(req) {
+        match self.send_readonly_with_reconnect(
+            "desktop_windows",
+            serde_json::to_value(&parsed).unwrap(),
+        ) {
             Ok(resp) => {
                 if let Some(val) = resp.result {
                     if let Ok(res) = serde_json::from_value::<WindowsResult>(val.clone()) {
                         let summary = if res.ok {
-                            if res.tray_items.is_empty() {
+                            let mut text = if res.tray_items.is_empty() {
                                 format!("已列出 {} 个窗口。", res.windows.len())
                             } else {
                                 format!(
@@ -630,7 +638,9 @@ impl McpStdioServer {
                                     res.windows.len(),
                                     res.tray_items.len()
                                 )
-                            }
+                            };
+                            append_skill_hints(&mut text, &res.skill_hints);
+                            text
                         } else if res.code == Some(ErrorCode::Busy) {
                             let holder = res
                                 .owner
@@ -671,7 +681,7 @@ impl McpStdioServer {
     }
 
     fn call_zoom(&mut self, args: Value) -> Value {
-        let parsed: ZoomRequest = match serde_json::from_value(args) {
+        let mut parsed: ZoomRequest = match serde_json::from_value(args) {
             Ok(p) => p,
             Err(e) => {
                 return mcp_tool_reply(
@@ -687,6 +697,21 @@ impl McpStdioServer {
                 );
             }
         };
+        // Always overwrite scope with bridge-enforced scope so model args can never widen privileges.
+        parsed.scope = self.config.enforced_scope.clone();
+        if parsed.copy_to_clipboard && self.scope_denies_write() {
+            return mcp_tool_reply(
+                "当前为只读权限范围，不允许将局部放大图写入剪贴板（copy_to_clipboard=true 已拦截）。",
+                json!({
+                    "ok": false,
+                    "code": ErrorCode::ScopeDenied,
+                    "next": NextHint::FixRequest,
+                    "message": "ReadOnly or non-write scope denies copy_to_clipboard=true on desktop_zoom."
+                }),
+                None,
+                false,
+            );
+        }
 
         let id = self.alloc_ipc_id();
         let req = IpcRequest {
@@ -716,7 +741,7 @@ impl McpStdioServer {
                             img.data_base64.clear();
                         }
                         let summary = if zoomed.ok {
-                            format!(
+                            let mut text = format!(
                                 "已从快照 `{}` 裁出局部放大图 `{}`。",
                                 zoomed.snapshot_id.as_deref().unwrap_or("-"),
                                 zoomed
@@ -724,7 +749,11 @@ impl McpStdioServer {
                                     .as_ref()
                                     .map(|i| i.image_id.as_str())
                                     .unwrap_or("-")
-                            )
+                            );
+                            if zoomed.copied_to_clipboard {
+                                text.push_str(" 已复制到剪贴板，可直接 Ctrl+V 粘贴。");
+                            }
+                            text
                         } else {
                             zoomed
                                 .message
@@ -858,11 +887,13 @@ impl McpStdioServer {
                                 .as_ref()
                                 .map(|w| w.title.as_str())
                                 .unwrap_or(&parsed.app);
-                            if res.reused {
+                            let mut text = if res.reused {
                                 format!("已复用并激活窗口「{win_title}」。")
                             } else {
                                 format!("已启动并核实窗口「{win_title}」就绪。")
-                            }
+                            };
+                            append_skill_hints(&mut text, &res.skill_hints);
+                            text
                         } else {
                             res.message
                                 .clone()
@@ -1092,7 +1123,7 @@ impl McpStdioServer {
     }
 
     fn call_observe(&mut self, args: Value) -> Value {
-        let parsed: ObserveRequest = match serde_json::from_value(if args.is_null() {
+        let mut parsed: ObserveRequest = match serde_json::from_value(if args.is_null() {
             json!({})
         } else {
             args
@@ -1112,6 +1143,21 @@ impl McpStdioServer {
                 );
             }
         };
+        // Always overwrite scope with bridge-enforced scope so model args can never widen privileges.
+        parsed.scope = self.config.enforced_scope.clone();
+        if parsed.copy_to_clipboard && self.scope_denies_write() {
+            return mcp_tool_reply(
+                "当前为只读权限范围，不允许将截图写入剪贴板（copy_to_clipboard=true 已拦截）。",
+                json!({
+                    "ok": false,
+                    "code": ErrorCode::ScopeDenied,
+                    "next": NextHint::FixRequest,
+                    "message": "ReadOnly or non-write scope denies copy_to_clipboard=true on desktop_observe."
+                }),
+                None,
+                false,
+            );
+        }
 
         let id = self.alloc_ipc_id();
         let req = IpcRequest {
@@ -1146,12 +1192,27 @@ impl McpStdioServer {
                                 .as_ref()
                                 .map(|w| w.title.as_str())
                                 .unwrap_or("当前窗口");
-                            format!(
+                            let mut text = format!(
                                 "已获取快照 `{}`（窗口：{}，控件 {} 项）。",
                                 obs.snapshot_id.as_deref().unwrap_or("-"),
                                 win_title,
                                 obs.elements.len()
-                            )
+                            );
+                            if let Some(url) = obs
+                                .page_url
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|u| !u.is_empty())
+                            {
+                                text.push_str(" 当前页面：");
+                                text.push_str(url);
+                                text.push('。');
+                            }
+                            if obs.copied_to_clipboard {
+                                text.push_str(" 已复制到剪贴板，可直接 Ctrl+V 粘贴。");
+                            }
+                            append_skill_hints(&mut text, &obs.skill_hints);
+                            text
                         } else if obs.code == Some(ErrorCode::Busy) {
                             let holder = obs
                                 .owner
@@ -1445,12 +1506,156 @@ impl McpStdioServer {
         }
     }
 
+    fn call_skill(&mut self, args: Value) -> Value {
+        let mut parsed: SkillRequest = match serde_json::from_value(if args.is_null() {
+            json!({})
+        } else {
+            args
+        }) {
+            Ok(p) => p,
+            Err(e) => {
+                return mcp_tool_reply(
+                    format!("desktop_skill 参数格式有误：{e}"),
+                    json!({
+                        "ok": false,
+                        "code": ErrorCode::InvalidParams,
+                        "next": NextHint::FixRequest,
+                        "message": format!("Invalid desktop_skill params: {e}")
+                    }),
+                    None,
+                    false,
+                );
+            }
+        };
+        // Always overwrite scope with bridge-enforced scope so model args can never widen privileges.
+        parsed.scope = self.config.enforced_scope.clone();
+
+        let is_readonly = matches!(parsed.action, SkillAction::List | SkillAction::Get);
+        let params_val = serde_json::to_value(&parsed).unwrap();
+        let send_res = if is_readonly {
+            self.send_readonly_with_reconnect("desktop_skill", params_val)
+        } else {
+            let id = self.alloc_ipc_id();
+            let req = IpcRequest {
+                id,
+                method: "desktop_skill".into(),
+                params: params_val,
+                caller: Some(self.config.caller.clone()),
+                channel: IpcChannelKind::Business,
+            };
+            self.send_on_business(req)
+        };
+
+        match send_res {
+            Ok(resp) => {
+                if let Some(val) = resp.result {
+                    if let Ok(res) = serde_json::from_value::<SkillResult>(val.clone()) {
+                        let summary = if res.ok {
+                            match res.action {
+                                SkillAction::List => {
+                                    if res.hints.is_empty() {
+                                        "当前没有匹配的已验证桌面经验。".into()
+                                    } else {
+                                        let mut text = format!(
+                                            "已找到 {} 条已验证桌面经验。",
+                                            res.hints.len()
+                                        );
+                                        append_skill_hints(&mut text, &res.hints);
+                                        text
+                                    }
+                                }
+                                SkillAction::Get => {
+                                    if let Some(s) = res.skill.as_ref() {
+                                        format!(
+                                            "已读取经验 `{}`（v{}，{}）：{}",
+                                            s.skill_id, s.version, s.title, s.summary_hint
+                                        )
+                                    } else {
+                                        "已返回桌面经验详情。".into()
+                                    }
+                                }
+                                SkillAction::Save => {
+                                    if let Some(s) = res.skill.as_ref() {
+                                        format!(
+                                            "已保存桌面经验 `{}`（v{}，{}）。",
+                                            s.skill_id, s.version, s.title
+                                        )
+                                    } else {
+                                        "已保存桌面经验。".into()
+                                    }
+                                }
+                                SkillAction::Mark => {
+                                    if let Some(s) = res.skill.as_ref() {
+                                        let status_label = match s.status {
+                                            SkillStatus::Active => "生效中",
+                                            SkillStatus::Draft => "草稿",
+                                            SkillStatus::Stale => "已过时",
+                                            SkillStatus::RolledBack => "已回滚",
+                                        };
+                                        format!(
+                                            "已更新经验 `{}` 验证记录（成功 {} 次，失败 {} 次，状态：{}）。",
+                                            s.skill_id,
+                                            s.stats.success_count,
+                                            s.stats.failure_count,
+                                            status_label
+                                        )
+                                    } else {
+                                        "已更新桌面经验验证记录。".into()
+                                    }
+                                }
+                                SkillAction::Rollback => {
+                                    if let Some(s) = res.skill.as_ref() {
+                                        format!(
+                                            "已回滚桌面经验 `{}` 至 v{}。",
+                                            s.skill_id, s.version
+                                        )
+                                    } else {
+                                        "已回滚桌面经验。".into()
+                                    }
+                                }
+                            }
+                        } else {
+                            res.message
+                                .clone()
+                                .unwrap_or_else(|| "桌面经验操作未成功，请按提示核对后重试。".into())
+                        };
+                        return mcp_tool_reply(summary, val, None, false);
+                    }
+                    return mcp_tool_reply("已返回桌面经验结果。", val, None, false);
+                }
+                let err = resp.error.unwrap_or(aerodesk_protocol::IpcError {
+                    code: ErrorCode::InternalError,
+                    message: "empty daemon response".into(),
+                });
+                mcp_tool_reply(
+                    format!("桌面经验操作失败：{}", err.message),
+                    json!({"ok": false, "code": err.code, "message": err.message}),
+                    None,
+                    err.code == ErrorCode::InternalError,
+                )
+            }
+            Err(send_err) => {
+                let (code, next, summary, msg) = classify_non_mutating_pipe_error(send_err);
+                mcp_tool_reply(
+                    summary,
+                    json!({"ok": false, "code": code, "next": next, "message": msg}),
+                    None,
+                    code == ErrorCode::InternalError,
+                )
+            }
+        }
+    }
+
     fn call_control(&mut self, args: Value) -> Value {
+        let parsed = match parse_mcp_control_request(args) {
+            Ok(p) => p,
+            Err(reply) => return reply,
+        };
         let id = self.alloc_ipc_id();
         let req = IpcRequest {
             id,
             method: "desktop_control".into(),
-            params: args,
+            params: serde_json::to_value(&parsed).unwrap(),
             caller: Some(self.config.caller.clone()),
             channel: IpcChannelKind::Control,
         };
@@ -1533,10 +1738,14 @@ fn dispatch_control_fast_lane(
     args: Value,
     timeout: Duration,
 ) -> Value {
+    let parsed = match parse_mcp_control_request(args) {
+        Ok(p) => p,
+        Err(reply) => return reply,
+    };
     let req = IpcRequest {
         id: ipc_id,
         method: "desktop_control".into(),
-        params: args,
+        params: serde_json::to_value(&parsed).unwrap(),
         caller: Some(caller.clone()),
         channel: IpcChannelKind::Control,
     };
@@ -1635,6 +1844,67 @@ fn classify_non_mutating_pipe_error(err: RpcSendError) -> (ErrorCode, NextHint, 
             format!("与 AeroDesk 后台通信发生底层错误：{msg}"),
             msg,
         ),
+    }
+}
+
+/// Validates `desktop_control` arguments at the MCP boundary.
+/// Strictly blocks internal daemon-only actions (`remote_hold` / `remote_release`) before touching the control pipe.
+fn parse_mcp_control_request(args: Value) -> Result<ControlRequest, Value> {
+    let parsed: ControlRequest = serde_json::from_value(if args.is_null() {
+        json!({})
+    } else {
+        args
+    })
+    .map_err(|e| {
+        mcp_tool_reply(
+            format!("desktop_control 参数格式有误：{e}"),
+            json!({
+                "ok": false,
+                "code": ErrorCode::InvalidParams,
+                "next": NextHint::FixRequest,
+                "message": format!("Invalid desktop_control params: {e}")
+            }),
+            None,
+            false,
+        )
+    })?;
+
+    match parsed.action {
+        ControlAction::Pause
+        | ControlAction::Resume
+        | ControlAction::Stop
+        | ControlAction::Release => Ok(parsed),
+        ControlAction::RemoteHold | ControlAction::RemoteRelease => Err(mcp_tool_reply(
+            "MCP 通道不允许调用内部控制动作（仅支持 pause/resume/stop/release）。",
+            json!({
+                "ok": false,
+                "code": ErrorCode::InvalidParams,
+                "next": NextHint::FixRequest,
+                "message": "MCP desktop_control only allows pause, resume, stop, or release; remote_hold/remote_release are internal-only."
+            }),
+            None,
+            false,
+        )),
+    }
+}
+
+/// Appends ultra-compact proactive experience hints to tool text summaries so models never miss them.
+fn append_skill_hints(summary: &mut String, hints: &[SkillHint]) {
+    for hint in hints {
+        summary.push_str("\n💡 经验提示：[");
+        summary.push_str(&hint.skill_id);
+        summary.push_str("] ");
+        summary.push_str(&hint.summary_hint);
+        if let Some(cp) = hint
+            .checkpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            summary.push_str("（核验：");
+            summary.push_str(cp);
+            summary.push('）');
+        }
     }
 }
 

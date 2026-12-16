@@ -1,0 +1,277 @@
+use super::*;
+
+fn ticket(epoch: u64) -> VisualBannerUpdate {
+    VisualBannerUpdate {
+        epoch,
+        caller_label: "试用助手".into(),
+        task_summary: "浏览测试页面".into(),
+        step_note: None,
+        preauthorized: false,
+        require_approval: None,
+        expanded_panel: None,
+        disconnect: DisconnectSignal::new(),
+    }
+}
+
+#[test]
+fn start_policy_is_evaluated_once_per_existing_session() {
+    let mut request = ticket(3);
+    let options = VisualOptions::default();
+    assert!(Ticket::from_update(request.clone(), options).ask);
+    request.preauthorized = true;
+    let host = OverlayHost::default();
+    host.update(request.clone());
+    assert_eq!(host.approve(3, || true).unwrap(), None);
+    request.preauthorized = false;
+    request.step_note = Some("第二次观察".into());
+    host.update(request);
+    assert!(!host.ticket(3).unwrap().ask);
+    host.update(ticket(4));
+    assert!(host.ticket(4).unwrap().ask);
+    assert!(host.ticket(3).is_err());
+}
+
+#[test]
+fn physical_handoff_survives_dead_bridge_until_a_fresh_start_is_confirmed() {
+    let host = OverlayHost::new(VisualOptions {
+        require_approval: false,
+        ..Default::default()
+    });
+    let active = Arc::new(AtomicU64::new(5));
+    let seen = Arc::new(AtomicU64::new(0));
+    let pending = seen.clone();
+    let signal = host.takeover_signal(active.clone(), move |epoch| {
+        pending.store(epoch, Ordering::Release);
+    });
+    let offered = |epoch| {
+        let mut request = ticket(epoch);
+        request.caller_label = format!("测试调用方 {epoch}");
+        request.preauthorized = true;
+        request.require_approval = Some(false);
+        host.update(request);
+    };
+    offered(5);
+    assert_eq!(host.approve(5, || true).unwrap(), None);
+    signal(5);
+    assert_eq!(seen.load(Ordering::Acquire), 5);
+    assert!(host.ticket(5).is_err());
+    host.finish_before(6, true);
+    active.store(7, Ordering::Release);
+    offered(7);
+    assert!(host.ticket(7).unwrap().ask);
+    host.confirm_started(7, None);
+    assert!(host.ticket(7).unwrap().ask);
+    host.finish_before(8, true);
+    active.store(9, Ordering::Release);
+    offered(9);
+    assert!(host.ticket(9).unwrap().ask);
+    host.confirm_started(9, Some(0));
+    signal(5);
+    assert!(!host.ticket(9).unwrap().ask);
+    host.mark_release(9);
+    host.finish_before(10, false);
+    active.store(11, Ordering::Release);
+    offered(11);
+    assert_eq!(host.approve(11, || true).unwrap(), None);
+}
+
+#[test]
+fn late_start_confirmation_cannot_consume_a_new_takeover() {
+    let host = OverlayHost::new(VisualOptions {
+        require_approval: false,
+        ..Default::default()
+    });
+    let active = Arc::new(AtomicU64::new(12));
+    let signal = host.takeover_signal(active.clone(), |_| {});
+    host.update(ticket(12));
+    signal(12);
+    host.confirm_started(12, Some(8));
+    host.finish_before(13, true);
+    active.store(14, Ordering::Release);
+    host.update(ticket(14));
+    assert!(host.ticket(14).unwrap().ask);
+    signal(14);
+    host.confirm_started(13, Some(23));
+    host.finish_before(15, true);
+    host.update(ticket(16));
+    assert!(host.ticket(16).unwrap().ask);
+}
+
+#[test]
+fn cancellation_and_late_response_never_start_a_new_control_session() {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    sender
+        .send(Ok(Ready {
+            expanded: true,
+            toggled: false,
+            stamp: Some(2),
+        }))
+        .unwrap();
+    let called = std::cell::Cell::new(false);
+    assert!(
+        wait_for(receiver, Instant::now() + Duration::from_secs(1), || {
+            !called.replace(true)
+        })
+        .is_err()
+    );
+    let (reply, receiver) = mpsc::sync_channel(1);
+    assert!(wait_for(receiver, Instant::now(), || true)
+        .unwrap_err()
+        .starts_with("user_control:"));
+    assert!(reply
+        .send(Ok(Ready {
+            expanded: true,
+            toggled: false,
+            stamp: None
+        }))
+        .is_err());
+    let host = OverlayHost::default();
+    let update = ticket(1);
+    update.disconnect.trigger();
+    host.update(update);
+    assert!(host.approve(1, || true).is_err());
+}
+
+#[test]
+fn second_request_cannot_replace_the_pending_confirmation_or_its_disconnect() {
+    let host = OverlayHost::default();
+    let first = ticket(8);
+    host.update(first.clone());
+    let _pending = host.reserve().unwrap();
+    let mut other = ticket(8);
+    other.preauthorized = true;
+    other.task_summary = "不相关的操作".into();
+    other.disconnect.trigger();
+    host.update(other);
+    assert!(host.connected(8));
+    let saved = host.ticket(8).unwrap();
+    assert!(saved.ask);
+    assert_eq!(saved.view.summary, first.task_summary);
+    first.disconnect.trigger();
+    assert!(!host.connected(8));
+}
+
+#[test]
+fn remote_hold_and_stale_release_cannot_rearm_old_epoch() {
+    let host = OverlayHost::default();
+    host.update(ticket(12));
+    let pending = host.reserve().unwrap();
+    assert!(host.reserve().is_err());
+    host.set_hold(true);
+    host.finish_before(13, true);
+    assert!(!host.allowed(13));
+    host.set_hold(false);
+    host.update(ticket(12));
+    assert!(host.ticket(12).is_err());
+    drop(pending);
+    host.update(ticket(14));
+    host.mark_release(12);
+    host.finish_before(13, false);
+    assert!(host.ticket(14).is_ok());
+    assert!(!host.current.lock().unwrap().releasing);
+    assert!(host.reserve().is_ok());
+}
+
+#[test]
+fn only_a_live_explicit_release_can_report_a_normal_end() {
+    for (live, release, interrupted, phase) in [
+        (false, true, false, Phase::Stopped),
+        (true, true, true, Phase::Stopped),
+        (true, false, false, Phase::Stopped),
+        (true, true, false, Phase::Released),
+    ] {
+        let mut current = Current {
+            ticket: Some(Ticket::from_update(ticket(10), VisualOptions::default())),
+            releasing: release,
+            live: if live { Some(Arc::new(|| {})) } else { None },
+        };
+        assert_eq!(current.finish_before(11, interrupted).unwrap().phase, phase);
+        assert!(current.finish_before(11, false).is_none());
+    }
+}
+
+#[test]
+fn visual_fields_are_bounded_single_line_and_not_direction_overrides() {
+    assert_eq!(label("\t甲\u{202e}\n乙丙", "默认", 2), "甲乙");
+    assert_eq!(label("\n\r ", "默认", 16), "默认");
+}
+
+#[test]
+fn render_real_layout_into_memory_without_a_desktop_window() {
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, SelectObject,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
+    };
+    let mut view = ticket(23);
+    view.task_summary = "查看指定页面并整理截图".into();
+    view.step_note = Some("核对窗口与本次截图".into());
+    let mut view = Ticket::from_update(view, VisualOptions::default()).view;
+    for (name, phase, expanded) in [
+        ("request", Phase::Request, true),
+        ("ready", Phase::Settling, true),
+        ("active", Phase::Active, true),
+        ("compact", Phase::Active, false),
+        ("released", Phase::Released, false),
+        ("stopped", Phase::Stopped, false),
+    ] {
+        view.phase = phase;
+        view.expanded = expanded;
+        let layout = paint::Layout::new(&view, 144, 1920);
+        let (width, height) = (layout.width, layout.height);
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (draw, mut pixels) = unsafe {
+            let memory = CreateCompatibleDC(None);
+            assert!(!memory.is_invalid());
+            let mut pointer = std::ptr::null_mut();
+            let bitmap =
+                CreateDIBSection(Some(memory), &info, DIB_RGB_COLORS, &mut pointer, None, 0)
+                    .unwrap();
+            assert!(!pointer.is_null());
+            let length = (width * height * 4) as usize;
+            std::ptr::write_bytes(pointer.cast::<u8>(), 240, length);
+            let previous = SelectObject(memory, HGDIOBJ(bitmap.0));
+            assert!(!previous.is_invalid());
+            let draw = layout.draw(memory, &view);
+            let _ = GdiFlush();
+            let pixels = std::slice::from_raw_parts(pointer.cast::<u8>(), length).to_vec();
+            SelectObject(memory, previous);
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(memory);
+            (draw, pixels)
+        };
+        draw.unwrap();
+        assert!(
+            pixels
+                .chunks_exact(4)
+                .filter(|pixel| pixel[1] < 160)
+                .count()
+                > 20,
+            "{name}"
+        );
+        if let Some(folder) = std::env::var_os("AERODESK_LAYOUT_PROOFS") {
+            use std::io::Write;
+            for pixel in pixels.chunks_exact_mut(4) {
+                pixel[3] = 255;
+            }
+            let encoded =
+                crate::capture::test_png(width as u32, height as u32, &pixels, width as usize * 4)
+                    .unwrap();
+            let path = std::path::Path::new(&folder).join(format!("{name}.png"));
+            std::fs::File::create_new(path)
+                .unwrap()
+                .write_all(&encoded)
+                .unwrap();
+        }
+    }
+}

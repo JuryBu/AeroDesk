@@ -77,6 +77,80 @@ struct Probe {
     checks: usize,
 }
 
+#[test]
+fn transfer_requires_a_unique_live_heading_and_the_transfer_composer() {
+    let (mut window, mut elements) = fixture();
+    window.app = "CatLink.exe".into();
+    window.title = "会话：不能按标题猜".into();
+    elements[0].role = "Edit".into();
+    elements[0].name = "输入备忘文字，或粘贴图片/拖拽文件实现手机↔电脑双向互传".into();
+    elements[1].role = "Text".into();
+    elements[1].name = "文件传输助手".into();
+    elements[1].aria_role = Some("heading".into());
+    elements[2].bounds = [0, 653, 36, 36];
+    let target = |items: &[UiElementSummary], activated| {
+        transfer_header(&window, items, &items[0], &items[activated])
+            .map(|item| item.name.to_owned())
+    };
+    for activated in [0, 2] {
+        assert_eq!(
+            target(&elements, activated).as_deref(),
+            Some("文件传输助手")
+        );
+    }
+    for keys in [vec!["Enter".into()], vec!["Ctrl".into(), "Enter".into()]] {
+        let hotkey = Step::Hotkey {
+            keys,
+            target: None,
+            before: None,
+            expect: None,
+        };
+        let intent = action_info(&hotkey, &window, Some(&elements[0]))
+            .critical_action
+            .unwrap();
+        assert_eq!(intent.kind, Kind::SendMessage);
+        assert!(intent.recipient_or_target.is_none());
+    }
+    let mut altered = elements.clone();
+    altered.push(elements[1].clone());
+    assert!(target(&altered, 2).is_none());
+    altered.pop();
+    altered[1].aria_role = None;
+    assert!(target(&altered, 2).is_none());
+    altered[1] = elements[1].clone();
+    altered[1].bounds[0] = -860;
+    assert!(target(&altered, 2).is_none());
+    altered[1] = elements[1].clone();
+    altered[1].name.push_str("副本");
+    assert!(target(&altered, 2).is_none());
+    elements[0].name = "输入消息（端到端加密）".into();
+    assert!(catlink_composer(&window, &elements[0]));
+    assert!(target(&elements, 2).is_none());
+
+    // Live CatLink layout regression: 5 composer toolbar icons push the textarea ~300px right of
+    // the chat-pane left edge where the `<h1>文件传输助手</h1>` sits, while still excluding left sidebar.
+    let mut live_win = window.clone();
+    live_win.bounds = [376, 185, 1830, 1170];
+    let mut live_draft = elements[0].clone();
+    live_draft.name = "输入备忘文字，或粘贴图片/拖拽文件实现手机↔电脑双向互传".into();
+    live_draft.bounds = [1309, 1260, 734, 55];
+    let mut live_heading = elements[1].clone();
+    live_heading.bounds = [1009, 273, 122, 31];
+    let mut live_send = elements[2].clone();
+    live_send.bounds = [2049, 1266, 44, 43];
+    let live_items = vec![live_draft.clone(), live_heading.clone(), live_send.clone()];
+    assert_eq!(
+        transfer_header(&live_win, &live_items, &live_draft, &live_send)
+            .map(|item| item.name.as_str()),
+        Some("文件传输助手")
+    );
+    // Sidebar heading with the same name MUST still be rejected
+    let mut sidebar_heading = live_heading;
+    sidebar_heading.bounds = [520, 273, 122, 31];
+    let sidebar_items = vec![live_draft.clone(), sidebar_heading, live_send.clone()];
+    assert!(transfer_header(&live_win, &sidebar_items, &live_draft, &live_send).is_none());
+}
+
 impl Accessibility for Probe {
     fn inspect(
         &mut self,

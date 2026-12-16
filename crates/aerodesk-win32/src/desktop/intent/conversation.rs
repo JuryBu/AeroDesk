@@ -11,6 +11,84 @@ pub(super) fn group_editor(window: &WindowSummary, element: &UiElementSummary) -
     is_qq(window) && element.role == "Group" && element.editable && element.focused
 }
 
+pub(super) fn is_catlink(window: &WindowSummary) -> bool {
+    window.app.eq_ignore_ascii_case("catlink.exe") || window.app.eq_ignore_ascii_case("catlink")
+}
+
+fn transfer_prompt(label: &str) -> bool {
+    matches!(
+        label.trim(),
+        "输入备忘文字，或粘贴图片/拖拽文件实现手机↔电脑双向互传" | "发文字或文件..."
+    )
+}
+
+pub(super) fn catlink_composer(window: &WindowSummary, editor: &UiElementSummary) -> bool {
+    if !is_catlink(window) || !editor.editable || !editor.focused {
+        return false;
+    }
+    let name = editor.name.trim();
+    transfer_prompt(name)
+        || name.starts_with("输入消息（")
+        || name.starts_with("发消息或 @引用")
+        || (name.is_empty()
+            && editor.aria_role.as_deref() != Some("searchbox")
+            && i64::from(editor.bounds[1])
+                > i64::from(window.bounds[1]) + i64::from(window.bounds[3]) / 2)
+}
+
+fn transfer_header<'tree>(
+    window: &WindowSummary,
+    elements: &'tree [UiElementSummary],
+    draft: &UiElementSummary,
+    activated: &UiElementSummary,
+) -> Option<&'tree UiElementSummary> {
+    if !catlink_composer(window, draft)
+        || !inside(window.bounds, draft.bounds)
+        || !inside(window.bounds, activated.bounds)
+    {
+        return None;
+    }
+    let [left, top, width, height] = window.bounds.map(i64::from);
+    let [editor_left, editor_top, editor_width, editor_height] = draft.bounds.map(i64::from);
+    if editor_top < top + height / 2 || editor_width < width / 8 {
+        return None;
+    }
+    if activated.editable {
+        if !activated.focused || activated.bounds != draft.bounds || activated.name != draft.name {
+            return None;
+        }
+    } else {
+        let [button_left, button_top, button_width, button_height] =
+            activated.bounds.map(i64::from);
+        let middle = button_top + button_height / 2;
+        if activated.role != "Button"
+            || activated.name.trim() != "发送"
+            || button_left + button_width / 2 <= editor_left + editor_width / 2
+            || middle < editor_top
+            || middle >= editor_top + editor_height
+        {
+            return None;
+        }
+    }
+    let mut headings = elements.iter().filter(|item| {
+        let [title_left, title_top, title_width, title_height] = item.bounds.map(i64::from);
+        let middle = title_left + title_width / 2;
+        item.aria_role.as_deref() == Some("heading")
+            && item.element_ref.snapshot_id == draft.element_ref.snapshot_id
+            && inside(window.bounds, item.bounds)
+            && title_top + title_height <= top + height / 4
+            && middle >= left + width / 4
+            && middle >= editor_left - width / 4
+            && middle < left + width
+    });
+    let heading = headings.next()?;
+    if headings.next().is_some() || heading.name != "文件传输助手" || !transfer_prompt(&draft.name)
+    {
+        return None;
+    }
+    Some(heading)
+}
+
 fn inside([left, top, width, height]: [i32; 4], [x0, y0, size_x, size_y]: [i32; 4]) -> bool {
     size_x > 0
         && size_y > 0
@@ -86,7 +164,10 @@ pub(super) fn bind(
     let (Some(draft), None) = (drafts.next(), drafts.next()) else {
         return Ok(());
     };
-    let matched = if intent.recipient_or_target.is_none() {
+    let transfer = is_catlink(window);
+    let matched = if transfer && intent.recipient_or_target.is_none() {
+        transfer_header(window, elements, draft, activated)
+    } else if intent.recipient_or_target.is_none() {
         header(window, elements, draft, activated)
     } else {
         None
@@ -102,7 +183,7 @@ pub(super) fn bind(
     if let Some(anchor) = matched {
         reader.control(
             &anchor.element_ref,
-            ("check_header", None),
+            (if transfer { "check" } else { "check_header" }, None),
             None,
             None,
             timeout,

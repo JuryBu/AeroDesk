@@ -1,10 +1,9 @@
 use std::time::{Duration, Instant};
-use std::{fmt, ptr, slice, thread};
+use std::{fmt, slice, thread};
 
-use aerodesk_protocol::{ImagePayload, MAX_JSONL_LINE_BYTES};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use aerodesk_protocol::ImagePayload;
 use windows::core::{Error as WinError, Interface};
-use windows::Win32::Foundation::{HGLOBAL, HMODULE, RPC_E_CHANGED_MODE};
+use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BOX,
@@ -22,20 +21,15 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT,
     DXGI_OUTDUPL_FRAME_INFO,
 };
-use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
-    IWICImagingFactory, WICBitmapEncoderNoCache,
-};
-use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
-    STREAM_SEEK_END, STREAM_SEEK_SET,
-};
 use windows::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 
+pub(crate) mod clipboard;
+#[cfg(test)]
+pub(crate) use overview::clipboard_png as test_png;
 mod matching;
+mod overview;
 mod zoom;
 
 pub(crate) const FRAME_LIFETIME: Duration = Duration::from_secs(30);
@@ -44,7 +38,6 @@ const POINTER_RETRY_DELAY: Duration = Duration::from_millis(8);
 const MAX_PIXELS: u64 = 16 * 1024 * 1024;
 const MAX_EDGE: i32 = 16_384;
 const PIXEL_BYTES: usize = 4;
-const MAX_PNG_BYTES: u64 = ((MAX_JSONL_LINE_BYTES - 64 * 1024) / 4 * 3) as u64;
 
 #[derive(Default)]
 pub struct Capture {
@@ -85,25 +78,9 @@ impl Capture {
             }
         }
         let frame = self.frame.as_mut().ok_or("没有可编码的桌面帧")?;
-        let [width, height] = bounds.size();
-        if frame.encoded.is_none() {
-            frame.encoded = Some(encode_png(
-                width,
-                height,
-                &frame.pixels,
-                width as usize * PIXEL_BYTES,
-            )?);
-        }
+        let payload = frame.overview(snapshot_id)?;
         self.original = Some((snapshot_id.into(), Instant::now()));
-        Ok(ImagePayload {
-            image_id: format!("{snapshot_id}:image"),
-            mime_type: "image/png".into(),
-            width,
-            height,
-            virtual_origin: [bounds.left, bounds.top],
-            scale: [1.0, 1.0],
-            data_base64: frame.encoded.as_ref().ok_or("PNG 编码结果缺失")?.clone(),
-        })
+        Ok(payload)
     }
 
     fn refresh(&mut self, bounds: Rect, started_at: Instant) -> GrabResult<()> {
@@ -124,6 +101,13 @@ impl Capture {
                 && frame.outputs.iter().all(|output| output.has_pixels)
         });
         if !keep_frame {
+            if let (Some(frame), [target]) = (self.frame.as_mut(), targets.as_slice()) {
+                if acquire_wait_ms(false, started_at.elapsed()).is_some()
+                    && frame.retarget_pending(bounds, target)?
+                {
+                    return Ok(());
+                }
+            }
             self.frame = None;
             self.frame = Some(Frame::open(bounds, targets)?);
         }
@@ -384,7 +368,7 @@ struct Frame {
     bounds: Rect,
     outputs: Vec<OutputCapture>,
     pixels: Vec<u8>,
-    encoded: Option<String>,
+    encoded: Option<(overview::Encoding, String)>,
 }
 
 impl Frame {
@@ -396,13 +380,8 @@ impl Frame {
     }
 
     fn open(bounds: Rect, targets: Vec<Target>) -> GrabResult<Self> {
-        let [width, height] = bounds.size();
-        let length = width as usize * height as usize * PIXEL_BYTES;
         let mut pixels = Vec::new();
-        pixels
-            .try_reserve_exact(length)
-            .map_err(|_| GrabError::Invalid("不能为抓取区域分配像素缓冲"))?;
-        pixels.resize(length, 0);
+        clear_canvas(&mut pixels, bounds)?;
 
         let mut devices: Vec<((u32, i32), Device)> = Vec::new();
         let mut outputs = Vec::with_capacity(targets.len());
@@ -424,6 +403,57 @@ impl Frame {
             encoded: None,
         })
     }
+
+    fn retarget_pending(&mut self, bounds: Rect, target: &Target) -> GrabResult<bool> {
+        let [output] = self.outputs.as_mut_slice() else {
+            return Ok(false);
+        };
+        if bounds == self.bounds || output.key != target.key || !output.has_pixels {
+            return Ok(false);
+        }
+        self.encoded = None;
+        output.has_pixels = false;
+        let tile = Tile::new(bounds, target.key.rect, target.overlap, target.key.rotation);
+        let pixels = &mut self.pixels;
+        let (_, staging) = output.read_frame(false, 0, |resource| {
+            let texture = output.desktop_texture(resource)?;
+            let staging = if tile.size() == output.tile.size() {
+                output.staging.clone()
+            } else {
+                output.device.staging_texture(tile.size())?
+            };
+            {
+                let mapped = output.map_staging(&texture, &tile, &staging)?;
+                clear_canvas(pixels, bounds)?;
+                let stride = bounds.size()[0] as usize * PIXEL_BYTES;
+                tile.paint(pixels, stride, |row| mapped.row(row));
+            }
+            Ok(staging)
+        })?;
+        let Some(staging) = staging else {
+            return Ok(false);
+        };
+        output.staging = staging;
+        output.tile = tile;
+        output.has_pixels = true;
+        self.bounds = bounds;
+        Ok(true)
+    }
+}
+
+fn clear_canvas(pixels: &mut Vec<u8>, bounds: Rect) -> GrabResult<()> {
+    let [width, height] = bounds.size();
+    let length = width as usize * height as usize * PIXEL_BYTES;
+    if pixels.len() == length {
+        pixels.fill(0);
+    } else {
+        *pixels = Vec::new();
+        pixels
+            .try_reserve_exact(length)
+            .map_err(|_| GrabError::Invalid("不能为抓取区域分配像素缓冲"))?;
+        pixels.resize(length, 0);
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -453,6 +483,29 @@ impl Device {
             device: device.ok_or(GrabError::Invalid("D3D11 未返回设备"))?,
             context: context.ok_or(GrabError::Invalid("D3D11 未返回设备上下文"))?,
         })
+    }
+
+    fn staging_texture(&self, [width, height]: [u32; 2]) -> GrabResult<ID3D11Texture2D> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut staging = None;
+        win("CreateTexture2D", unsafe {
+            self.device.CreateTexture2D(&desc, None, Some(&mut staging))
+        })?;
+        staging.ok_or(GrabError::Invalid("D3D11 未返回裁片纹理"))
     }
 }
 
@@ -513,13 +566,19 @@ enum FrameAction {
     Unavailable,
 }
 
-fn frame_action(info: Option<&DXGI_OUTDUPL_FRAME_INFO>, has_pixels: bool) -> FrameAction {
-    match info {
+fn frame_action(
+    info: Option<&DXGI_OUTDUPL_FRAME_INFO>,
+    has_pixels: bool,
+) -> GrabResult<FrameAction> {
+    if info.is_some_and(|info| info.ProtectedContentMaskedOut.as_bool()) {
+        return Err(GrabError::Invalid("DXGI 报告存在被遮挡的受保护内容"));
+    }
+    Ok(match info {
         Some(info) if info.LastPresentTime != 0 => FrameAction::Copy,
         _ if has_pixels => FrameAction::Reuse,
         Some(_) => FrameAction::Retry,
         None => FrameAction::Unavailable,
-    }
+    })
 }
 
 fn acquire_wait_ms(has_pixels: bool, elapsed: Duration) -> Option<u32> {
@@ -551,29 +610,7 @@ impl OutputCapture {
             return Err(GrabError::Changed);
         }
         let tile = Tile::new(bounds, key.rect, target.overlap, key.rotation);
-        let [width, height] = tile.size();
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: width,
-            Height: height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            MiscFlags: 0,
-        };
-        let mut staging = None;
-        win("CreateTexture2D", unsafe {
-            device
-                .device
-                .CreateTexture2D(&desc, None, Some(&mut staging))
-        })?;
-        let staging = staging.ok_or(GrabError::Invalid("D3D11 未返回裁片纹理"))?;
+        let staging = device.staging_texture(tile.size())?;
         Ok(Self {
             key,
             duplication,
@@ -609,37 +646,11 @@ impl OutputCapture {
         mut read: impl FnMut(&IDXGIResource) -> GrabResult<Value>,
     ) -> GrabResult<Option<Value>> {
         loop {
-            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-            let mut resource = None;
             let wait_ms = acquire_wait_ms(has_baseline, started_at.elapsed())
                 .ok_or(GrabError::FirstFrameUnavailable)?;
-            let acquired = match unsafe {
-                self.duplication
-                    .AcquireNextFrame(wait_ms, &mut info, &mut resource)
-            } {
-                Ok(()) => Some(AcquiredFrame {
-                    duplication: &self.duplication,
-                    held: true,
-                }),
-                Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => None,
-                Err(error) => return Err(GrabError::Windows("AcquireNextFrame", error)),
-            };
-            let action = frame_action(acquired.is_some().then_some(&info), has_baseline);
-            let update = if action == FrameAction::Copy {
-                resource
-                    .as_ref()
-                    .ok_or(GrabError::Invalid("DXGI 抓帧没有返回屏幕纹理"))
-                    .and_then(&mut read)
-                    .map(Some)
-            } else {
-                Ok(None)
-            };
-            drop(resource);
-            if let Some(acquired) = acquired {
-                acquired.release()?;
-            }
+            let (action, update) = self.read_frame(has_baseline, wait_ms, &mut read)?;
             match action {
-                FrameAction::Copy | FrameAction::Reuse => return update,
+                FrameAction::Copy | FrameAction::Reuse => return Ok(update),
                 FrameAction::Retry => {
                     let remaining = FIRST_FRAME_BUDGET.saturating_sub(started_at.elapsed());
                     if remaining < POINTER_RETRY_DELAY + Duration::from_millis(1) {
@@ -650,6 +661,44 @@ impl OutputCapture {
                 FrameAction::Unavailable => return Err(GrabError::FirstFrameUnavailable),
             }
         }
+    }
+
+    fn read_frame<Value>(
+        &self,
+        has_baseline: bool,
+        wait_ms: u32,
+        read: impl FnOnce(&IDXGIResource) -> GrabResult<Value>,
+    ) -> GrabResult<(FrameAction, Option<Value>)> {
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut resource = None;
+        let acquired = match unsafe {
+            self.duplication
+                .AcquireNextFrame(wait_ms, &mut info, &mut resource)
+        } {
+            Ok(()) => Some(AcquiredFrame {
+                duplication: &self.duplication,
+                held: true,
+            }),
+            Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => None,
+            Err(error) => return Err(GrabError::Windows("AcquireNextFrame", error)),
+        };
+        let result =
+            frame_action(acquired.is_some().then_some(&info), has_baseline).and_then(|action| {
+                let update = if action == FrameAction::Copy {
+                    let resource = resource
+                        .as_ref()
+                        .ok_or(GrabError::Invalid("DXGI 抓帧没有返回屏幕纹理"))?;
+                    Some(read(resource)?)
+                } else {
+                    None
+                };
+                Ok((action, update))
+            });
+        drop(resource);
+        if let Some(acquired) = acquired {
+            acquired.release()?;
+        }
+        result
     }
 
     fn desktop_texture(&self, resource: &IDXGIResource) -> GrabResult<ID3D11Texture2D> {
@@ -666,20 +715,20 @@ impl OutputCapture {
     }
 
     fn map_tile(&self, texture: &ID3D11Texture2D, tile: &Tile) -> GrabResult<MappedTexture<'_>> {
+        self.map_staging(texture, tile, &self.staging)
+    }
+
+    fn map_staging<'staging>(
+        &'staging self,
+        texture: &ID3D11Texture2D,
+        tile: &Tile,
+        staging: &'staging ID3D11Texture2D,
+    ) -> GrabResult<MappedTexture<'staging>> {
         let context = &self.device.context;
         unsafe {
-            context.CopySubresourceRegion(
-                &self.staging,
-                0,
-                0,
-                0,
-                0,
-                texture,
-                0,
-                Some(&tile.source),
-            );
+            context.CopySubresourceRegion(staging, 0, 0, 0, 0, texture, 0, Some(&tile.source));
         }
-        MappedTexture::read(context, &self.staging, tile.size())
+        MappedTexture::read(context, staging, tile.size())
     }
 }
 
@@ -766,87 +815,6 @@ impl Drop for MappedTexture<'_> {
     }
 }
 
-struct ComScope(bool);
-
-impl ComScope {
-    fn enter() -> windows::core::Result<Self> {
-        let result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        if result == RPC_E_CHANGED_MODE {
-            return Ok(Self(false));
-        }
-        result.ok()?;
-        Ok(Self(true))
-    }
-}
-
-impl Drop for ComScope {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe { CoUninitialize() };
-        }
-    }
-}
-
-fn encode_png(width: u32, height: u32, pixels: &[u8], stride: usize) -> Result<String, String> {
-    fn wic_error(error: WinError) -> String {
-        format!("WIC PNG 编码失败：{error}")
-    }
-    let _com = ComScope::enter().map_err(wic_error)?;
-    let factory: IWICImagingFactory =
-        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER) }
-            .map_err(wic_error)?;
-    let stream = unsafe { CreateStreamOnHGlobal(HGLOBAL::default(), true) }.map_err(wic_error)?;
-    let encoder = unsafe { factory.CreateEncoder(&GUID_ContainerFormatPng, ptr::null()) }
-        .map_err(wic_error)?;
-    unsafe { encoder.Initialize(&stream, WICBitmapEncoderNoCache) }.map_err(wic_error)?;
-    let mut frame = None;
-    let mut options = None;
-    unsafe { encoder.CreateNewFrame(&mut frame, &mut options) }.map_err(wic_error)?;
-    let frame = frame.ok_or("WIC 没有返回 PNG 帧编码器")?;
-    unsafe { frame.Initialize(options.as_ref()) }.map_err(wic_error)?;
-    unsafe { frame.SetSize(width, height) }.map_err(wic_error)?;
-    let mut format = GUID_WICPixelFormat32bppBGRA;
-    unsafe { frame.SetPixelFormat(&mut format) }.map_err(wic_error)?;
-    if format != GUID_WICPixelFormat32bppBGRA {
-        return Err("WIC PNG 编码器不接受 BGRA，不能保留像素与透明区".into());
-    }
-    let row_bytes = width as usize * PIXEL_BYTES;
-    if row_bytes == stride {
-        let source = pixels
-            .get(..row_bytes * height as usize)
-            .ok_or("像素数据不足")?;
-        unsafe { frame.WritePixels(height, row_bytes as u32, source) }.map_err(wic_error)?;
-    } else {
-        for offset in 0..height as usize {
-            let start = offset * stride;
-            let row = pixels
-                .get(start..start + row_bytes)
-                .ok_or("原图缺少裁片像素")?;
-            unsafe { frame.WritePixels(1, row_bytes as u32, row) }.map_err(wic_error)?;
-        }
-    }
-    unsafe { frame.Commit() }.map_err(wic_error)?;
-    unsafe { encoder.Commit() }.map_err(wic_error)?;
-    let mut length = 0;
-    unsafe { stream.Seek(0, STREAM_SEEK_END, Some(&mut length)) }.map_err(wic_error)?;
-    if length == 0 || length > MAX_PNG_BYTES {
-        return Err("PNG 输出为空或超过单条回包上限，请缩小抓取区域".into());
-    }
-    let mut png = Vec::<u8>::new();
-    png.try_reserve_exact(length as usize)
-        .map_err(|_| "不能为 PNG 回包分配缓冲")?;
-    png.resize(length as usize, 0);
-    unsafe { stream.Seek(0, STREAM_SEEK_SET, None) }.map_err(wic_error)?;
-    let mut read = 0;
-    unsafe { stream.Read(png.as_mut_ptr().cast(), length as u32, Some(&mut read)) }
-        .ok()
-        .map_err(wic_error)?;
-    if u64::from(read) != length || !png.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Err("WIC 返回的 PNG 不完整".into());
-    }
-    Ok(STANDARD.encode(png))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -854,19 +822,38 @@ mod tests {
     #[test]
     fn dxgi_pointer_updates_never_seed_desktop_pixels() {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-        assert_eq!(frame_action(Some(&info), false), FrameAction::Retry);
+        assert_eq!(
+            frame_action(Some(&info), false).unwrap(),
+            FrameAction::Retry
+        );
         info.LastMouseUpdateTime = 42;
-        assert_eq!(frame_action(Some(&info), false), FrameAction::Retry);
-        assert_eq!(frame_action(Some(&info), true), FrameAction::Reuse);
+        assert_eq!(
+            frame_action(Some(&info), false).unwrap(),
+            FrameAction::Retry
+        );
+        assert_eq!(frame_action(Some(&info), true).unwrap(), FrameAction::Reuse);
         info.LastPresentTime = 43;
-        assert_eq!(frame_action(Some(&info), false), FrameAction::Copy);
-        assert_eq!(frame_action(Some(&info), true), FrameAction::Copy);
+        assert_eq!(frame_action(Some(&info), false).unwrap(), FrameAction::Copy);
+        assert_eq!(frame_action(Some(&info), true).unwrap(), FrameAction::Copy);
     }
 
     #[test]
     fn dxgi_timeout_reuses_only_initialized_pixels() {
-        assert_eq!(frame_action(None, false), FrameAction::Unavailable);
-        assert_eq!(frame_action(None, true), FrameAction::Reuse);
+        assert_eq!(frame_action(None, false).unwrap(), FrameAction::Unavailable);
+        assert_eq!(frame_action(None, true).unwrap(), FrameAction::Reuse);
+    }
+
+    #[test]
+    fn protected_output_does_not_copy_or_reuse_desktop_pixels() {
+        for presented in [0, 43] {
+            let info = DXGI_OUTDUPL_FRAME_INFO {
+                LastPresentTime: presented,
+                ProtectedContentMaskedOut: true.into(),
+                ..Default::default()
+            };
+            assert!(frame_action(Some(&info), false).is_err());
+            assert!(frame_action(Some(&info), true).is_err());
+        }
     }
 
     #[test]
@@ -885,6 +872,29 @@ mod tests {
 
     fn rect(bounds: [i32; 4]) -> Rect {
         Rect::requested(bounds).ok().unwrap()
+    }
+
+    #[test]
+    fn retarget_clears_previous_pixels_outside_the_new_tile() {
+        let old_bounds = rect([-4, -3, 3, 2]);
+        let new_bounds = rect([-5, -3, 3, 2]);
+        let monitor = rect([-4, -3, 4, 3]);
+        let old_tile = Tile::new(old_bounds, monitor, old_bounds, Rotation::Upright);
+        let new_tile = Tile::new(
+            new_bounds,
+            monitor,
+            new_bounds.intersect(monitor).unwrap(),
+            Rotation::Upright,
+        );
+        assert_eq!(old_tile.size(), [3, 2]);
+        assert_eq!(new_tile.size(), [2, 2]);
+        let mut pixels = vec![99; 24];
+        clear_canvas(&mut pixels, new_bounds).unwrap();
+        let row = [1, 10, 20, 0, 2, 11, 21, 0];
+        new_tile.paint(&mut pixels, 12, |_| &row);
+        for row in pixels.chunks_exact(12) {
+            assert_eq!(row, [0, 0, 0, 0, 1, 10, 20, 255, 2, 11, 21, 255]);
+        }
     }
 
     #[test]

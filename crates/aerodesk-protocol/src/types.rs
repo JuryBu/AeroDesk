@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::caller::{AuthorizationScope, CriticalActionKind, PublicOwnerSummary};
+use crate::skill::SkillHint;
 
 /// Lifecycle phase of a mutating desktop operation (aligned with docs/03).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -144,6 +145,13 @@ pub struct ObserveRequest {
     pub detail: DetailLevel,
     #[serde(default)]
     pub ocr: bool,
+    /// When true (only allowed outside ReadOnly scope and when capturing an image/region),
+    /// copies the captured image directly to the Windows clipboard for zero-dialog paste workflows.
+    #[serde(default)]
+    pub copy_to_clipboard: bool,
+    /// Optional authoritative scope forwarded by host/bridge (never widened by model args).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<AuthorizationScope>,
 }
 
 /// Objective target process/window facts inspected right before write execution.
@@ -273,9 +281,12 @@ pub struct WindowsRequest {
     /// When true, also include taskbar/tray icons (when false, tray items are still included if `query` matches).
     #[serde(default)]
     pub include_tray: bool,
+    /// Optional authoritative scope forwarded by host/bridge for ReadOnly/Restricted hint filtering.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<AuthorizationScope>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct WindowsResult {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -283,6 +294,9 @@ pub struct WindowsResult {
     /// Matching system tray / overflow tray / taskbar entries (omitted when empty to save context).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tray_items: Vec<ShellTrayItem>,
+    /// Proactively recalled verified experience hints matching returned windows (omitted when empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_hints: Vec<SkillHint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_epoch: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -297,7 +311,7 @@ pub struct WindowsResult {
 
 /// Request for `desktop_zoom`: crops an existing cached frame by `snapshot_id` + `[left, top, width, height]`.
 /// Never silently swaps in a newer frame when the original snapshot expired or epoch changed.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ZoomRequest {
     pub snapshot_id: String,
     pub region: [i32; 4],
@@ -305,9 +319,15 @@ pub struct ZoomRequest {
     pub detail: DetailLevel,
     #[serde(default)]
     pub ocr: bool,
+    /// When true (disallowed in ReadOnly scope), copies the cropped original-resolution frame to the clipboard.
+    #[serde(default)]
+    pub copy_to_clipboard: bool,
+    /// Optional authoritative scope forwarded by host/bridge (never widened by model args).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<AuthorizationScope>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ZoomResult {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -318,6 +338,8 @@ pub struct ZoomResult {
     pub image: Option<ImagePayload>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ocr_text: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub copied_to_clipboard: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<ErrorCode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -359,6 +381,8 @@ pub struct LaunchAppResult {
     pub window: Option<WindowSummary>,
     #[serde(default)]
     pub reused: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_hints: Vec<SkillHint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub control_epoch: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -413,6 +437,17 @@ pub struct UiElementSummary {
     pub editable: bool,
     #[serde(default)]
     pub focused: bool,
+    /// Omitted when enabled (`None` or `Some(true)`), emitted as `false` for disabled controls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expanded: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aria_role: Option<String>,
     pub bounds: [i32; 4],
 }
 
@@ -457,7 +492,7 @@ impl ImagePayload {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ObserveResult {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -466,10 +501,18 @@ pub struct ObserveResult {
     pub control_epoch: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<WindowSummary>,
+    /// Extracted active web URL when observing Chromium/Edge browsers (omitted for non-browsers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_url: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub elements: Vec<UiElementSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<ImagePayload>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub copied_to_clipboard: bool,
+    /// Proactively recalled verified experience hints matching this window/context (omitted when empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_hints: Vec<SkillHint>,
     #[serde(default)]
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -780,11 +823,19 @@ pub enum ControlAction {
     Resume,
     Stop,
     Release,
+    /// Internal daemon-control-channel handshake declaring an active higher-priority remote-control session.
+    /// NEVER exposed in MCP `tools/list`.
+    RemoteHold,
+    /// Internal daemon-control-channel handshake releasing remote-control priority hold.
+    /// NEVER auto-resumes prior AI sessions; NEVER exposed in MCP `tools/list`.
+    RemoteRelease,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlRequest {
     pub action: ControlAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -954,6 +1005,11 @@ mod tests {
             value_preview: Some(String::new()),
             editable: true,
             focused: true,
+            enabled: None,
+            selected: None,
+            checked: None,
+            expanded: None,
+            aria_role: None,
             bounds: [10, 20, 300, 80],
         };
         let unread_elem = UiElementSummary {
@@ -973,6 +1029,7 @@ mod tests {
             ok: true,
             windows: Vec::new(),
             tray_items: Vec::new(),
+            skill_hints: Vec::new(),
             control_epoch: Some(1),
             code: None,
             message: None,

@@ -23,7 +23,7 @@ use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::System::Variant::{VariantClear, VARIANT, VT_BOOL};
+use windows::Win32::System::Variant::{VariantClear, VARIANT, VT_BOOL, VT_I4};
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowDisplayAffinity, GetWindowLongW,
@@ -36,10 +36,11 @@ mod header;
 mod probe;
 mod scan;
 mod text;
+mod web;
 use text::{full as read_full_text, preview as read_text_preview};
 
 const MAX_ELEMENTS: usize = 96;
-const MAX_ANCESTORS: usize = 48;
+const MAX_ANCESTORS: usize = 96;
 const MAX_TEXT_UNITS: usize = 32 * 1024;
 const MAX_LABEL_UNITS: usize = 256;
 const MAX_PREVIEW_UNITS: usize = 80;
@@ -48,6 +49,7 @@ pub struct NativeUia {
     snapshot: Option<Snapshot>,
     next_element: u64,
     walker: IUIAutomationTreeWalker,
+    control_walker: IUIAutomationTreeWalker,
     cache: IUIAutomationCacheRequest,
     automation: IUIAutomation2,
     _apartment: Apartment,
@@ -310,6 +312,7 @@ impl NativeUia {
                 CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).map_err(setup)?;
             automation.SetAutoSetFocus(false).map_err(setup)?;
             let walker = automation.RawViewWalker().map_err(setup)?;
+            let control_walker = automation.ControlViewWalker().map_err(setup)?;
             let cache = automation.CreateCacheRequest().map_err(setup)?;
             cache.SetTreeScope(TreeScope_Element).map_err(setup)?;
             cache
@@ -333,8 +336,13 @@ impl NativeUia {
                 UIA_IsInvokePatternAvailablePropertyId,
                 UIA_IsSelectionItemPatternAvailablePropertyId,
                 UIA_IsTogglePatternAvailablePropertyId,
+                UIA_IsExpandCollapsePatternAvailablePropertyId,
                 UIA_IsValuePatternAvailablePropertyId,
                 UIA_ValueIsReadOnlyPropertyId,
+                UIA_AriaRolePropertyId,
+                UIA_SelectionItemIsSelectedPropertyId,
+                UIA_ToggleToggleStatePropertyId,
+                UIA_ExpandCollapseExpandCollapseStatePropertyId,
             ] {
                 cache.AddProperty(property).map_err(setup)?;
             }
@@ -342,6 +350,7 @@ impl NativeUia {
                 snapshot: None,
                 next_element: 1,
                 walker,
+                control_walker,
                 cache,
                 automation,
                 _apartment: apartment,
@@ -371,7 +380,7 @@ impl NativeUia {
             entries: HashMap::with_capacity(limit),
             header: None,
         };
-        let (summaries, truncated) = self.scan(&root, &mut new_snapshot, limit)?;
+        let (summaries, truncated) = self.scan(&root, &summary, &mut new_snapshot, limit)?;
         new_snapshot.window.verify()?;
         let current_root = self.root(&new_snapshot.window)?;
         self.check_protection(&current_root, &new_snapshot.window, true)?;
@@ -520,25 +529,54 @@ impl NativeUia {
         Ok(current)
     }
 
-    fn neighbor(
+    fn neighbor_with(
         &self,
+        walker: &IUIAutomationTreeWalker,
         element: &IUIAutomationElement,
         edge: WalkEdge,
     ) -> Result<Option<IUIAutomationElement>, Error> {
         let result = unsafe {
             match edge {
-                WalkEdge::Child => self
-                    .walker
-                    .GetFirstChildElementBuildCache(element, &self.cache),
-                WalkEdge::Sibling => self
-                    .walker
-                    .GetNextSiblingElementBuildCache(element, &self.cache),
+                WalkEdge::Child => walker.GetFirstChildElementBuildCache(element, &self.cache),
+                WalkEdge::Sibling => walker.GetNextSiblingElementBuildCache(element, &self.cache),
             }
         };
         match result {
             Ok(element) => Ok(Some(element)),
             Err(error) if error.code().0 == 0 => Ok(None),
             Err(error) => Err(error),
+        }
+    }
+
+    fn neighbor(
+        &self,
+        element: &IUIAutomationElement,
+        edge: WalkEdge,
+    ) -> Result<Option<IUIAutomationElement>, Error> {
+        self.neighbor_with(&self.walker, element, edge)
+    }
+
+    fn control_neighbor(
+        &self,
+        element: &IUIAutomationElement,
+        edge: WalkEdge,
+    ) -> Result<Option<IUIAutomationElement>, Error> {
+        self.neighbor_with(&self.control_walker, element, edge)
+    }
+
+    fn enqueue_with(
+        &self,
+        walker: &IUIAutomationTreeWalker,
+        queue: &mut VecDeque<(IUIAutomationElement, usize)>,
+        element: &IUIAutomationElement,
+        depth: usize,
+        edge: WalkEdge,
+        truncated: &mut bool,
+    ) {
+        match self.neighbor_with(walker, element, edge) {
+            Ok(Some(next)) => queue.push_back((next, depth)),
+            Ok(None) => {}
+            Err(_) => *truncated = true,
         }
     }
 
@@ -550,11 +588,7 @@ impl NativeUia {
         edge: WalkEdge,
         truncated: &mut bool,
     ) {
-        match self.neighbor(element, edge) {
-            Ok(Some(next)) => queue.push_back((next, depth)),
-            Ok(None) => {}
-            Err(_) => *truncated = true,
-        }
+        self.enqueue_with(&self.walker, queue, element, depth, edge, truncated);
     }
 
     fn summarize(
@@ -578,11 +612,19 @@ impl NativeUia {
         }
         let role = role_name(key.role);
         let (editable, focused) = editability(&element, role, edit_style, from_focused_element)?;
-        if scan::skip_container(&element, role, editable, focused) {
+        let states = read_element_states(&element, role, edit_style)?;
+        if scan::skip_container(&element, role, editable, focused)
+            && !states
+                .aria_role
+                .as_deref()
+                .is_some_and(web::is_interactive_aria_role)
+        {
             return Ok(None);
         }
         snapshot.window.foreground()?;
-        let tracks_name = name_anchored(key.role) || (editable && role == "Group");
+        let tracks_name = name_anchored(key.role)
+            || (editable && role == "Group")
+            || states.aria_role.as_deref() == Some("heading");
         let (name, anchor_name) = match current_name(&element) {
             Ok(name) => {
                 let display = label(&name);
@@ -629,6 +671,11 @@ impl NativeUia {
             value_preview,
             editable,
             focused,
+            enabled: states.enabled,
+            selected: states.selected,
+            checked: states.checked,
+            expanded: states.expanded,
+            aria_role: states.aria_role,
             bounds,
         }))
     }
@@ -662,9 +709,13 @@ impl NativeUia {
         }
         let mut native_edit_style = None;
         if !hwnd.0.is_null() {
-            if unsafe { GetAncestor(hwnd, GA_ROOT) } != window.hwnd {
-                return Err(stale("控件不在原前台窗口内"));
-            }
+            let ga_root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+            let style = if hwnd == window.hwnd {
+                0
+            } else {
+                (unsafe { GetWindowLongW(hwnd, GWL_STYLE) }) as u32
+            };
+            verify_native_child_hwnd(hwnd, window.hwnd, ga_root, style)?;
             let (native_pid, _) = window_owner(hwnd)?;
             if native_pid != window.pid && native_pid != pid {
                 Process::open(native_pid)?.app()?;
@@ -693,6 +744,21 @@ impl NativeUia {
         }
         Ok(native_edit_style)
     }
+}
+
+fn verify_native_child_hwnd(
+    hwnd: HWND,
+    root_hwnd: HWND,
+    ga_root: HWND,
+    style: u32,
+) -> Result<(), String> {
+    if ga_root != root_hwnd {
+        return Err(stale("控件不在原前台窗口内"));
+    }
+    if hwnd != root_hwnd && (style & WS_CHILD.0) == 0 {
+        return Err(stale("控件关联的原生子窗口不是前台窗口的直接子窗"));
+    }
+    Ok(())
 }
 
 fn verify_password_property(flag: Result<Option<bool>, String>) -> Result<(), String> {
@@ -780,6 +846,17 @@ impl Property {
             }
         }
     }
+
+    fn i32_value(&self) -> Option<i32> {
+        unsafe {
+            let inner = &self.0.Anonymous.Anonymous;
+            if inner.vt == VT_I4 {
+                Some(inner.Anonymous.lVal)
+            } else {
+                None
+            }
+        }
+    }
 }
 
 impl Drop for Property {
@@ -797,6 +874,170 @@ fn read_cached_bool(
         Err(error) if missing_pattern(&error) => Ok(None),
         Err(error) => Err(ui_error("查询 UIA 控件属性", error)),
     }
+}
+
+fn read_cached_i32(
+    element: &IUIAutomationElement,
+    property: UIA_PROPERTY_ID,
+) -> Result<Option<i32>, String> {
+    match unsafe { element.GetCachedPropertyValueEx(property, true) } {
+        Ok(value) => Ok(Property(value).i32_value()),
+        Err(error) if missing_pattern(&error) => Ok(None),
+        Err(error) => Err(ui_error("查询 UIA 控件属性", error)),
+    }
+}
+
+struct ElementStates {
+    enabled: Option<bool>,
+    selected: Option<bool>,
+    checked: Option<String>,
+    expanded: Option<bool>,
+    aria_role: Option<String>,
+}
+
+fn map_toggle_state(raw: i32) -> Option<&'static str> {
+    if raw == ToggleState_On.0 {
+        Some("on")
+    } else if raw == ToggleState_Off.0 {
+        Some("off")
+    } else if raw == ToggleState_Indeterminate.0 {
+        Some("mixed")
+    } else {
+        None
+    }
+}
+
+fn map_expand_collapse_state(raw: i32) -> Option<bool> {
+    if raw == ExpandCollapseState_Expanded.0 || raw == ExpandCollapseState_PartiallyExpanded.0 {
+        Some(true)
+    } else if raw == ExpandCollapseState_Collapsed.0 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn normalize_aria_role(raw: &str, role: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let token = trimmed.split_whitespace().next().unwrap_or("");
+    if token.is_empty() {
+        return None;
+    }
+    let lower = token.to_ascii_lowercase();
+    if lower == role.to_ascii_lowercase() {
+        return None;
+    }
+    if matches!(
+        lower.as_str(),
+        "generic"
+            | "none"
+            | "presentation"
+            | "statictext"
+            | "text"
+            | "paragraph"
+            | "section"
+            | "group"
+            | "pane"
+            | "window"
+            | "custom"
+            | "document"
+            | "rootwebarea"
+            | "webarea"
+            | "inline"
+            | "unknown"
+    ) {
+        return None;
+    }
+    if matches!(
+        (role, lower.as_str()),
+        ("Hyperlink", "link")
+            | ("Image", "img")
+            | ("Edit", "textbox")
+            | ("CheckBox", "checkbox")
+            | ("RadioButton", "radio")
+            | ("List", "list")
+            | ("ListItem", "listitem")
+    ) {
+        return None;
+    }
+    let bounded: String = lower.chars().take(24).collect();
+    (!bounded.is_empty()).then_some(bounded)
+}
+
+fn cached_aria_role_lower(element: &IUIAutomationElement) -> Option<String> {
+    match unsafe { element.CachedAriaRole() } {
+        Ok(value) if !value.is_empty() => {
+            let text = String::from_utf16_lossy(&value);
+            let token = text.trim().split_whitespace().next().unwrap_or("");
+            (!token.is_empty()).then(|| token.to_ascii_lowercase())
+        }
+        _ => None,
+    }
+}
+
+fn read_element_states(
+    element: &IUIAutomationElement,
+    role: &str,
+    edit_style: Option<i32>,
+) -> Result<ElementStates, String> {
+    let enabled = match unsafe { element.CachedIsEnabled() } {
+        Ok(flag) if !flag.as_bool() => Some(false),
+        Ok(_) => None,
+        Err(error) if missing_pattern(&error) => {
+            edit_style.and_then(|style| (style & WS_DISABLED.0 as i32 != 0).then_some(false))
+        }
+        Err(error) => return Err(ui_error("获取控件启用状态", error)),
+    };
+    let selected = if property_flag(element, UIA_IsSelectionItemPatternAvailablePropertyId) {
+        match read_cached_bool(element, UIA_SelectionItemIsSelectedPropertyId) {
+            Ok(value) => value,
+            Err(error) if error.starts_with("hard_forbidden:") => return Err(error),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let checked = if property_flag(element, UIA_IsTogglePatternAvailablePropertyId) {
+        match read_cached_i32(element, UIA_ToggleToggleStatePropertyId) {
+            Ok(Some(raw)) => map_toggle_state(raw).map(str::to_owned),
+            Ok(None) => None,
+            Err(error) if error.starts_with("hard_forbidden:") => return Err(error),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let expanded = if property_flag(element, UIA_IsExpandCollapsePatternAvailablePropertyId) {
+        match read_cached_i32(element, UIA_ExpandCollapseExpandCollapseStatePropertyId) {
+            Ok(Some(raw)) => map_expand_collapse_state(raw),
+            Ok(None) => None,
+            Err(error) if error.starts_with("hard_forbidden:") => return Err(error),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let aria_role = match unsafe { element.CachedAriaRole() } {
+        Ok(value) if !value.is_empty() => {
+            let raw = String::from_utf16_lossy(&value);
+            normalize_aria_role(&raw, role)
+        }
+        Ok(_) => None,
+        Err(error) if error.code() == E_ACCESSDENIED => {
+            return Err(ui_error("获取控件 ARIA 角色", error));
+        }
+        Err(_) => None,
+    };
+    Ok(ElementStates {
+        enabled,
+        selected,
+        checked,
+        expanded,
+        aria_role,
+    })
 }
 
 fn property_flag(element: &IUIAutomationElement, property: UIA_PROPERTY_ID) -> bool {
@@ -1013,5 +1254,106 @@ mod tests {
         assert!(is_hard_forbidden_process_name("Dashlane.exe"));
         assert!(!is_hard_forbidden_process_name("keepass-notes.exe"));
         assert!(!is_hard_forbidden_process_name("支付功能说明"));
+    }
+
+    #[test]
+    fn element_states_serialize_compactly_and_map_patterns_accurately() {
+        let enabled_default = UiElementSummary {
+            element_ref: ElementRef {
+                snapshot_id: "s1".into(),
+                element_id: "e1".into(),
+            },
+            role: "Button".into(),
+            name: "确定".into(),
+            value_preview: None,
+            editable: false,
+            focused: false,
+            enabled: None,
+            selected: None,
+            checked: None,
+            expanded: None,
+            aria_role: None,
+            bounds: [10, 20, 80, 30],
+        };
+        let compact_json = serde_json::to_string(&enabled_default).unwrap();
+        for omitted in ["\"enabled\"", "\"selected\"", "\"checked\"", "\"expanded\"", "\"aria_role\""] {
+            assert!(
+                !compact_json.contains(omitted),
+                "默认启用态应省略 {omitted}: {compact_json}"
+            );
+        }
+
+        let stateful = UiElementSummary {
+            element_ref: ElementRef {
+                snapshot_id: "s1".into(),
+                element_id: "e2".into(),
+            },
+            role: "CheckBox".into(),
+            name: "暗色主题".into(),
+            value_preview: None,
+            editable: false,
+            focused: false,
+            enabled: Some(false),
+            selected: Some(true),
+            checked: map_toggle_state(ToggleState_On.0).map(str::to_owned),
+            expanded: map_expand_collapse_state(ExpandCollapseState_Expanded.0),
+            aria_role: normalize_aria_role("switch", "CheckBox"),
+            bounds: [10, 60, 120, 28],
+        };
+        let value = serde_json::to_value(&stateful).unwrap();
+        assert_eq!(value["enabled"], serde_json::json!(false));
+        assert_eq!(value["selected"], serde_json::json!(true));
+        assert_eq!(value["checked"], serde_json::json!("on"));
+        assert_eq!(value["expanded"], serde_json::json!(true));
+        assert_eq!(value["aria_role"], serde_json::json!("switch"));
+        let roundtrip: UiElementSummary = serde_json::from_value(value).unwrap();
+        assert_eq!(roundtrip, stateful);
+
+        assert_eq!(map_toggle_state(ToggleState_On.0), Some("on"));
+        assert_eq!(map_toggle_state(ToggleState_Off.0), Some("off"));
+        assert_eq!(map_toggle_state(ToggleState_Indeterminate.0), Some("mixed"));
+        assert_eq!(map_toggle_state(99), None);
+
+        assert_eq!(map_expand_collapse_state(ExpandCollapseState_Expanded.0), Some(true));
+        assert_eq!(
+            map_expand_collapse_state(ExpandCollapseState_PartiallyExpanded.0),
+            Some(true)
+        );
+        assert_eq!(map_expand_collapse_state(ExpandCollapseState_Collapsed.0), Some(false));
+        assert_eq!(map_expand_collapse_state(ExpandCollapseState_LeafNode.0), None);
+
+        assert_eq!(normalize_aria_role("button", "Button"), None);
+        assert_eq!(normalize_aria_role("generic", "Group"), None);
+        assert_eq!(normalize_aria_role("link", "Hyperlink"), None);
+        assert_eq!(
+            normalize_aria_role("searchbox", "Edit").as_deref(),
+            Some("searchbox")
+        );
+        assert_eq!(
+            normalize_aria_role("dialog", "Pane").as_deref(),
+            Some("dialog")
+        );
+        assert_eq!(
+            normalize_aria_role("tab", "TabItem").as_deref(),
+            Some("tab")
+        );
+        let long_role = normalize_aria_role("abcdefghijklmnopqrstuvwxyz0123", "Custom").unwrap();
+        assert_eq!(long_role.chars().count(), 24);
+    }
+
+    #[test]
+    fn native_child_hwnd_allows_embedded_webview2_child_and_rejects_foreign_or_non_child() {
+        let root = HWND(0x000c_0ab6usize as *mut _);
+        let child = HWND(0x0081_0e38usize as *mut _);
+        let other_root = HWND(0x0099_1111usize as *mut _);
+
+        assert!(verify_native_child_hwnd(root, root, root, 0).is_ok());
+        assert!(verify_native_child_hwnd(child, root, root, WS_CHILD.0).is_ok());
+        assert!(verify_native_child_hwnd(child, root, other_root, WS_CHILD.0)
+            .unwrap_err()
+            .starts_with("stale_ref:"));
+        assert!(verify_native_child_hwnd(child, root, root, 0)
+            .unwrap_err()
+            .starts_with("stale_ref:"));
     }
 }

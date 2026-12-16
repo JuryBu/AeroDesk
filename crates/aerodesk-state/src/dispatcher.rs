@@ -1,22 +1,30 @@
 use std::collections::HashSet;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use aerodesk_protocol::{
     ActBatchRequest, ActBatchResult, ActStep, ActionEffect, ActionPhase, AuthorizationScope,
     CallerCard, ConfirmationPrompt, ControlAction, ControlRequest, ControlResult, DesktopBackend,
     DisconnectSignal, ErrorCode, Evidence, GlowVisualState, HelloParams, HelloResult,
     IpcChannelKind, IpcRequest, IpcResponse, LaunchAppRequest, LaunchAppResult, NextHint,
-    ObserveRequest, ObserveResult, OperationTarget, ResolvedActStep, ResolvedTarget, StatusRequest,
-    StatusResult, StepExecutionOutcome, TargetInspection, WindowsRequest, WindowsResult,
-    ZoomRequest, ZoomResult, PROTOCOL_VERSION,
+    ObserveRequest, ObserveResult, ObserveView, OperationTarget, ResolvedActStep, ResolvedTarget,
+    SkillAction, SkillHint, SkillRequest, SkillResult, StatusRequest, StatusResult,
+    StepExecutionOutcome, TargetInspection, VisualBannerUpdate, WindowSummary, WindowsRequest,
+    WindowsResult, ZoomRequest, ZoomResult, PROTOCOL_VERSION,
 };
 use serde_json::{json, Value};
 
 use crate::coords::ImageRegistry;
 use crate::ledger::{BeginOperationOutcome, OperationLedger};
 use crate::policy::{MinimalPolicy, PolicyDecision};
+use crate::remote_guard::{
+    RemoteControlGuard, CATLINK_REMOTE_GLOBAL_EVENT_NAME, CATLINK_REMOTE_LOCAL_EVENT_NAME,
+    DEFAULT_APOLLO_SERVERINFO_ADDR,
+};
 use crate::session::{GlobalMutexProvider, SessionManager, SessionState};
+use crate::skill_store::SkillStore;
 
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -38,12 +46,16 @@ impl Default for DaemonConfig {
 struct DaemonInner {
     session: SessionManager,
     ledger: OperationLedger,
+    skills: SkillStore,
     /// Tracks active snapshot_id -> epoch so stale references after takeover/release are rejected.
     last_snapshot_epoch: Option<(String, u64)>,
     /// Epoch-bound image coordinate mappings for `desktop_observe` and `desktop_zoom`.
     images: ImageRegistry,
     /// Window IDs surfaced in the current active control epoch.
     known_window_ids: HashSet<String>,
+    /// Deduplicates proactive `skill_hints` by `(control_epoch, window_id, title)` so repeated
+    /// observations on the same unchanged window never waste context repeating the same hint.
+    surfaced_skill_hints: HashSet<(u64, String, String)>,
 }
 
 impl DaemonInner {
@@ -51,6 +63,7 @@ impl DaemonInner {
         self.last_snapshot_epoch = None;
         self.images.clear();
         self.known_window_ids.clear();
+        self.surfaced_skill_hints.clear();
     }
 }
 
@@ -59,6 +72,13 @@ pub struct DaemonDispatcher {
     config: DaemonConfig,
     policy: MinimalPolicy,
     backend: Arc<dyn DesktopBackend>,
+    /// Trusted host-level preauthorization flag (NEVER inferred from `AuthorizationScope::default()`).
+    preauthorized_default: bool,
+    /// Lock-free hot-path remote-control guard (CatLink/Apollo always sits below AeroDesk).
+    remote_guard: Arc<RemoteControlGuard>,
+    /// Serializes out-of-lock `backend.set_remote_control_hold` notifications so concurrent
+    /// `RemoteHold`/`RemoteRelease`/poller threads can NEVER invert order and leave Win32 stuck.
+    remote_sync_lock: Mutex<()>,
     /// Shared monotonic epoch atomic exposed lock-free to Win32 low-level input hooks.
     epoch_atomic: Arc<AtomicU64>,
     /// Lock-free pending takeover epoch (`0` = none; non-zero = exact epoch signaled by a hook).
@@ -82,17 +102,169 @@ impl DaemonDispatcher {
             config,
             policy,
             backend,
+            preauthorized_default: false,
+            remote_guard: Arc::new(RemoteControlGuard::new()),
+            remote_sync_lock: Mutex::new(()),
             epoch_atomic,
             pending_takeover_epoch: Arc::new(AtomicU64::new(0)),
             pending_monitor_fault_epoch: Arc::new(AtomicU64::new(0)),
             inner: Mutex::new(DaemonInner {
                 session,
                 ledger,
+                skills: SkillStore::in_memory(),
                 last_snapshot_epoch: None,
                 images: ImageRegistry::new(),
                 known_window_ids: HashSet::new(),
+                surfaced_skill_hints: HashSet::new(),
             }),
         }
+    }
+
+    /// Replaces the default in-memory `SkillStore` with a persistent disk-backed store (e.g. `paths.skills_file`).
+    pub fn with_skill_store(self, store: SkillStore) -> Self {
+        {
+            let mut guard = self.inner.lock().expect("daemon state poisoned");
+            guard.skills = store;
+        }
+        self
+    }
+
+    /// Injects a shared `RemoteControlGuard` (useful for tests or daemon host integration).
+    pub fn with_remote_guard(mut self, remote_guard: Arc<RemoteControlGuard>) -> Self {
+        self.remote_guard = remote_guard;
+        self
+    }
+
+    /// Configures whether the trusted daemon host marks interactive sessions as preauthorized
+    /// (defaults strictly to `false` so normal interactive sessions always respect the pre-start prompt).
+    pub fn with_preauthorized(mut self, preauthorized: bool) -> Self {
+        self.preauthorized_default = preauthorized;
+        self
+    }
+
+    pub fn remote_guard(&self) -> Arc<RemoteControlGuard> {
+        Arc::clone(&self.remote_guard)
+    }
+
+    /// Serializes backend remote-control hold updates strictly outside `inner` by reading live
+    /// authoritative `remote_guard` state, preventing concurrent hold/release reordering races.
+    fn sync_backend_remote_hold(&self) {
+        let _sync = self
+            .remote_sync_lock
+            .lock()
+            .expect("remote sync lock poisoned");
+        let active = self.remote_guard.is_active();
+        let reason = if active {
+            self.remote_guard.active_reason()
+        } else {
+            None
+        };
+        self.backend
+            .set_remote_control_hold(active, reason.as_deref());
+    }
+
+    /// Applies an edge transition detected by the remote-control guard without holding `inner` across
+    /// backend notifications (prevents AB-BA lock inversion with Win32 capture/UI threads).
+    pub fn on_remote_control_transition(&self, active: bool, reason: Option<String>) {
+        let stop_epoch = {
+            let mut guard = self.inner.lock().expect("daemon state poisoned");
+            if active || self.remote_guard.is_active() {
+                guard.clear_ephemeral_refs();
+                Some(guard.session.set_remote_hold(
+                    true,
+                    reason.or_else(|| self.remote_guard.active_reason()),
+                ))
+            } else {
+                guard.session.set_remote_hold(false, None);
+                None
+            }
+        };
+        if let Some(ep) = stop_epoch {
+            self.backend.emergency_stop_and_release_keys(ep);
+            self.backend.set_glow_state(GlowVisualState::Hidden);
+        }
+        self.sync_backend_remote_hold();
+    }
+
+    /// Starts the low-overhead remote-control background poller after performing a synchronous initial
+    /// startup probe so an already-active remote session blocks AI before the first RPC arrives.
+    pub fn start_remote_poller(
+        self: &Arc<Self>,
+        apollo_addr: Option<SocketAddr>,
+        event_names: Vec<String>,
+        require_apollo_process: bool,
+        interval: Duration,
+    ) {
+        let weak = Arc::downgrade(self);
+        self.remote_guard.start_background_poller(
+            apollo_addr,
+            event_names,
+            require_apollo_process,
+            interval,
+            Arc::new(move |active, reason| {
+                if let Some(disp) = weak.upgrade() {
+                    disp.on_remote_control_transition(active, reason);
+                }
+            }),
+        );
+    }
+
+    /// Starts the default CatLink/Apollo remote-control background poller (checks both Global/Local
+    /// named events and local Apollo `/serverinfo` gated by `sunshine.exe`/`apollo.exe` presence).
+    pub fn start_default_remote_poller(self: &Arc<Self>) {
+        let addr = DEFAULT_APOLLO_SERVERINFO_ADDR.parse::<SocketAddr>().ok();
+        self.start_remote_poller(
+            addr,
+            vec![
+                CATLINK_REMOTE_GLOBAL_EVENT_NAME.to_string(),
+                CATLINK_REMOTE_LOCAL_EVENT_NAME.to_string(),
+            ],
+            true,
+            Duration::from_millis(450),
+        );
+    }
+
+    fn stale_read_error(&self, guard: &DaemonInner) -> (ErrorCode, NextHint, String) {
+        if guard.session.state() == SessionState::UserTakeover
+            || guard.session.is_remote_held()
+            || self.remote_guard.is_active()
+        {
+            (
+                ErrorCode::UserControl,
+                NextHint::ObserveAfterResume,
+                guard
+                    .session
+                    .remote_reason()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "读取期间桌面控制已交还给用户或远控会话，已丢弃过期画面与窗口信息。".into()),
+            )
+        } else {
+            (
+                ErrorCode::StaleRef,
+                NextHint::Reobserve,
+                "读取期间控制代次已变化或连接已中断，已丢弃过期画面与窗口信息。".into(),
+            )
+        }
+    }
+
+    fn emit_visual_banner(
+        &self,
+        epoch: u64,
+        caller: &CallerCard,
+        task_summary: String,
+        step_note: Option<String>,
+        disconnect: &DisconnectSignal,
+    ) {
+        self.backend.update_visual_banner(VisualBannerUpdate {
+            epoch,
+            caller_label: caller.public_label(),
+            task_summary,
+            step_note,
+            preauthorized: self.preauthorized_default,
+            require_approval: None,
+            expanded_panel: None,
+            disconnect: disconnect.clone(),
+        });
     }
 
     fn active_glow_state(&self) -> GlowVisualState {
@@ -105,14 +277,14 @@ impl DaemonDispatcher {
         }
     }
 
-    /// Advertises strictly the capabilities implemented by the active backend.
-    /// `desktop_skill` is never advertised until Phase 3 implementation exists.
+    /// Advertises strictly the capabilities implemented by the active backend plus daemon-native
+    /// `desktop_skill` experience management.
     pub fn capabilities(&self) -> Vec<String> {
-        self.backend
-            .capabilities()
-            .into_iter()
-            .filter(|c| c != "desktop_skill")
-            .collect()
+        let mut caps = self.backend.capabilities();
+        if !caps.iter().any(|c| c == "desktop_skill") {
+            caps.push("desktop_skill".to_string());
+        }
+        caps
     }
 
     /// Exposes the shared monotonic `control_epoch` atomic for lock-free checks on Win32 input/hook threads.
@@ -201,6 +373,22 @@ impl DaemonDispatcher {
     }
 
     fn sync_pending_takeover_locked(&self, guard: &mut DaemonInner) -> bool {
+        if self.remote_guard.is_active() {
+            if !guard.session.is_remote_held() {
+                guard.clear_ephemeral_refs();
+                let new_epoch = guard
+                    .session
+                    .set_remote_hold(true, self.remote_guard.active_reason());
+                self.backend.emergency_stop_and_release_keys(new_epoch);
+                self.backend.set_glow_state(GlowVisualState::Hidden);
+                return true;
+            }
+        } else if guard.session.is_remote_held() {
+            guard.session.set_remote_hold(false, None);
+            // Also keep Win32 backend hold state aligned if a business RPC observes release before
+            // the poller callback finishes running.
+            self.backend.set_remote_control_hold(false, None);
+        }
         if self.apply_takeover_locked(guard) {
             return true;
         }
@@ -259,12 +447,17 @@ impl DaemonDispatcher {
     /// Explicit daemon shutdown / Ctrl-C cleanup entry point so the daemon always releases
     /// the global active mutex, stops active input guards, clears cached refs, and extinguishes glow.
     pub fn force_shutdown_cleanup(&self) -> u64 {
-        let mut guard = self.inner.lock().expect("daemon state poisoned");
-        guard.clear_ephemeral_refs();
-        let new_epoch = guard.session.force_release_for_shutdown();
-        self.pending_takeover_epoch.store(0, Ordering::SeqCst);
+        self.remote_guard.stop_background_poller();
+        let new_epoch = {
+            let mut guard = self.inner.lock().expect("daemon state poisoned");
+            guard.clear_ephemeral_refs();
+            let new_epoch = guard.session.force_release_for_shutdown();
+            self.pending_takeover_epoch.store(0, Ordering::SeqCst);
+            new_epoch
+        };
         self.backend.emergency_stop_and_release_keys(new_epoch);
         self.backend.set_glow_state(GlowVisualState::Hidden);
+        self.backend.set_remote_control_hold(false, None);
         new_epoch
     }
 
@@ -314,16 +507,23 @@ impl DaemonDispatcher {
         match req.method.as_str() {
             "hello" => self.handle_hello(req.id, req.params),
             "desktop_status" => self.handle_status(req.id, req.params, req.caller),
-            "desktop_windows" => self.handle_windows(req.id, req.params, req.caller, connection_id),
-            "desktop_observe" => self.handle_observe(req.id, req.params, req.caller, connection_id),
-            "desktop_zoom" => self.handle_zoom(req.id, req.params, req.caller, connection_id),
+            "desktop_windows" => {
+                self.handle_windows(req.id, req.params, req.caller, connection_id, disconnect)
+            }
+            "desktop_observe" => {
+                self.handle_observe(req.id, req.params, req.caller, connection_id, disconnect)
+            }
+            "desktop_zoom" => {
+                self.handle_zoom(req.id, req.params, req.caller, connection_id, disconnect)
+            }
             "desktop_launch_app" => {
                 self.handle_launch_app(req.id, req.params, req.caller, connection_id, disconnect)
             }
             "desktop_act_batch" => {
                 self.handle_act_batch(req.id, req.params, req.caller, connection_id, disconnect)
             }
-            "desktop_control" => self.handle_control(req.id, req.params, req.caller),
+            "desktop_skill" => self.handle_skill(req.id, req.params, req.caller),
+            "desktop_control" => self.handle_control(req.id, req.params, req.caller, req.channel),
             "daemon_shutdown" => {
                 if req.channel != IpcChannelKind::Control {
                     return IpcResponse::err(
@@ -426,6 +626,7 @@ impl DaemonDispatcher {
         params: Value,
         caller: Option<CallerCard>,
         connection_id: Option<u64>,
+        disconnect: &DisconnectSignal,
     ) -> IpcResponse {
         let caller = match caller {
             Some(c) => c,
@@ -457,34 +658,46 @@ impl DaemonDispatcher {
             self.sync_pending_takeover_locked(&mut guard);
             let was_idle = guard.session.state() == SessionState::Idle;
             match guard.session.ensure_active_for_caller(&caller, connection_id) {
-                Ok(epoch) => {
-                    self.backend.set_glow_state(self.active_glow_state());
-                    (epoch, was_idle)
-                }
+                Ok(epoch) => (epoch, was_idle),
                 Err(err) => {
                     let res = WindowsResult {
                         ok: false,
-                        windows: Vec::new(),
-                        tray_items: Vec::new(),
                         control_epoch: Some(guard.session.current_epoch()),
                         code: Some(err.code),
                         message: Some(err.message),
                         next: Some(err.next),
                         owner: err.owner,
+                        ..Default::default()
                     };
                     return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
                 }
             }
         };
 
-        let listed = self.backend.list_windows(&parsed, control_epoch);
+        let step_note = parsed
+            .query
+            .as_deref()
+            .filter(|q| !q.trim().is_empty())
+            .map(|q| format!("查找窗口：{q}"));
+        self.emit_visual_banner(
+            control_epoch,
+            &caller,
+            "列出桌面窗口".into(),
+            step_note,
+            disconnect,
+        );
+        self.backend.set_glow_state(self.active_glow_state());
+
+        let mut listed = self.backend.list_windows(&parsed, control_epoch);
         {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
+            let session_still_valid = guard.session.current_epoch() == control_epoch
+                && guard.session.state() == SessionState::Active
+                && guard.session.is_owner(&caller)
+                && !disconnect.is_triggered();
             if listed.ok {
-                if guard.session.current_epoch() == control_epoch
-                    && guard.session.state() == SessionState::Active
-                {
+                if session_still_valid {
                     for w in &listed.windows {
                         guard.known_window_ids.insert(w.window_id.clone());
                     }
@@ -495,9 +708,55 @@ impl DaemonDispatcher {
                             guard.known_window_ids.insert(item.item_id.clone());
                         }
                     }
+                    // Proactively recall up to 2 compact hints honoring the caller's actual `scope`
+                    // without consuming `surfaced_skill_hints` so entering the window via `observe`
+                    // still receives contextual guidance even when the title has not changed.
+                    if listed.skill_hints.is_empty() {
+                        let effective_scope = parsed.scope.clone().unwrap_or_default();
+                        let mut collected = Vec::new();
+                        let mut seen_ids = HashSet::new();
+                        let candidates = listed.windows.iter().filter(|w| {
+                            w.focused
+                                || parsed
+                                    .query
+                                    .as_deref()
+                                    .is_some_and(|q| !q.trim().is_empty())
+                        });
+                        for w in candidates {
+                            for hint in
+                                guard.skills.recall_hints(&w.app, &w.title, &effective_scope, 2)
+                            {
+                                if seen_ids.insert(hint.skill_id.clone()) {
+                                    collected.push(hint);
+                                    if collected.len() >= 2 {
+                                        break;
+                                    }
+                                }
+                            }
+                            if collected.len() >= 2 {
+                                break;
+                            }
+                        }
+                        listed.skill_hints = collected;
+                    }
+                } else {
+                    let (code, next, msg) = self.stale_read_error(&guard);
+                    listed = WindowsResult {
+                        ok: false,
+                        control_epoch: Some(guard.session.current_epoch()),
+                        code: Some(code),
+                        message: Some(msg),
+                        next: Some(next),
+                        owner: guard.session.public_owner_summary(),
+                        ..Default::default()
+                    };
                 }
             } else if listed.code == Some(ErrorCode::UserControl) {
-                self.mark_takeover_if_same_session(&mut guard, &caller, control_epoch);
+                if acquired_from_idle {
+                    self.rollback_idle_session_if_same(&mut guard, &caller, control_epoch);
+                } else {
+                    self.mark_takeover_if_same_session(&mut guard, &caller, control_epoch);
+                }
             } else if acquired_from_idle {
                 self.rollback_idle_session_if_same(&mut guard, &caller, control_epoch);
             }
@@ -511,6 +770,7 @@ impl DaemonDispatcher {
         params: Value,
         caller: Option<CallerCard>,
         connection_id: Option<u64>,
+        disconnect: &DisconnectSignal,
     ) -> IpcResponse {
         let caller = match caller {
             Some(c) => c,
@@ -537,41 +797,76 @@ impl DaemonDispatcher {
             }
         };
 
+        if parsed.copy_to_clipboard {
+            if scope_denies_clipboard(parsed.scope.as_ref()) {
+                let res = ObserveResult {
+                    ok: false,
+                    code: Some(ErrorCode::ScopeDenied),
+                    message: Some("只读或禁写授权范围不允许将截图写入系统剪贴板。".into()),
+                    next: Some(NextHint::FixRequest),
+                    ..Default::default()
+                };
+                return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
+            }
+            if parsed.view != ObserveView::Image && parsed.region.is_none() {
+                let res = ObserveResult {
+                    ok: false,
+                    code: Some(ErrorCode::InvalidParams),
+                    message: Some(
+                        "copy_to_clipboard=true 必须明确指定 view=\"image\" 或 region 裁片区域。"
+                            .into(),
+                    ),
+                    next: Some(NextHint::FixRequest),
+                    ..Default::default()
+                };
+                return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
+            }
+        }
+
         let (control_epoch, acquired_from_idle) = {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
             let was_idle = guard.session.state() == SessionState::Idle;
             match guard.session.ensure_active_for_caller(&caller, connection_id) {
-                Ok(epoch) => {
-                    self.backend.set_glow_state(self.active_glow_state());
-                    (epoch, was_idle)
-                }
+                Ok(epoch) => (epoch, was_idle),
                 Err(err) => {
                     let res = ObserveResult {
                         ok: false,
-                        snapshot_id: None,
                         control_epoch: Some(guard.session.current_epoch()),
-                        window: None,
-                        elements: Vec::new(),
-                        image: None,
-                        truncated: false,
                         code: Some(err.code),
                         message: Some(err.message),
                         next: Some(err.next),
                         owner: err.owner,
+                        ..Default::default()
                     };
                     return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
                 }
             }
         };
 
-        let observed = self.backend.observe(&parsed, control_epoch);
+        let step_note = if parsed.copy_to_clipboard {
+            Some("观察界面并复制裁片到剪贴板".into())
+        } else {
+            Some("读取当前界面状态".into())
+        };
+        self.emit_visual_banner(
+            control_epoch,
+            &caller,
+            "观察桌面界面".into(),
+            step_note,
+            disconnect,
+        );
+        self.backend.set_glow_state(self.active_glow_state());
+
+        let mut observed = self.backend.observe(&parsed, control_epoch);
         if observed.ok {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
-            if guard.session.current_epoch() == control_epoch
+            let session_still_valid = guard.session.current_epoch() == control_epoch
                 && guard.session.state() == SessionState::Active
-            {
+                && guard.session.is_owner(&caller)
+                && !disconnect.is_triggered();
+            if session_still_valid {
                 if let Some(snap_id) = observed.snapshot_id.as_ref() {
                     guard.last_snapshot_epoch = Some((snap_id.clone(), control_epoch));
                     guard.images.retain_only_snapshot(snap_id);
@@ -581,13 +876,46 @@ impl DaemonDispatcher {
                 }
                 if let Some(win) = observed.window.as_ref() {
                     guard.known_window_ids.insert(win.window_id.clone());
+                    if observed.page_url.is_none() {
+                        observed.page_url = extract_browser_page_url(win, &observed.elements);
+                    }
+                    if observed.skill_hints.is_empty() {
+                        let effective_scope = parsed.scope.clone().unwrap_or_default();
+                        observed.skill_hints = recall_dedup_hints(
+                            &mut guard,
+                            control_epoch,
+                            win,
+                            observed.page_url.as_deref(),
+                            &effective_scope,
+                        );
+                    }
                 }
+            } else {
+                let clipboard_written = observed.copied_to_clipboard;
+                let (code, next, mut msg) = self.stale_read_error(&guard);
+                if clipboard_written {
+                    msg.push_str("（注意：此前裁片已写入系统剪贴板）");
+                }
+                observed = ObserveResult {
+                    ok: false,
+                    copied_to_clipboard: clipboard_written,
+                    control_epoch: Some(guard.session.current_epoch()),
+                    code: Some(code),
+                    message: Some(msg),
+                    next: Some(next),
+                    owner: guard.session.public_owner_summary(),
+                    ..Default::default()
+                };
             }
         } else {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
             if observed.code == Some(ErrorCode::UserControl) {
-                self.mark_takeover_if_same_session(&mut guard, &caller, control_epoch);
+                if acquired_from_idle {
+                    self.rollback_idle_session_if_same(&mut guard, &caller, control_epoch);
+                } else {
+                    self.mark_takeover_if_same_session(&mut guard, &caller, control_epoch);
+                }
             } else if acquired_from_idle {
                 self.rollback_idle_session_if_same(&mut guard, &caller, control_epoch);
             }
@@ -601,6 +929,7 @@ impl DaemonDispatcher {
         params: Value,
         caller: Option<CallerCard>,
         connection_id: Option<u64>,
+        disconnect: &DisconnectSignal,
     ) -> IpcResponse {
         let caller = match caller {
             Some(c) => c,
@@ -622,20 +951,26 @@ impl DaemonDispatcher {
                 )
             }
         };
+        if parsed.copy_to_clipboard && scope_denies_clipboard(parsed.scope.as_ref()) {
+            let res = ZoomResult {
+                ok: false,
+                code: Some(ErrorCode::ScopeDenied),
+                message: Some("只读或禁写授权范围不允许将局部裁片写入系统剪贴板。".into()),
+                next: Some(NextHint::FixRequest),
+                ..Default::default()
+            };
+            return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
+        }
         if parsed.snapshot_id.trim().is_empty() || parsed.region[2] <= 0 || parsed.region[3] <= 0 {
             let res = ZoomResult {
                 ok: false,
-                snapshot_id: None,
-                control_epoch: None,
-                image: None,
-                ocr_text: None,
                 code: Some(ErrorCode::InvalidParams),
                 message: Some(
                     "desktop_zoom requires a non-empty snapshot_id and positive region [left, top, width, height]."
                         .into(),
                 ),
                 next: Some(NextHint::FixRequest),
-                owner: None,
+                ..Default::default()
             };
             return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
         }
@@ -648,17 +983,14 @@ impl DaemonDispatcher {
             if guard.session.state() == SessionState::Idle {
                 let res = ZoomResult {
                     ok: false,
-                    snapshot_id: None,
                     control_epoch: Some(guard.session.current_epoch()),
-                    image: None,
-                    ocr_text: None,
                     code: Some(ErrorCode::StaleRef),
                     message: Some(format!(
                         "No active session holds snapshot '{}'; call desktop_observe first.",
                         parsed.snapshot_id
                     )),
                     next: Some(NextHint::Reobserve),
-                    owner: None,
+                    ..Default::default()
                 };
                 return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
             }
@@ -668,14 +1000,12 @@ impl DaemonDispatcher {
                 Err(err) => {
                     let res = ZoomResult {
                         ok: false,
-                        snapshot_id: None,
                         control_epoch: Some(guard.session.current_epoch()),
-                        image: None,
-                        ocr_text: None,
                         code: Some(err.code),
                         message: Some(err.message),
                         next: Some(err.next),
                         owner: err.owner,
+                        ..Default::default()
                     };
                     return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
                 }
@@ -688,34 +1018,61 @@ impl DaemonDispatcher {
             if !snapshot_valid {
                 let res = ZoomResult {
                     ok: false,
-                    snapshot_id: None,
                     control_epoch: Some(epoch),
-                    image: None,
-                    ocr_text: None,
                     code: Some(ErrorCode::StaleRef),
                     message: Some(format!(
                         "Snapshot '{}' is stale or not bound to the current control epoch; call desktop_observe first.",
                         parsed.snapshot_id
                     )),
                     next: Some(NextHint::Reobserve),
-                    owner: None,
+                    ..Default::default()
                 };
                 return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
             }
             epoch
         };
 
-        let zoomed = self.backend.zoom(&parsed, control_epoch);
+        self.emit_visual_banner(
+            control_epoch,
+            &caller,
+            "局部放大核验".into(),
+            Some(if parsed.copy_to_clipboard {
+                "裁切原帧并写入剪贴板".into()
+            } else {
+                "裁切原帧细节".into()
+            }),
+            disconnect,
+        );
+
+        let mut zoomed = self.backend.zoom(&parsed, control_epoch);
         {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
+            let session_still_valid = guard.session.current_epoch() == control_epoch
+                && guard.session.state() == SessionState::Active
+                && guard.session.is_owner(&caller)
+                && !disconnect.is_triggered();
             if zoomed.ok {
-                if guard.session.current_epoch() == control_epoch
-                    && guard.session.state() == SessionState::Active
-                {
+                if session_still_valid {
                     if let Some(img) = zoomed.image.as_ref() {
                         guard.images.register(&parsed.snapshot_id, control_epoch, img);
                     }
+                } else {
+                    let clipboard_written = zoomed.copied_to_clipboard;
+                    let (code, next, mut msg) = self.stale_read_error(&guard);
+                    if clipboard_written {
+                        msg.push_str("（注意：此前裁片已写入系统剪贴板）");
+                    }
+                    zoomed = ZoomResult {
+                        ok: false,
+                        copied_to_clipboard: clipboard_written,
+                        control_epoch: Some(guard.session.current_epoch()),
+                        code: Some(code),
+                        message: Some(msg),
+                        next: Some(next),
+                        owner: guard.session.public_owner_summary(),
+                        ..Default::default()
+                    };
                 }
             } else if zoomed.code == Some(ErrorCode::UserControl) {
                 self.mark_takeover_if_same_session(&mut guard, &caller, control_epoch);
@@ -760,6 +1117,7 @@ impl DaemonDispatcher {
                 effect: ActionEffect::None,
                 window: None,
                 reused: false,
+                skill_hints: Vec::new(),
                 control_epoch: None,
                 code: Some(ErrorCode::InvalidParams),
                 message: Some(
@@ -779,6 +1137,7 @@ impl DaemonDispatcher {
                     effect: ActionEffect::None,
                     window: None,
                     reused: false,
+                    skill_hints: Vec::new(),
                     control_epoch: None,
                     code: Some(ErrorCode::InvalidParams),
                     message: Some(msg),
@@ -812,6 +1171,7 @@ impl DaemonDispatcher {
                 effect: ActionEffect::None,
                 window: None,
                 reused: false,
+                skill_hints: Vec::new(),
                 control_epoch: None,
                 code: Some(code),
                 message: Some(reason),
@@ -840,6 +1200,7 @@ impl DaemonDispatcher {
                         effect: ActionEffect::None,
                         window: None,
                         reused: false,
+                        skill_hints: Vec::new(),
                         control_epoch: Some(guard.session.current_epoch()),
                         code: Some(err.code),
                         message: Some(err.message),
@@ -860,6 +1221,7 @@ impl DaemonDispatcher {
                     effect: ActionEffect::None,
                     window: None,
                     reused: false,
+                    skill_hints: Vec::new(),
                     control_epoch: Some(epoch),
                     code: Some(err.code),
                     message: Some(err.message),
@@ -896,11 +1258,19 @@ impl DaemonDispatcher {
                 }
             }
 
-            self.backend.set_glow_state(self.active_glow_state());
             (epoch, was_idle)
         };
 
-        let launched = self.backend.launch_app(&parsed, control_epoch, disconnect);
+        self.emit_visual_banner(
+            control_epoch,
+            &caller,
+            format!("打开应用：{}", parsed.app.trim()),
+            Some(format!("启动或唤醒 {}", parsed.app.trim())),
+            disconnect,
+        );
+        self.backend.set_glow_state(self.active_glow_state());
+
+        let mut launched = self.backend.launch_app(&parsed, control_epoch, disconnect);
         {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
@@ -936,10 +1306,27 @@ impl DaemonDispatcher {
                 {
                     if let Some(win) = launched.window.as_ref() {
                         guard.known_window_ids.insert(win.window_id.clone());
+                        if launched.skill_hints.is_empty() {
+                            // Do NOT consume `surfaced_skill_hints` on launch so the first real
+                            // `desktop_observe` inside the window still receives contextual hints.
+                            launched.skill_hints =
+                                guard.skills.recall_hints(&win.app, &win.title, &scope, 2);
+                        }
                     }
                 }
             } else if launched.code == Some(ErrorCode::UserControl) {
-                self.mark_takeover_if_same_session(&mut guard, &caller, control_epoch);
+                if acquired_from_idle && launched.effect == ActionEffect::None {
+                    self.rollback_idle_session_if_same(&mut guard, &caller, control_epoch);
+                } else {
+                    self.mark_takeover_if_same_session(&mut guard, &caller, control_epoch);
+                }
+            } else if launched.phase == ActionPhase::Unknown {
+                if guard.session.is_owner(&caller) && guard.session.current_epoch() == control_epoch {
+                    guard.clear_ephemeral_refs();
+                    let new_epoch = guard.session.pause_on_unknown_in_flight();
+                    self.backend.emergency_stop_and_release_keys(new_epoch);
+                    self.backend.set_glow_state(GlowVisualState::Hidden);
+                }
             } else if acquired_from_idle && launched.effect == ActionEffect::None {
                 self.rollback_idle_session_if_same(&mut guard, &caller, control_epoch);
             }
@@ -1067,6 +1454,23 @@ impl DaemonDispatcher {
                     }
                     BeginOperationOutcome::ProceedNew => {}
                 }
+            }
+
+            // Never claim an idle desktop for `desktop_act_batch` when no current-epoch refs exist!
+            // Prevents invalid/blind `act_batch` calls from silently locking the global mutex.
+            if guard.session.state() == SessionState::Idle {
+                let res = batch_error(
+                    req.operation_id,
+                    ActionPhase::Failed,
+                    ActionEffect::None,
+                    0,
+                    1,
+                    ErrorCode::StaleRef,
+                    NextHint::Reobserve,
+                    "No active session holds a current snapshot or window list; call desktop_observe or desktop_windows first.",
+                    Some(0),
+                );
+                return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
             }
 
             let epoch = match guard.session.ensure_active_for_caller(&caller, connection_id) {
@@ -1233,9 +1637,7 @@ impl DaemonDispatcher {
                 &fingerprint,
                 first_target_hint,
             ) {
-                Ok(BeginOperationOutcome::ProceedNew) => {
-                    self.backend.set_glow_state(self.active_glow_state());
-                }
+                Ok(BeginOperationOutcome::ProceedNew) => {}
                 Ok(BeginOperationOutcome::ReplayTerminal(existing))
                 | Ok(BeginOperationOutcome::InFlightOrUnknown(existing))
                 | Ok(BeginOperationOutcome::Conflict(existing)) => {
@@ -1252,6 +1654,19 @@ impl DaemonDispatcher {
                 }
             }
         }
+
+        let first_action_summary = resolved_steps
+            .first()
+            .map(|s| format!("执行 {}（共 {} 步）", s.action_name(), resolved_steps.len()))
+            .unwrap_or_else(|| "执行桌面操作".into());
+        self.emit_visual_banner(
+            control_epoch,
+            &caller,
+            "执行桌面动作".into(),
+            Some(first_action_summary),
+            disconnect,
+        );
+        self.backend.set_glow_state(self.active_glow_state());
 
         // 7. Execute steps sequentially, re-validating epoch/refs and live target policy before every step.
         let mut completed = 0usize;
@@ -1488,7 +1903,7 @@ impl DaemonDispatcher {
                             && guard.session.current_epoch() == control_epoch
                         {
                             guard.clear_ephemeral_refs();
-                            let new_epoch = guard.session.bump_epoch();
+                            let new_epoch = guard.session.pause_on_unknown_in_flight();
                             self.backend.emergency_stop_and_release_keys(new_epoch);
                             self.backend.set_glow_state(GlowVisualState::Hidden);
                         }
@@ -1501,7 +1916,9 @@ impl DaemonDispatcher {
                         step_num,
                         ErrorCode::OutcomeUnknown,
                         NextHint::InspectTarget,
-                        reason,
+                        format!(
+                            "{reason}（会话已自动暂停，请先调 desktop_status 查账；确认需继续观察时请先调 desktop_control(resume)）"
+                        ),
                         Some(1),
                     ));
                     break;
@@ -1641,17 +2058,279 @@ impl DaemonDispatcher {
         }
     }
 
-    fn handle_control(&self, id: u64, params: Value, caller: Option<CallerCard>) -> IpcResponse {
-        let caller = match caller {
-            Some(c) => c,
-            None => {
+    /// Handles `desktop_skill` experience management (`list/get/save/mark/rollback`).
+    /// NEVER acquires desktop ownership, NEVER lights edge glow, and NEVER touches OS inputs.
+    fn handle_skill(&self, id: u64, params: Value, _caller: Option<CallerCard>) -> IpcResponse {
+        let req: SkillRequest = match serde_json::from_value(params) {
+            Ok(r) => r,
+            Err(e) => {
                 return IpcResponse::err(
                     id,
                     ErrorCode::InvalidParams,
-                    "Caller identity card is required for desktop_control.",
+                    format!("Invalid desktop_skill params: {e}"),
                 )
             }
         };
+        let scope = req.scope.clone().unwrap_or_default();
+        let mut guard = self.inner.lock().expect("daemon state poisoned");
+
+        let res = match req.action {
+            SkillAction::List => {
+                let hints = guard.skills.list_hints(
+                    req.app.as_deref(),
+                    req.title.as_deref(),
+                    &scope,
+                );
+                SkillResult {
+                    ok: true,
+                    action: req.action,
+                    hints,
+                    skill: None,
+                    code: None,
+                    message: None,
+                    next: None,
+                }
+            }
+            SkillAction::Get => {
+                let Some(skill_id) = req.skill_id.as_deref().filter(|s| !s.trim().is_empty()) else {
+                    return IpcResponse::ok(
+                        id,
+                        serde_json::to_value(SkillResult {
+                            ok: false,
+                            action: req.action,
+                            hints: Vec::new(),
+                            skill: None,
+                            code: Some(ErrorCode::InvalidParams),
+                            message: Some("desktop_skill(get) 需要非空 skill_id。".into()),
+                            next: Some(NextHint::FixRequest),
+                        })
+                        .unwrap(),
+                    );
+                };
+                match guard.skills.get(skill_id) {
+                    Some(found) if !skill_allowed_by_scope(found, &scope) => SkillResult {
+                        ok: false,
+                        action: req.action,
+                        hints: Vec::new(),
+                        skill: None,
+                        code: Some(ErrorCode::ScopeDenied),
+                        message: Some("当前授权范围不允许访问该经验。".into()),
+                        next: Some(NextHint::FixRequest),
+                    },
+                    Some(found) => SkillResult {
+                        ok: true,
+                        action: req.action,
+                        hints: Vec::new(),
+                        skill: Some(found.clone()),
+                        code: None,
+                        message: None,
+                        next: None,
+                    },
+                    None => SkillResult {
+                        ok: false,
+                        action: req.action,
+                        hints: Vec::new(),
+                        skill: None,
+                        code: Some(ErrorCode::InvalidParams),
+                        message: Some(format!("未找到经验 '{skill_id}'。")),
+                        next: Some(NextHint::FixRequest),
+                    },
+                }
+            }
+            SkillAction::Save => {
+                if scope_denies_clipboard(req.scope.as_ref()) {
+                    SkillResult {
+                        ok: false,
+                        action: req.action,
+                        hints: Vec::new(),
+                        skill: None,
+                        code: Some(ErrorCode::ScopeDenied),
+                        message: Some("只读授权范围不允许修改经验库。".into()),
+                        next: Some(NextHint::FixRequest),
+                    }
+                } else if let Some(skill) = req.skill {
+                    if !skill_allowed_by_scope(&skill, &scope) {
+                        SkillResult {
+                            ok: false,
+                            action: req.action,
+                            hints: Vec::new(),
+                            skill: None,
+                            code: Some(ErrorCode::ScopeDenied),
+                            message: Some("当前受限授权范围不允许保存该应用经验。".into()),
+                            next: Some(NextHint::FixRequest),
+                        }
+                    } else {
+                        match guard.skills.save(skill, true) {
+                            Ok(saved) => SkillResult {
+                                ok: true,
+                                action: req.action,
+                                hints: vec![saved.to_hint()],
+                                skill: Some(saved),
+                                code: None,
+                                message: Some("已保存并激活操作经验。".into()),
+                                next: None,
+                            },
+                            Err(msg) => SkillResult {
+                                ok: false,
+                                action: req.action,
+                                hints: Vec::new(),
+                                skill: None,
+                                code: Some(ErrorCode::InvalidParams),
+                                message: Some(msg),
+                                next: Some(NextHint::FixRequest),
+                            },
+                        }
+                    }
+                } else {
+                    SkillResult {
+                        ok: false,
+                        action: req.action,
+                        hints: Vec::new(),
+                        skill: None,
+                        code: Some(ErrorCode::InvalidParams),
+                        message: Some("desktop_skill(save) 需要提供 skill 对象。".into()),
+                        next: Some(NextHint::FixRequest),
+                    }
+                }
+            }
+            SkillAction::Mark => {
+                if scope_denies_clipboard(req.scope.as_ref()) {
+                    SkillResult {
+                        ok: false,
+                        action: req.action,
+                        hints: Vec::new(),
+                        skill: None,
+                        code: Some(ErrorCode::ScopeDenied),
+                        message: Some("只读授权范围不允许修改经验库。".into()),
+                        next: Some(NextHint::FixRequest),
+                    }
+                } else if let (Some(skill_id), Some(success)) = (
+                    req.skill_id.as_deref().filter(|s| !s.trim().is_empty()),
+                    req.success,
+                ) {
+                    if guard
+                        .skills
+                        .get(skill_id)
+                        .is_some_and(|existing| !skill_allowed_by_scope(existing, &scope))
+                    {
+                        SkillResult {
+                            ok: false,
+                            action: req.action,
+                            hints: Vec::new(),
+                            skill: None,
+                            code: Some(ErrorCode::ScopeDenied),
+                            message: Some("当前受限授权范围不允许修改该应用经验。".into()),
+                            next: Some(NextHint::FixRequest),
+                        }
+                    } else {
+                        match guard.skills.mark(skill_id, success, req.note, true) {
+                            Ok(updated) => SkillResult {
+                                ok: true,
+                                action: req.action,
+                                hints: vec![updated.to_hint()],
+                                skill: Some(updated),
+                                code: None,
+                                message: None,
+                                next: None,
+                            },
+                            Err(msg) => SkillResult {
+                                ok: false,
+                                action: req.action,
+                                hints: Vec::new(),
+                                skill: None,
+                                code: Some(ErrorCode::InvalidParams),
+                                message: Some(msg),
+                                next: Some(NextHint::FixRequest),
+                            },
+                        }
+                    }
+                } else {
+                    SkillResult {
+                        ok: false,
+                        action: req.action,
+                        hints: Vec::new(),
+                        skill: None,
+                        code: Some(ErrorCode::InvalidParams),
+                        message: Some(
+                            "desktop_skill(mark) 需要非空 skill_id 与布尔值 success。".into(),
+                        ),
+                        next: Some(NextHint::FixRequest),
+                    }
+                }
+            }
+            SkillAction::Rollback => {
+                if scope_denies_clipboard(req.scope.as_ref()) {
+                    SkillResult {
+                        ok: false,
+                        action: req.action,
+                        hints: Vec::new(),
+                        skill: None,
+                        code: Some(ErrorCode::ScopeDenied),
+                        message: Some("只读授权范围不允许修改经验库。".into()),
+                        next: Some(NextHint::FixRequest),
+                    }
+                } else if let Some(skill_id) =
+                    req.skill_id.as_deref().filter(|s| !s.trim().is_empty())
+                {
+                    if guard
+                        .skills
+                        .get(skill_id)
+                        .is_some_and(|existing| !skill_allowed_by_scope(existing, &scope))
+                    {
+                        SkillResult {
+                            ok: false,
+                            action: req.action,
+                            hints: Vec::new(),
+                            skill: None,
+                            code: Some(ErrorCode::ScopeDenied),
+                            message: Some("当前受限授权范围不允许回滚该应用经验。".into()),
+                            next: Some(NextHint::FixRequest),
+                        }
+                    } else {
+                        match guard.skills.rollback(skill_id, true) {
+                            Ok(restored) => SkillResult {
+                                ok: true,
+                                action: req.action,
+                                hints: vec![restored.to_hint()],
+                                skill: Some(restored),
+                                code: None,
+                                message: Some("已回滚至上一版本经验。".into()),
+                                next: None,
+                            },
+                            Err(msg) => SkillResult {
+                                ok: false,
+                                action: req.action,
+                                hints: Vec::new(),
+                                skill: None,
+                                code: Some(ErrorCode::InvalidParams),
+                                message: Some(msg),
+                                next: Some(NextHint::FixRequest),
+                            },
+                        }
+                    }
+                } else {
+                    SkillResult {
+                        ok: false,
+                        action: req.action,
+                        hints: Vec::new(),
+                        skill: None,
+                        code: Some(ErrorCode::InvalidParams),
+                        message: Some("desktop_skill(rollback) 需要非空 skill_id。".into()),
+                        next: Some(NextHint::FixRequest),
+                    }
+                }
+            }
+        };
+        IpcResponse::ok(id, serde_json::to_value(res).unwrap())
+    }
+
+    fn handle_control(
+        &self,
+        id: u64,
+        params: Value,
+        caller: Option<CallerCard>,
+        channel: IpcChannelKind,
+    ) -> IpcResponse {
         let req: ControlRequest = match serde_json::from_value(params) {
             Ok(r) => r,
             Err(e) => {
@@ -1663,36 +2342,140 @@ impl DaemonDispatcher {
             }
         };
 
-        let mut guard = self.inner.lock().expect("daemon state poisoned");
-        self.sync_pending_takeover_locked(&mut guard);
-
-        let op_res = match req.action {
-            ControlAction::Pause => guard.session.pause(&caller),
-            ControlAction::Resume => guard.session.resume_paused(&caller),
-            ControlAction::Stop | ControlAction::Release => guard.session.release(&caller),
-        };
-
-        match op_res {
-            Ok(epoch) => {
-                guard.clear_ephemeral_refs();
-                let state = guard.session.state();
-                match req.action {
-                    ControlAction::Pause | ControlAction::Stop | ControlAction::Release => {
-                        self.backend.emergency_stop_and_release_keys(epoch);
-                        self.backend.set_glow_state(GlowVisualState::Hidden);
-                    }
-                    ControlAction::Resume => {
-                        self.backend.set_glow_state(GlowVisualState::Hidden);
-                    }
-                }
+        // Lower-level remote-control handshake is strictly restricted to the internal Control channel
+        // and works even from `Idle` or without a caller card.
+        if matches!(
+            req.action,
+            ControlAction::RemoteHold | ControlAction::RemoteRelease
+        ) {
+            if channel != IpcChannelKind::Control {
+                return IpcResponse::err(
+                    id,
+                    ErrorCode::ProtocolError,
+                    "remote_hold/remote_release is only permitted over the control channel.",
+                );
+            }
+            if req.action == ControlAction::RemoteHold {
+                let reason = req.reason.clone();
+                let _ = self.remote_guard.set_explicit_hold(true, reason.clone());
+                let (epoch, state) = {
+                    let mut guard = self.inner.lock().expect("daemon state poisoned");
+                    guard.clear_ephemeral_refs();
+                    let ep = guard.session.set_remote_hold(true, reason.clone());
+                    (ep, guard.session.state())
+                };
+                self.backend.emergency_stop_and_release_keys(epoch);
+                self.backend.set_glow_state(GlowVisualState::Hidden);
+                self.sync_backend_remote_hold();
                 let res = ControlResult {
                     ok: true,
                     action: req.action,
                     state: state.as_str().into(),
                     control_epoch: epoch,
                     code: None,
+                    message: Some("远控接管优先权已生效，AeroDesk 已释放控制权与抓屏占用。".into()),
+                    next: None,
+                    owner: None,
+                };
+                return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
+            } else {
+                let _ = self.remote_guard.set_explicit_hold(false, None);
+                let (epoch, state, still_active) = {
+                    let mut guard = self.inner.lock().expect("daemon state poisoned");
+                    let live_active = self.remote_guard.is_active();
+                    if !live_active {
+                        guard.session.set_remote_hold(false, None);
+                    }
+                    (guard.session.current_epoch(), guard.session.state(), live_active)
+                };
+                self.sync_backend_remote_hold();
+                let res = ControlResult {
+                    ok: true,
+                    action: req.action,
+                    state: state.as_str().into(),
+                    control_epoch: epoch,
+                    code: None,
+                    message: Some(if still_active {
+                        "已解除显式远控锁，但检测到活跃远控串流仍在运行，继续保持让手。".into()
+                    } else {
+                        "已解除远控接管锁；旧 AI 会话不会自动续跑。".into()
+                    }),
+                    next: None,
+                    owner: None,
+                };
+                return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
+            }
+        }
+
+        let caller = match caller {
+            Some(c) => c,
+            None => {
+                return IpcResponse::err(
+                    id,
+                    ErrorCode::InvalidParams,
+                    "Caller identity card is required for desktop_control.",
+                )
+            }
+        };
+
+        let (op_res, prev_epoch_for_visual_release, final_state, fallback_epoch) = {
+            let mut guard = self.inner.lock().expect("daemon state poisoned");
+            self.sync_pending_takeover_locked(&mut guard);
+
+            let prev_epoch_if_normal_release = if req.action == ControlAction::Release
+                && guard.session.is_owner(&caller)
+            {
+                Some(guard.session.current_epoch())
+            } else {
+                None
+            };
+
+            let op_res = match req.action {
+                ControlAction::Pause => guard.session.pause(&caller),
+                ControlAction::Resume => guard.session.resume_paused(&caller),
+                ControlAction::Stop | ControlAction::Release => guard.session.release(&caller),
+                ControlAction::RemoteHold | ControlAction::RemoteRelease => unreachable!(),
+            };
+            if op_res.is_ok() {
+                guard.clear_ephemeral_refs();
+            }
+            (
+                op_res,
+                prev_epoch_if_normal_release,
+                guard.session.state(),
+                guard.session.current_epoch(),
+            )
+        };
+
+        match op_res {
+            Ok(epoch) => {
+                match req.action {
+                    ControlAction::Release => {
+                        if let Some(released_epoch) = prev_epoch_for_visual_release {
+                            self.backend.mark_visual_release(released_epoch);
+                        }
+                        self.backend.emergency_stop_and_release_keys(epoch);
+                        self.backend.set_glow_state(GlowVisualState::Hidden);
+                    }
+                    ControlAction::Pause | ControlAction::Stop => {
+                        self.backend.emergency_stop_and_release_keys(epoch);
+                        self.backend.set_glow_state(GlowVisualState::Hidden);
+                    }
+                    ControlAction::Resume => {
+                        self.backend.set_glow_state(GlowVisualState::Hidden);
+                    }
+                    ControlAction::RemoteHold | ControlAction::RemoteRelease => unreachable!(),
+                }
+                let res = ControlResult {
+                    ok: true,
+                    action: req.action,
+                    state: final_state.as_str().into(),
+                    control_epoch: epoch,
+                    code: None,
                     message: None,
-                    next: if state == SessionState::Active && req.action == ControlAction::Resume {
+                    next: if final_state == SessionState::Active
+                        && req.action == ControlAction::Resume
+                    {
                         Some(NextHint::Reobserve)
                     } else {
                         None
@@ -1702,13 +2485,11 @@ impl DaemonDispatcher {
                 IpcResponse::ok(id, serde_json::to_value(res).unwrap())
             }
             Err(err) => {
-                let state = guard.session.state();
-                let epoch = guard.session.current_epoch();
                 let res = ControlResult {
                     ok: false,
                     action: req.action,
-                    state: state.as_str().into(),
-                    control_epoch: epoch,
+                    state: final_state.as_str().into(),
+                    control_epoch: fallback_epoch,
                     code: Some(err.code),
                     message: Some(err.message),
                     next: Some(err.next),
@@ -1751,6 +2532,227 @@ fn validate_document_path_only(doc: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn is_verified_address_bar_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.contains("地址和搜索栏")
+        || lower.contains("地址栏")
+        || lower.contains("搜索或输入网址")
+        || lower.contains("address and search bar")
+        || lower.contains("address bar")
+        || lower.contains("search or enter web address")
+}
+
+fn is_valid_url_host(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    for label in &labels {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+    }
+    let tld = labels.last().copied().unwrap_or_default();
+    if !(2..=24).contains(&tld.len()) || !tld.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    // Reject obvious local file extensions mistaken for bare hostnames when scheme is omitted.
+    !matches!(
+        tld.to_ascii_lowercase().as_str(),
+        "rs" | "py" | "ts" | "tsx" | "js" | "mjs" | "json" | "toml" | "yaml" | "yml" | "md"
+            | "txt" | "log" | "png" | "jpg" | "jpeg" | "gif" | "webp" | "pdf" | "exe" | "dll"
+            | "zip" | "docx" | "xlsx" | "pptx"
+    )
+}
+
+fn parse_authority_host(authority: &str) -> Option<String> {
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host, port_opt) = match authority.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (authority, None),
+    };
+    if let Some(port) = port_opt {
+        if port.is_empty() || port.parse::<u16>().ok().filter(|&n| n > 0).is_none() {
+            return None;
+        }
+    }
+    is_valid_url_host(host).then(|| host.to_ascii_lowercase())
+}
+
+fn canonicalize_browser_url(raw: &str) -> Option<(String, Option<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.contains('@')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+
+    if let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+    {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        let host = parse_authority_host(authority)?;
+        return Some((trimmed.to_string(), Some(host)));
+    }
+
+    if let Some(rest) = trimmed
+        .strip_prefix("chrome://")
+        .or_else(|| trimmed.strip_prefix("edge://"))
+    {
+        let page = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if !page.is_empty()
+            && page.len() <= 64
+            && page
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Some((trimmed.to_string(), None));
+        }
+        return None;
+    }
+
+    // Bare Chrome omnibox URL with omitted scheme (e.g. "example.org/topic" or "chatgpt.com/c/123"):
+    // reject any unknown scheme prefix ("mailto:", "javascript:", "file:") and require valid host.
+    if trimmed.contains("://") {
+        return None;
+    }
+    let authority = trimmed.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = parse_authority_host(authority)?;
+    Some((format!("https://{trimmed}"), Some(host)))
+}
+
+fn extract_verified_url_host(url: &str) -> Option<String> {
+    canonicalize_browser_url(url).and_then(|(_, host)| host)
+}
+
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    host == domain
+        || host
+            .strip_suffix(domain)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+fn extract_browser_page_url(
+    window: &WindowSummary,
+    elements: &[aerodesk_protocol::UiElementSummary],
+) -> Option<String> {
+    let app = aerodesk_protocol::normalize_executable_name(&window.app);
+    if !matches!(
+        app.as_str(),
+        "chrome.exe" | "msedge.exe" | "brave.exe" | "vivaldi.exe" | "opera.exe" | "chromium.exe"
+    ) {
+        return None;
+    }
+    let top_limit = window.bounds[1].saturating_add(360);
+    for elem in elements {
+        if elem.role != "Edit"
+            || elem.bounds[1] > top_limit
+            || elem.aria_role.as_deref() == Some("searchbox")
+            || !is_verified_address_bar_name(&elem.name)
+        {
+            continue;
+        }
+        let Some(raw) = elem.value_preview.as_deref() else {
+            continue;
+        };
+        if let Some((canonical, _)) = canonicalize_browser_url(raw) {
+            return Some(canonical);
+        }
+    }
+    None
+}
+
+fn filter_hints_by_verified_page_url(
+    hints: Vec<SkillHint>,
+    page_url: Option<&str>,
+) -> Vec<SkillHint> {
+    let Some(host) = page_url.and_then(extract_verified_url_host) else {
+        return hints;
+    };
+    hints
+        .into_iter()
+        .filter(|hint| {
+            if hint.skill_id == "web.model_speed_selector" {
+                host_matches_domain(&host, "chatgpt.com")
+                    || host_matches_domain(&host, "openai.com")
+            } else {
+                true
+            }
+        })
+        .collect()
+}
+
+fn skill_allowed_by_scope(
+    skill: &aerodesk_protocol::DesktopSkill,
+    scope: &AuthorizationScope,
+) -> bool {
+    if !skill.required_scope.compatible_with(scope) {
+        return false;
+    }
+    if let AuthorizationScope::Restricted { allowed_apps, .. } = scope {
+        if !allowed_apps.is_empty() {
+            return skill.match_apps.iter().any(|m| {
+                let nm = aerodesk_protocol::normalize_executable_name(m);
+                allowed_apps
+                    .iter()
+                    .any(|allowed| aerodesk_protocol::normalize_executable_name(allowed) == nm)
+            });
+        }
+    }
+    true
+}
+
+fn scope_denies_clipboard(scope: Option<&AuthorizationScope>) -> bool {
+    matches!(
+        scope,
+        Some(AuthorizationScope::ReadOnly)
+            | Some(AuthorizationScope::Restricted {
+                allow_write: false,
+                ..
+            })
+    )
+}
+
+fn recall_dedup_hints(
+    guard: &mut DaemonInner,
+    epoch: u64,
+    window: &WindowSummary,
+    page_url: Option<&str>,
+    scope: &AuthorizationScope,
+) -> Vec<SkillHint> {
+    let key = (epoch, window.window_id.clone(), window.title.clone());
+    if guard.surfaced_skill_hints.contains(&key) {
+        return Vec::new();
+    }
+    let hints = filter_hints_by_verified_page_url(
+        guard.skills.recall_hints(&window.app, &window.title, scope, 2),
+        page_url,
+    );
+    if !hints.is_empty() {
+        guard.surfaced_skill_hints.insert(key);
+    }
+    hints
+}
+
 fn launch_result_from_ledger_outcome(outcome: BeginOperationOutcome) -> LaunchAppResult {
     match outcome {
         BeginOperationOutcome::ReplayTerminal(res)
@@ -1761,6 +2763,7 @@ fn launch_result_from_ledger_outcome(outcome: BeginOperationOutcome) -> LaunchAp
             effect: res.effect,
             window: None,
             reused: res.ok,
+            skill_hints: Vec::new(),
             control_epoch: None,
             code: res.code,
             message: res.message.or_else(|| {

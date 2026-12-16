@@ -7,11 +7,12 @@ use aerodesk_protocol::{
 };
 use aerodesk_state::{
     DaemonConfig, DaemonDispatcher, GlobalMutexHandle, GlobalMutexProvider, MinimalPolicy,
-    OperationLedger,
+    OperationLedger, SkillStore,
 };
 use aerodesk_uia::{Inspection, Worker};
 use aerodesk_win32::{
-    enable_physical_pixels, session_id, Accessibility, DesktopMutex, PipeListener, WindowsDesktop,
+    enable_physical_pixels, session_id, Accessibility, DesktopMutex, PipeListener, VisualOptions,
+    WindowsDesktop,
 };
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -73,7 +74,40 @@ impl Accessibility for Reader {
     }
 }
 
+fn visuals(glow: &str, panel: &str, confirm: &str) -> Result<(bool, VisualOptions), String> {
+    let dynamic = match glow {
+        "pink" | "off" => false,
+        "flowing" => true,
+        _ => return Err("AERODESK_GLOW 可选 pink、flowing 或 off（仍有状态小窗）".into()),
+    };
+    let (expanded, auto_fold) = match panel {
+        "auto" => (true, true),
+        "expanded" => (true, false),
+        "compact" => (false, false),
+        _ => return Err("AERODESK_PANEL 可选 auto、expanded、compact".into()),
+    };
+    let require_approval = match confirm {
+        "ask" => true,
+        "preauthorized" => false,
+        _ => return Err("AERODESK_START 可选 ask 或 preauthorized".into()),
+    };
+    Ok((
+        dynamic,
+        VisualOptions {
+            require_approval,
+            border_enabled: glow != "off",
+            expanded,
+            auto_fold,
+        },
+    ))
+}
+
 pub fn daemon(paths: &DataPaths) -> Result<(), String> {
+    let (dynamic_glow_enabled, options) = visuals(
+        &std::env::var("AERODESK_GLOW").unwrap_or_else(|_| "pink".into()),
+        &std::env::var("AERODESK_PANEL").unwrap_or_else(|_| "auto".into()),
+        &std::env::var("AERODESK_START").unwrap_or_else(|_| "ask".into()),
+    )?;
     let console_stop = match console_stop::Registration::install() {
         Ok(registration) => Some(registration),
         Err(error) => {
@@ -89,21 +123,30 @@ pub fn daemon(paths: &DataPaths) -> Result<(), String> {
         std::env::var("AERODESK_HOTKEY").unwrap_or_else(|_| DEFAULT_EMERGENCY_HOTKEY.into());
     let worker = Worker::new();
     let interrupt = worker.interrupt_handle();
-    let backend = Arc::new(WindowsDesktop::new(Reader(worker), hotkey));
+    let backend = Arc::new(WindowsDesktop::with_visuals(
+        Reader(worker),
+        hotkey,
+        options,
+    ));
     let ledger = OperationLedger::load_or_new(&paths.ledger_file);
     if let Some(error) = ledger.load_error() {
         return Err(error.to_string());
     }
-    let dispatcher = Arc::new(DaemonDispatcher::new(
-        DaemonConfig {
-            session_id,
-            ..DaemonConfig::default()
-        },
-        MinimalPolicy::new(vec![std::process::id()]),
-        Arc::new(SystemLock),
-        ledger,
-        backend.clone(),
-    ));
+    let dispatcher = Arc::new(
+        DaemonDispatcher::new(
+            DaemonConfig {
+                session_id,
+                dynamic_glow_enabled,
+                glow_enabled: options.border_enabled,
+            },
+            MinimalPolicy::new(vec![std::process::id()]),
+            Arc::new(SystemLock),
+            ledger,
+            backend.clone(),
+        )
+        .with_skill_store(SkillStore::open(&paths.skills_file)?)
+        .with_preauthorized(!options.require_approval),
+    );
     let signal_dispatcher = Arc::downgrade(&dispatcher);
     let flush_dispatcher = Arc::downgrade(&dispatcher);
     let fault_dispatcher = Arc::downgrade(&dispatcher);
@@ -133,6 +176,7 @@ pub fn daemon(paths: &DataPaths) -> Result<(), String> {
     )?;
     drop(backend);
     clear_stopped_marker(paths)?;
+    dispatcher.start_default_remote_poller();
     serve_loop(
         listener,
         dispatcher,
@@ -213,6 +257,24 @@ fn serve_loop(
     drop(dispatcher);
     drop(listener);
     result
+}
+
+#[cfg(test)]
+mod visual_tests {
+    use super::*;
+
+    #[test]
+    fn local_start_policy_and_independent_display_preferences() {
+        let (flowing, options) = visuals("pink", "auto", "ask").unwrap();
+        assert!(!flowing && options.expanded && options.auto_fold && options.require_approval);
+        let (flowing, options) = visuals("flowing", "compact", "preauthorized").unwrap();
+        assert!(flowing && !options.expanded && !options.auto_fold && !options.require_approval);
+        assert!(visuals("flowing", "expanded", "ask").unwrap().1.expanded);
+        assert!(visuals("rainbow", "auto", "ask").is_err());
+        assert!(visuals("pink", "hidden", "ask").is_err());
+        assert!(!visuals("off", "auto", "ask").unwrap().1.border_enabled);
+        assert!(visuals("pink", "auto", "").is_err());
+    }
 }
 
 mod console_stop {

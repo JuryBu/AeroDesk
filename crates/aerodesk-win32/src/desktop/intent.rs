@@ -131,6 +131,7 @@ fn action_info(
         if element.editable
             && matches!(sequence.as_slice(), ["enter"] | ["ctrl", "enter"])
             && (conversation::group_editor(window, element)
+                || conversation::catlink_composer(window, element)
                 || matches!(
                     normalized.as_str(),
                     "消息输入框" | "聊天输入框" | "输入消息" | "message input" | "type a message"
@@ -165,7 +166,11 @@ fn action_info(
             }),
         };
     }
-    if kind == Some(Kind::SendMessage) && recipient.is_none() && !conversation::is_qq(window) {
+    if kind == Some(Kind::SendMessage)
+        && recipient.is_none()
+        && !conversation::is_qq(window)
+        && !conversation::is_catlink(window)
+    {
         recipient = conversation_partner(&window.title);
     }
     info.critical_action = kind.map(|kind| CriticalActionIntent {
@@ -218,7 +223,18 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
             });
         }
         let known = work.snapshot.as_ref().ok_or("stale_ref:需要先观察目标")?;
-        let window = Target::foreground()?.window;
+        let window = if known.target.is_non_activating_tool() {
+            if !matches!(target, Some(ResolvedTarget::ScreenPoint(_)))
+                || !matches!(step, Step::Click { .. } | Step::Scroll { .. })
+            {
+                return Err(
+                    "stale_ref:不取得焦点的小窗仅支持观察后在已核实像素处点击或滚动".into(),
+                );
+            }
+            known.target.window.clone()
+        } else {
+            Target::foreground()?.window
+        };
         if !self.current(known.epoch)
             || !known.target.current(false)
             || window.window_id != known.target.window.window_id
@@ -242,12 +258,17 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
                 Some(&live)
             }
             Some(ResolvedTarget::ScreenPoint(point)) => {
-                if !known.has_image(&point.snapshot_id, known.epoch)
-                    || !known.target.hit([point.x, point.y])
-                {
-                    return Err("stale_ref:原图或坐标所指窗口已改变".into());
+                if !known.has_image(&point.snapshot_id, known.epoch) {
+                    return Err(
+                        "stale_ref:截图已过期或被新观察替换，请重新观察后使用新图编号".into(),
+                    );
                 }
-                if matches!(step, Step::Click { .. }) {
+                if !known.target.hit([point.x, point.y]) {
+                    return Err(
+                        "stale_ref:该点当前未命中已核实的目标窗口，请检查遮挡和控件归属".into(),
+                    );
+                }
+                if matches!(step, Step::Click { .. }) && !known.target.is_non_activating_tool() {
                     let now = Instant::now();
                     let pid = window.pid;
                     if work.cooling_down.get(&pid).is_some_and(|end| *end > now) {
@@ -283,10 +304,17 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
         if let (Some(critical), Some(activated)) = (info.critical_action.as_mut(), element) {
             if critical.kind == Kind::SendMessage {
                 let local;
-                let elements = if known.elements.is_empty() && conversation::is_qq(&window) {
+                let elements = if known.elements.is_empty()
+                    && (conversation::is_qq(&window) || conversation::is_catlink(&window))
+                {
+                    let limit = if conversation::is_catlink(&window) {
+                        96
+                    } else {
+                        8
+                    };
                     let (seen, items, _) =
                         work.reader
-                            .inspect(&known.id, 8, Duration::from_millis(1400))?;
+                            .inspect(&known.id, limit, Duration::from_millis(1400))?;
                     if seen.hwnd != window.hwnd
                         || seen.pid != window.pid
                         || !known.target.current(false)

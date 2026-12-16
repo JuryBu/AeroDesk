@@ -29,21 +29,40 @@ fn chord(tokens: &[&str]) -> Result<keys::Chord, String> {
 
 #[test]
 fn replacement_after_hover_rejects_the_first_or_second_press_without_clicking_the_replacement() {
-    for accepted in 0..=1 {
+    for accepted in 0..=2 {
+        let trace = RefCell::new(Vec::new());
         let mut sent = Vec::new();
         let mut emit = |events: &[Event]| {
+            trace
+                .borrow_mut()
+                .push(if matches!(events, [Event::Move(_)]) {
+                    "move"
+                } else {
+                    "click"
+                });
             sent.extend_from_slice(events);
             events.len()
         };
         let calls = Cell::new(0);
-        let mut before_press = || {
+        let mut before_move = || {
+            trace.borrow_mut().push("original");
+            Ok(())
+        };
+        let mut before_press = |compare_picture: bool| {
             let attempt = calls.replace(calls.get() + 1);
+            assert_eq!(compare_picture, attempt == 0);
+            trace.borrow_mut().push(if compare_picture {
+                "visual_and_control"
+            } else {
+                "control_only"
+            });
             if attempt == accepted {
                 return Err("stale_ref:悬停后原列表项被替换".into());
             }
             Ok(())
         };
         let mut sequence = Sequence::new(&|_| Ok(()), &|_| true, &|| Ok([9, 3]), &mut emit);
+        sequence.before_move = Some(&mut before_move);
         sequence.before_press = Some(&mut before_press);
         let click = Gesture::Click {
             at: [9, 3],
@@ -51,8 +70,31 @@ fn replacement_after_hover_rejects_the_first_or_second_press_without_clicking_th
             count: 2,
         };
         let result = pointer::execute(&mut sequence, click, Ok);
-        assert!(sequence.finish(result).unwrap_err().starts_with("unknown:"));
-        assert_eq!(calls.get(), accepted + 1);
+        let result = sequence.finish(result);
+        let trace = trace.borrow();
+        match accepted {
+            0 => {
+                assert!(result.unwrap_err().starts_with("stale_ref:"));
+                assert_eq!(trace.as_slice(), ["original", "move", "visual_and_control"]);
+            }
+            1 | 2 => {
+                if accepted == 1 {
+                    assert!(result.unwrap_err().starts_with("unknown:"));
+                } else {
+                    assert!(result.is_ok());
+                }
+                let expected = [
+                    "original",
+                    "move",
+                    "visual_and_control",
+                    "click",
+                    "control_only",
+                    "click",
+                ];
+                assert_eq!(trace.as_slice(), &expected[..4 + accepted]);
+            }
+            _ => unreachable!(),
+        }
         assert_eq!(
             sent.iter()
                 .filter(|event| matches!(event, Event::Down(_)))
@@ -60,6 +102,152 @@ fn replacement_after_hover_rejects_the_first_or_second_press_without_clicking_th
             accepted
         );
     }
+}
+
+#[test]
+fn stale_original_prevents_even_the_first_cursor_move() {
+    let at = [-27, 13];
+    let mut send = |_: &[Event]| -> usize { panic!("旧图不能触发任何输入") };
+    let mut before_move = || Err("stale_ref:原始画面与当前画面不合".into());
+    let cursor = || Ok(at);
+    let mut sequence = Sequence::new(&|_| Ok(()), &|_| true, &cursor, &mut send);
+    sequence.before_move = Some(&mut before_move);
+    let result = pointer::execute(
+        &mut sequence,
+        Gesture::Click {
+            at,
+            button: MouseButton::Left,
+            count: 1,
+        },
+        Ok,
+    );
+    assert!(sequence
+        .finish(result)
+        .unwrap_err()
+        .starts_with("stale_ref:"));
+}
+
+#[test]
+fn human_takeover_during_any_verification_does_not_send_the_next_event() {
+    let at = [-27, 13];
+    let press = Press::Button(MouseButton::Left);
+    for stop_phase in 0..=2 {
+        let stopped = Cell::new(false);
+        let live = |_| {
+            if stopped.get() {
+                Err("真人已接手".into())
+            } else {
+                Ok(())
+            }
+        };
+        let mut before_move = || {
+            if stop_phase == 0 {
+                stopped.set(true);
+            }
+            Ok(())
+        };
+        let mut before_press = |compare_picture: bool| {
+            let press_phase = if compare_picture { 1 } else { 2 };
+            if stop_phase == press_phase {
+                stopped.set(true);
+            }
+            Ok(())
+        };
+        let mut sent = Vec::new();
+        let mut emit = |events: &[Event]| {
+            sent.extend_from_slice(events);
+            events.len()
+        };
+        let cursor = || Ok(at);
+        let mut sequence = Sequence::new(&live, &|_| true, &cursor, &mut emit);
+        sequence.before_move = Some(&mut before_move);
+        sequence.before_press = Some(&mut before_press);
+        let result = pointer::execute(
+            &mut sequence,
+            Gesture::Click {
+                at,
+                button: MouseButton::Left,
+                count: 2,
+            },
+            Ok,
+        );
+        assert!(sequence.finish(result).unwrap_err().contains("真人已接手"));
+        let expected = [Event::Move(at), Event::Down(press), Event::Up(press)];
+        assert_eq!(sent.as_slice(), &expected[..[0, 1, 3][stop_phase]]);
+    }
+}
+
+#[test]
+fn overlay_covering_a_negative_point_after_verification_stops_the_press() {
+    let at = [-27, -13];
+    let covered = Cell::new(false);
+    let hit = |point| point == at && !covered.get();
+    let cursor = || Ok(at);
+    let mut before_press = |compare_picture: bool| {
+        assert!(compare_picture);
+        covered.set(true);
+        Ok(())
+    };
+    let mut sent = Vec::new();
+    let mut emit = |events: &[Event]| {
+        sent.extend_from_slice(events);
+        events.len()
+    };
+    let mut sequence = Sequence::new(&|_| Ok(()), &hit, &cursor, &mut emit);
+    sequence.before_press = Some(&mut before_press);
+    let result = pointer::execute(
+        &mut sequence,
+        Gesture::Click {
+            at,
+            button: MouseButton::Left,
+            count: 1,
+        },
+        Ok,
+    );
+    assert!(sequence.finish(result).unwrap_err().contains("目标已变化"));
+    assert_eq!(sent, [Event::Move(at)]);
+}
+
+#[test]
+fn every_wheel_segment_checks_the_target_without_repeating_an_accepted_segment() {
+    let at = [-120, 250];
+    let comparisons = Cell::new(0);
+    let moves = Cell::new(0);
+    let mut before_move = || {
+        moves.set(moves.get() + 1);
+        Ok(())
+    };
+    let mut before_press = |compare_picture: bool| {
+        assert!(compare_picture);
+        if comparisons.replace(comparisons.get() + 1) == 0 {
+            Ok(())
+        } else {
+            Err("stale_ref:滚动后原目标已改变".into())
+        }
+    };
+    let mut sent = Vec::new();
+    let mut emit = |events: &[Event]| {
+        sent.extend_from_slice(events);
+        events.len()
+    };
+    let hit = |point| point == at;
+    let cursor = || Ok(at);
+    let mut sequence = Sequence::new(&|_| Ok(()), &hit, &cursor, &mut emit);
+    sequence.before_move = Some(&mut before_move);
+    sequence.before_press = Some(&mut before_press);
+    let result = pointer::execute(
+        &mut sequence,
+        Gesture::Scroll {
+            at: Some(at),
+            delta_x: 120,
+            delta_y: -240,
+        },
+        Ok,
+    );
+    assert!(sequence.finish(result).unwrap_err().starts_with("unknown:"));
+    assert_eq!(sent, [Event::Move(at), Event::Vertical(-240)]);
+    assert_eq!(moves.get(), 1);
+    assert_eq!(comparisons.get(), 2);
 }
 
 #[test]

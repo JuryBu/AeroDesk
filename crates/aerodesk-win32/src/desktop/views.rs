@@ -13,9 +13,24 @@ impl Snapshot {
 }
 
 impl<Reader: Accessibility> WindowsDesktop<Reader> {
+    pub(super) fn copy_snapshot(
+        &self,
+        epoch: u64,
+        snapshot: &str,
+        region: Option<[i32; 4]>,
+        active: impl Fn() -> bool,
+    ) -> Result<(), String> {
+        if !active() {
+            return Err("stale_ref:复制前窗口或控制已改变".into());
+        }
+        let image = self.pictures.clipboard_image(epoch, snapshot, region)?;
+        crate::clipboard::put_image(image, active)
+    }
+
     pub(super) fn windows(&self, request: &WindowsRequest, epoch: u64) -> WindowsResult {
         let fail = |code, reason: String| WindowsResult {
             ok: false,
+            skill_hints: Vec::new(),
             windows: Vec::new(),
             tray_items: Vec::new(),
             control_epoch: Some(epoch),
@@ -33,6 +48,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
             Err(reason) if reason.starts_with("user_control:") => {
                 return fail(ErrorCode::UserControl, reason)
             }
+            Err(reason) if reason.starts_with("busy:") => return fail(ErrorCode::Busy, reason),
             Err(reason) => return fail(ErrorCode::InternalError, reason),
         };
         let allowed = || self.current(epoch) && !cancel.load(Ordering::Acquire);
@@ -54,6 +70,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
     pub(super) fn zoom_original(&self, request: &ZoomRequest, epoch: u64) -> ZoomResult {
         let fail = |code, reason: &str| ZoomResult {
             ok: false,
+            copied_to_clipboard: false,
             snapshot_id: None,
             control_epoch: Some(epoch),
             image: None,
@@ -93,9 +110,31 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
         if !valid() {
             return fail(ErrorCode::StaleRef, "裁切时窗口或控制已经改变");
         }
+        if request.copy_to_clipboard && result.is_ok() {
+            let active = || {
+                valid()
+                    && self.overlay.connected(epoch)
+                    && self.active.lock().is_ok_and(|guard| {
+                        guard.as_ref().is_some_and(|session| {
+                            session.epoch == epoch && !session.cancel.load(Ordering::Acquire)
+                        })
+                    })
+            };
+            if let Err(reason) =
+                self.copy_snapshot(epoch, &request.snapshot_id, Some(request.region), active)
+            {
+                let code = if reason.starts_with("stale_ref:") {
+                    ErrorCode::StaleRef
+                } else {
+                    ErrorCode::InternalError
+                };
+                return fail(code, &reason);
+            }
+        }
         match result {
             Ok(image) => ZoomResult {
                 ok: true,
+                copied_to_clipboard: request.copy_to_clipboard,
                 snapshot_id: Some(request.snapshot_id.clone()),
                 control_epoch: Some(epoch),
                 image: Some(image),
@@ -121,6 +160,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
     ) -> LaunchAppResult {
         let failed = |code, reason: &str| LaunchAppResult {
             ok: false,
+            skill_hints: Vec::new(),
             phase: ActionPhase::Failed,
             effect: ActionEffect::None,
             window: None,
@@ -135,9 +175,6 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
             }),
             owner: None,
         };
-        let Ok(mut work) = self.work.try_lock() else {
-            return failed(ErrorCode::Busy, "另一项操作正在执行");
-        };
         if disconnect.is_triggered() || !self.current(epoch) {
             return failed(ErrorCode::StaleRef, "请求已中断，未启动应用");
         }
@@ -146,7 +183,11 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
             Err(reason) if reason.starts_with("user_control:") => {
                 return failed(ErrorCode::UserControl, &reason)
             }
+            Err(reason) if reason.starts_with("busy:") => return failed(ErrorCode::Busy, &reason),
             Err(reason) => return failed(ErrorCode::InternalError, &reason),
+        };
+        let Ok(mut work) = self.work.try_lock() else {
+            return failed(ErrorCode::Busy, "另一项操作正在执行");
         };
         let allowed =
             || self.current(epoch) && !cancel.load(Ordering::Acquire) && !disconnect.is_triggered();

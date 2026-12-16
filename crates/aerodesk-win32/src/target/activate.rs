@@ -256,6 +256,11 @@ pub(crate) fn focus(window_id: &str, allowed: impl Fn() -> bool) -> StepExecutio
         }
         Err(reason) => return step_error(FocusError::Stale(reason)),
     };
+    if target.is_non_activating_tool() {
+        return StepExecutionOutcome::FailedNoEffect {
+            reason: "这是不抢焦的置顶悬浮工具窗，无需 focus；请直接调用 desktop_observe(window_id=..., view=\"image\") 后按 image_id 像素坐标点击。".into(),
+        };
+    }
     match activate(&target, &allowed) {
         Ok(_) => StepExecutionOutcome::Confirmed {
             evidence: Evidence {

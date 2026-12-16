@@ -26,6 +26,7 @@ pub(super) fn skip_container(
             UIA_IsInvokePatternAvailablePropertyId,
             UIA_IsSelectionItemPatternAvailablePropertyId,
             UIA_IsTogglePatternAvailablePropertyId,
+            UIA_IsExpandCollapsePatternAvailablePropertyId,
             UIA_IsKeyboardFocusablePropertyId,
         ]
         .into_iter()
@@ -39,6 +40,7 @@ fn priority(item: &UiElementSummary, editor: Option<&str>) -> u8 {
             1
         }
         "Button" | "Text" if Some(item.name.as_str()) == editor => 2,
+        _ if item.aria_role.as_deref() == Some("heading") && !item.name.is_empty() => 2,
         _ if item.focused => 3,
         _ if item.editable => 4,
         "Button" | "SplitButton" | "MenuItem" | "CheckBox" | "RadioButton" | "TabItem" => 5,
@@ -59,7 +61,7 @@ fn compact(items: &mut Vec<UiElementSummary>, limit: usize) -> bool {
 }
 
 fn needs_retry(class: &str, items: &[UiElementSummary]) -> bool {
-    class.starts_with("Chrome_WidgetWin_")
+    (class.starts_with("Chrome_WidgetWin_") || class == "Tauri Window")
         && items.len() < 12
         && !items
             .iter()
@@ -70,18 +72,34 @@ impl NativeUia {
     pub(super) fn scan(
         &mut self,
         root: &IUIAutomationElement,
+        window_summary: &WindowSummary,
         snapshot: &mut Snapshot,
         limit: usize,
     ) -> Result<(Vec<UiElementSummary>, bool), String> {
         if limit == 0 {
             return Ok((Vec::new(), true));
         }
+        let browser_mode = web::is_browser_process(&window_summary.app);
         let deadline = Instant::now() + SCAN_BUDGET;
         let mut current = root.clone();
         let mut delays = [45, 100].into_iter().map(Duration::from_millis);
         loop {
-            let (mut items, mut truncated) = self.collect(&current, snapshot, limit, deadline)?;
-            if needs_retry(&snapshot.window.class, &items) {
+            let (mut items, mut truncated, retry_needed) = if browser_mode {
+                let (items, truncated, found_document) = self.scan_browser(
+                    &current,
+                    window_summary.bounds,
+                    snapshot,
+                    limit,
+                    deadline,
+                )?;
+                let should_retry = !found_document && items.len() < 12;
+                (items, truncated, should_retry)
+            } else {
+                let (items, truncated) = self.collect(&current, snapshot, limit, deadline)?;
+                let retry = needs_retry(&snapshot.window.class, &items);
+                (items, truncated, retry)
+            };
+            if retry_needed {
                 if let Some(delay) = delays
                     .next()
                     .filter(|delay| Instant::now() + *delay < deadline)
@@ -99,13 +117,15 @@ impl NativeUia {
                 }
                 truncated = true;
             }
-            snapshot.header = header::identify(&items);
-            truncated |= compact(&mut items, limit);
-            let kept: std::collections::HashSet<_> = items
-                .iter()
-                .map(|item| &item.element_ref.element_id)
-                .collect();
-            snapshot.entries.retain(|id, _| kept.contains(id));
+            if !browser_mode {
+                snapshot.header = header::identify(&items);
+                truncated |= compact(&mut items, limit);
+                let kept: std::collections::HashSet<_> = items
+                    .iter()
+                    .map(|item| &item.element_ref.element_id)
+                    .collect();
+                snapshot.entries.retain(|id, _| kept.contains(id));
+            }
             return Ok((items, truncated));
         }
     }

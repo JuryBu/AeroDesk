@@ -4,9 +4,10 @@ use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetClassLongW, GetForegroundWindow, GetGUIThreadInfo, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindowVisible,
-    WindowFromPoint, GA_ROOT, GCW_ATOM, GUITHREADINFO,
+    GetAncestor, GetClassLongW, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
+    GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow,
+    IsIconic, IsWindowVisible, WindowFromPoint, GA_PARENT, GA_ROOT, GCW_ATOM, GUITHREADINFO,
+    GWL_EXSTYLE, GWL_STYLE, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
 };
 
 mod activate;
@@ -34,6 +35,81 @@ pub(crate) fn focus_context(id: &str) -> Result<WindowSummary, String> {
 use process::Process;
 
 const STALE: &str = "窗口已关闭、重建或不再可用";
+const MAX_CHILD_ANCESTOR_DEPTH: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChildHop<'a> {
+    pid: u32,
+    is_child: bool,
+    visible: bool,
+    bounds: Option<[i32; 4]>,
+    app: Option<&'a str>,
+    class: &'a str,
+}
+
+fn is_embedded_webview2_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Chrome_RenderWidgetHostHWND"
+            | "Chrome_WidgetWin_0"
+            | "Chrome_WidgetWin_1"
+            | "Intermediate D3D Window"
+    )
+}
+
+fn validate_embedded_webview2_chain(
+    root_pid: u32,
+    non_activating_tool: bool,
+    point: [i32; 2],
+    hops: &[ChildHop<'_>],
+    reached_root: bool,
+) -> bool {
+    if non_activating_tool
+        || !reached_root
+        || hops.is_empty()
+        || hops.len() > MAX_CHILD_ANCESTOR_DEPTH
+    {
+        return false;
+    }
+    let mut saw_webview2 = false;
+    let mut returned_to_host = false;
+    for (index, hop) in hops.iter().enumerate() {
+        if !hop.is_child || !hop.visible {
+            return false;
+        }
+        let Some(bounds) = hop.bounds else {
+            return false;
+        };
+        if !contains(bounds, point) {
+            return false;
+        }
+        if hop.pid == root_pid {
+            if index == 0 {
+                return false;
+            }
+            returned_to_host = true;
+        } else {
+            if returned_to_host {
+                return false;
+            }
+            if !hop
+                .app
+                .is_some_and(|app| app.eq_ignore_ascii_case("msedgewebview2.exe"))
+                || !is_embedded_webview2_class(hop.class)
+            {
+                return false;
+            }
+            saw_webview2 = true;
+        }
+    }
+    saw_webview2
+}
+
+fn window_class(window: HWND) -> Option<String> {
+    let mut name = [0u16; 128];
+    let count = unsafe { GetClassNameW(window, &mut name) };
+    (count > 0).then(|| String::from_utf16_lossy(&name[..count as usize]))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct WindowKey {
@@ -58,6 +134,7 @@ pub(crate) struct Target {
     key: WindowKey,
     focus: usize,
     process: Process,
+    non_activating_tool: bool,
 }
 
 fn thread_and_pid(window: HWND) -> (u32, u32) {
@@ -122,14 +199,45 @@ impl Target {
         Ok(target)
     }
 
+    /// Resolves the target for `desktop_observe`: defaults to foreground window, and when an explicit
+    /// `window_id` is passed, permits observing a visible non-activating floating tool window
+    /// (e.g. topmost status capsule/panel with `WS_EX_NOACTIVATE` and without `WS_EX_TRANSPARENT`)
+    /// while preserving strict foreground enforcement for ordinary windows.
+    pub(crate) fn resolve_observe_target(window_id: Option<&str>) -> Result<Self, String> {
+        if let Some(wanted) = window_id {
+            if let Ok(fg) = Self::foreground() {
+                if fg.window.window_id == wanted {
+                    return Ok(fg);
+                }
+            }
+            let candidate = catalog::lookup(wanted)?;
+            if candidate.is_non_activating_tool() && candidate.current(false) {
+                return Ok(candidate);
+            }
+            return Err("指定的窗口不在前台".into());
+        }
+        Self::foreground()
+    }
+
+    pub(crate) fn is_non_activating_tool(&self) -> bool {
+        self.non_activating_tool
+    }
+
     pub fn current(&self, require_focus: bool) -> bool {
         let handle = self.handle();
-        (unsafe { GetForegroundWindow() == handle && !IsIconic(handle).as_bool() })
-            && self.same_instance()
-            && rect(handle) == Some(self.window.bounds)
+        if unsafe { IsIconic(handle).as_bool() }
+            || !self.same_instance()
+            || rect(handle) != Some(self.window.bounds)
+        {
+            return false;
+        }
+        if self.non_activating_tool && !require_focus {
+            return true;
+        }
+        (unsafe { GetForegroundWindow() == handle })
             && (!require_focus
                 || (self.focus != 0 && focused(self.key.thread_id) == Some(self.focus)))
-            && unsafe { GetForegroundWindow() == handle }
+            && (unsafe { GetForegroundWindow() == handle })
     }
 
     pub(crate) fn hit(&self, point: [i32; 2]) -> bool {
@@ -143,10 +251,91 @@ impl Target {
                 y: point[1],
             })
         };
-        !under.is_invalid()
-            && thread_and_pid(under).1 == self.key.pid
+        if under.is_invalid() {
+            return false;
+        }
+        let (_, under_pid) = thread_and_pid(under);
+        let same_target = if under_pid == self.key.pid {
+            under == handle || unsafe { GetAncestor(under, GA_ROOT) } == handle
+        } else {
+            !self.non_activating_tool
+                && under != handle
+                && unsafe { GetAncestor(under, GA_ROOT) } == handle
+                && self.is_embedded_webview2_child(under, point)
+        };
+        same_target
             && (under == handle || unsafe { GetAncestor(under, GA_ROOT) } == handle)
             && self.current(false)
+    }
+
+    fn is_embedded_webview2_child(&self, under: HWND, point: [i32; 2]) -> bool {
+        let handle = self.handle();
+        let mut owned_hops: Vec<(u32, bool, bool, Option<[i32; 4]>, Option<String>, String)> =
+            Vec::with_capacity(6);
+        let mut pid_apps: Vec<(u32, String)> = Vec::with_capacity(2);
+        let mut current = under;
+        let mut reached_root = false;
+
+        for _ in 0..MAX_CHILD_ANCESTOR_DEPTH {
+            if current.is_invalid() {
+                return false;
+            }
+            if current == handle {
+                reached_root = true;
+                break;
+            }
+            let (_, pid) = thread_and_pid(current);
+            if pid == 0 {
+                return false;
+            }
+            let style = unsafe { GetWindowLongW(current, GWL_STYLE) } as u32;
+            let is_child = (style & WS_CHILD.0) != 0;
+            let is_visible = unsafe { IsWindowVisible(current) }.as_bool();
+            let bounds = rect(current);
+            let Some(class) = window_class(current) else {
+                return false;
+            };
+            let app = if pid == self.key.pid {
+                None
+            } else if let Some((_, cached)) = pid_apps.iter().find(|(p, _)| *p == pid) {
+                Some(cached.clone())
+            } else {
+                let Ok(proc_info) = Process::open(pid) else {
+                    return false;
+                };
+                pid_apps.push((pid, proc_info.app.clone()));
+                Some(proc_info.app)
+            };
+            owned_hops.push((pid, is_child, is_visible, bounds, app, class));
+
+            let parent = unsafe { GetAncestor(current, GA_PARENT) };
+            if parent.is_invalid() || parent == current {
+                return false;
+            }
+            current = parent;
+        }
+        if current == handle {
+            reached_root = true;
+        }
+
+        let hops: Vec<ChildHop<'_>> = owned_hops
+            .iter()
+            .map(|(pid, is_child, is_visible, bounds, app, class)| ChildHop {
+                pid: *pid,
+                is_child: *is_child,
+                visible: *is_visible,
+                bounds: *bounds,
+                app: app.as_deref(),
+                class: class.as_str(),
+            })
+            .collect();
+        validate_embedded_webview2_chain(
+            self.key.pid,
+            self.non_activating_tool,
+            point,
+            &hops,
+            reached_root,
+        )
     }
 
     fn from_handle(handle: HWND) -> Result<Self, String> {
@@ -169,20 +358,29 @@ impl Target {
         };
         let mut title = [0u16; 512];
         let length = unsafe { GetWindowTextW(handle, &mut title) }.max(0) as usize;
+        let bounds = rect(handle).ok_or(STALE)?;
+        let title_str = String::from_utf16_lossy(&title[..length]);
+        let exstyle = unsafe { GetWindowLongW(handle, GWL_EXSTYLE) } as u32;
+        let non_activating_tool = (exstyle & WS_EX_NOACTIVATE.0) != 0
+            && (exstyle & WS_EX_TRANSPARENT.0) == 0
+            && !title_str.trim().is_empty()
+            && bounds[2] >= 24
+            && bounds[3] >= 16;
         let window = WindowSummary {
             window_id: key.id(),
             hwnd: key.hwnd,
             pid,
             app: process.app.clone(),
-            title: String::from_utf16_lossy(&title[..length]),
+            title: title_str,
             focused: unsafe { GetForegroundWindow() } == handle,
-            bounds: rect(handle).ok_or(STALE)?,
+            bounds,
         };
         let target = Self {
             window,
             key,
             focus: focused(thread_id).unwrap_or(0),
             process,
+            non_activating_tool,
         };
         if !target.same_instance() {
             return Err(STALE.into());
@@ -251,5 +449,180 @@ mod tests {
         assert!(is_hard_forbidden_process_name("Enpass.exe"));
         assert!(!is_hard_forbidden_process_name("支付功能说明编辑器.exe"));
         assert!(!is_hard_forbidden_process_name("Antigravity.exe"));
+    }
+
+    #[test]
+    fn embedded_webview2_child_chain_accepts_real_tauri_and_d3d_chains() {
+        let b = Some([251, 123, 1220, 780]);
+        let pt = [500, 400];
+        let catlink_chain = [
+            ChildHop {
+                pid: 24108,
+                is_child: true,
+                visible: true,
+                bounds: b,
+                app: Some("msedgewebview2.exe"),
+                class: "Chrome_RenderWidgetHostHWND",
+            },
+            ChildHop {
+                pid: 24108,
+                is_child: true,
+                visible: true,
+                bounds: b,
+                app: Some("msedgewebview2.exe"),
+                class: "Chrome_WidgetWin_1",
+            },
+            ChildHop {
+                pid: 27464,
+                is_child: true,
+                visible: true,
+                bounds: b,
+                app: None,
+                class: "Chrome_WidgetWin_0",
+            },
+            ChildHop {
+                pid: 27464,
+                is_child: true,
+                visible: true,
+                bounds: b,
+                app: None,
+                class: "WRY_WEBVIEW",
+            },
+        ];
+        assert!(validate_embedded_webview2_chain(
+            27464,
+            false,
+            pt,
+            &catlink_chain,
+            true
+        ));
+
+        let d3d_chain = [
+            ChildHop {
+                pid: 20328,
+                is_child: true,
+                visible: true,
+                bounds: b,
+                app: Some("msedgewebview2.exe"),
+                class: "Intermediate D3D Window",
+            },
+            ChildHop {
+                pid: 24108,
+                is_child: true,
+                visible: true,
+                bounds: b,
+                app: Some("msedgewebview2.exe"),
+                class: "Chrome_WidgetWin_1",
+            },
+            ChildHop {
+                pid: 27464,
+                is_child: true,
+                visible: true,
+                bounds: b,
+                app: None,
+                class: "Chrome_WidgetWin_0",
+            },
+        ];
+        assert!(validate_embedded_webview2_chain(
+            27464, false, pt, &d3d_chain, true
+        ));
+    }
+
+    #[test]
+    fn embedded_webview2_child_chain_rejects_floating_tools_unknown_hosts_and_bad_geometry() {
+        let b = Some([251, 123, 1220, 780]);
+        let pt = [500, 400];
+        let valid = [
+            ChildHop {
+                pid: 24108,
+                is_child: true,
+                visible: true,
+                bounds: b,
+                app: Some("msedgewebview2.exe"),
+                class: "Chrome_RenderWidgetHostHWND",
+            },
+            ChildHop {
+                pid: 27464,
+                is_child: true,
+                visible: true,
+                bounds: b,
+                app: None,
+                class: "WRY_WEBVIEW",
+            },
+        ];
+        // Floating tool windows are never relaxed
+        assert!(!validate_embedded_webview2_chain(
+            27464, true, pt, &valid, true
+        ));
+        // Unreached root is rejected
+        assert!(!validate_embedded_webview2_chain(
+            27464, false, pt, &valid, false
+        ));
+        // Unknown cross-process host is rejected
+        let unknown_host = [ChildHop {
+            pid: 9999,
+            is_child: true,
+            visible: true,
+            bounds: b,
+            app: Some("chrome.exe"),
+            class: "Chrome_RenderWidgetHostHWND",
+        }];
+        assert!(!validate_embedded_webview2_chain(
+            27464,
+            false,
+            pt,
+            &unknown_host,
+            true
+        ));
+        // Disallowed class in msedgewebview2.exe is rejected
+        let bad_class = [ChildHop {
+            pid: 24108,
+            is_child: true,
+            visible: true,
+            bounds: b,
+            app: Some("msedgewebview2.exe"),
+            class: "UnknownPopupClass",
+        }];
+        assert!(!validate_embedded_webview2_chain(
+            27464, false, pt, &bad_class, true
+        ));
+        // Non-WS_CHILD owned popup is rejected
+        let non_child = [ChildHop {
+            is_child: false,
+            ..valid[0]
+        }];
+        assert!(!validate_embedded_webview2_chain(
+            27464, false, pt, &non_child, true
+        ));
+        // Invisible child is rejected
+        let hidden = [ChildHop {
+            visible: false,
+            ..valid[0]
+        }];
+        assert!(!validate_embedded_webview2_chain(
+            27464, false, pt, &hidden, true
+        ));
+        // Point outside child bounds is rejected
+        assert!(!validate_embedded_webview2_chain(
+            27464,
+            false,
+            [10, 10],
+            &valid,
+            true
+        ));
+        // Non-monotonic webview2 -> host -> webview2 is rejected
+        let alternating = [valid[0], valid[1], valid[0]];
+        assert!(!validate_embedded_webview2_chain(
+            27464,
+            false,
+            pt,
+            &alternating,
+            true
+        ));
+        // Exceeding bounded depth is rejected
+        let deep = vec![valid[0]; MAX_CHILD_ANCESTOR_DEPTH + 1];
+        assert!(!validate_embedded_webview2_chain(
+            27464, false, pt, &deep, true
+        ));
     }
 }

@@ -126,6 +126,10 @@ pub struct SessionManager {
     mutex_provider: Arc<dyn GlobalMutexProvider>,
     control_epoch: Arc<AtomicU64>,
     ownership: Option<ActiveOwnership>,
+    /// Top-level orthogonal priority hold for lower-level remote control (e.g. CatLink/Apollo).
+    /// Blocks new AI claims even from `Idle` and NEVER auto-resumes prior AI sessions upon release.
+    remote_hold: bool,
+    remote_reason: Option<String>,
 }
 
 impl SessionManager {
@@ -134,6 +138,35 @@ impl SessionManager {
             mutex_provider,
             control_epoch: Arc::new(AtomicU64::new(1)),
             ownership: None,
+            remote_hold: false,
+            remote_reason: None,
+        }
+    }
+
+    pub fn is_remote_held(&self) -> bool {
+        self.remote_hold
+    }
+
+    pub fn remote_reason(&self) -> Option<&str> {
+        self.remote_reason.as_deref()
+    }
+
+    /// Engages or releases lower-level remote-control priority hold.
+    /// Engaging immediately bumps `control_epoch` and drops any active AI ownership & OS mutex.
+    /// Releasing clears the hold back to `Idle` and NEVER auto-resumes prior AI sessions.
+    pub fn set_remote_hold(&mut self, active: bool, reason: Option<String>) -> u64 {
+        if active {
+            self.remote_hold = true;
+            self.remote_reason = Some(
+                reason.unwrap_or_else(|| "远控会话正在接管桌面，AeroDesk 已立即让手".into()),
+            );
+            let new_epoch = self.bump_epoch();
+            self.ownership = None;
+            new_epoch
+        } else {
+            self.remote_hold = false;
+            self.remote_reason = None;
+            self.current_epoch()
         }
     }
 
@@ -150,6 +183,9 @@ impl SessionManager {
     }
 
     pub fn state(&self) -> SessionState {
+        if self.remote_hold {
+            return SessionState::UserTakeover;
+        }
         self.ownership
             .as_ref()
             .map(ActiveOwnership::effective_state)
@@ -182,6 +218,17 @@ impl SessionManager {
         caller: &CallerCard,
         connection_id: Option<u64>,
     ) -> Result<u64, OwnershipError> {
+        if self.remote_hold {
+            return Err(OwnershipError {
+                code: ErrorCode::UserControl,
+                next: NextHint::ObserveAfterResume,
+                message: self
+                    .remote_reason
+                    .clone()
+                    .unwrap_or_else(|| "远控会话正在接管桌面，AeroDesk 已让手".into()),
+                owner: None,
+            });
+        }
         let caller_key = caller.identity_key();
 
         if let Some(current) = &mut self.ownership {
@@ -289,6 +336,20 @@ impl SessionManager {
         }
     }
 
+    /// Pauses the active session when an in-flight write ends in `UnknownInFlight` without
+    /// dropping ownership or clearing unresolved ledger entries, preventing subsequent calls
+    /// (such as `desktop_windows`) from silently re-lighting the glow before explicit recovery.
+    pub fn pause_on_unknown_in_flight(&mut self) -> u64 {
+        let new_epoch = self.bump_epoch();
+        if let Some(current) = &mut self.ownership {
+            if current.control_state != SessionState::UserTakeover {
+                current.control_state = SessionState::Paused;
+            }
+            current.in_flight_write_op = None;
+        }
+        new_epoch
+    }
+
     /// Marks physical user takeover (human always takes priority regardless of active caller).
     pub fn mark_user_takeover(&mut self) -> u64 {
         let new_epoch = self.bump_epoch();
@@ -356,6 +417,17 @@ impl SessionManager {
     /// Resumes a `Paused` session (owner only).
     /// Per docs/03: a model/bridge CANNOT unilaterally clear `UserTakeover` via `desktop_control(resume)`.
     pub fn resume_paused(&mut self, caller: &CallerCard) -> Result<u64, OwnershipError> {
+        if self.remote_hold {
+            return Err(OwnershipError {
+                code: ErrorCode::UserControl,
+                next: NextHint::ObserveAfterResume,
+                message: self
+                    .remote_reason
+                    .clone()
+                    .unwrap_or_else(|| "远控会话正在接管桌面，无法恢复 AI 控制".into()),
+                owner: None,
+            });
+        }
         self.verify_owner(caller)?;
         if let Some(current) = &self.ownership {
             if current.control_state == SessionState::UserTakeover {
@@ -377,6 +449,17 @@ impl SessionManager {
 
     /// Explicit user-approved resume (invoked by local control bar / Winter user confirmation).
     pub fn approve_user_resume(&mut self, caller: &CallerCard) -> Result<u64, OwnershipError> {
+        if self.remote_hold {
+            return Err(OwnershipError {
+                code: ErrorCode::UserControl,
+                next: NextHint::ObserveAfterResume,
+                message: self
+                    .remote_reason
+                    .clone()
+                    .unwrap_or_else(|| "远控会话正在接管桌面，无法恢复 AI 控制".into()),
+                owner: None,
+            });
+        }
         self.verify_owner(caller)?;
         let new_epoch = self.bump_epoch();
         if let Some(current) = &mut self.ownership {
@@ -495,5 +578,39 @@ mod tests {
         // Original owner reconnects and reclaims cleanly
         sm.ensure_active_for_caller(&caller_a, Some(9)).unwrap();
         assert_eq!(sm.state(), SessionState::Active);
+    }
+
+    #[test]
+    fn remote_hold_preempts_active_session_blocks_idle_and_never_auto_resumes() {
+        let provider = Arc::new(LocalTestMutexProvider::new());
+        let mut sm = SessionManager::new(provider.clone());
+        let caller_a = CallerCard::new("antigravity", "conv-a", None, true);
+        let caller_b = CallerCard::new("codex", "conv-b", None, true);
+
+        let ep1 = sm.ensure_active_for_caller(&caller_a, Some(1)).unwrap();
+        assert!(provider.is_held());
+
+        let ep2 = sm.set_remote_hold(true, Some("猫猫连线远控接管".into()));
+        assert!(ep2 > ep1);
+        assert!(sm.is_remote_held());
+        assert_eq!(sm.state(), SessionState::UserTakeover);
+        assert!(!provider.is_held(), "remote hold must release global mutex immediately");
+
+        // Any AI claim during remote hold is rejected with UserControl
+        assert_eq!(
+            sm.ensure_active_for_caller(&caller_a, Some(2)).unwrap_err().code,
+            ErrorCode::UserControl
+        );
+        assert_eq!(
+            sm.ensure_active_for_caller(&caller_b, Some(3)).unwrap_err().code,
+            ErrorCode::UserControl
+        );
+
+        // Releasing remote hold returns to Idle without restoring prior session
+        sm.set_remote_hold(false, None);
+        assert!(!sm.is_remote_held());
+        assert_eq!(sm.state(), SessionState::Idle);
+        assert!(!sm.is_owner(&caller_a));
+        assert!(!provider.is_held());
     }
 }

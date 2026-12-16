@@ -32,12 +32,12 @@ use windows::Win32::UI::Input::{
     RIDEV_REMOVE, RID_INPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
     MsgWaitForMultipleObjectsEx, PeekMessageW, RegisterClassW, SetWindowsHookExW,
     UnhookWindowsHookEx, UnregisterClassW, HC_ACTION, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT,
     LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, MWMO_INPUTAVAILABLE, PM_REMOVE,
     QS_ALLINPUT, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE, WM_HOTKEY, WM_INPUT,
-    WM_NCDESTROY, WM_QUIT, WNDCLASSW,
+    WM_MOUSEMOVE, WM_NCDESTROY, WM_QUIT, WNDCLASSW,
 };
 
 mod cause;
@@ -57,8 +57,18 @@ const START_TIMEOUT: Duration = Duration::from_secs(2);
 
 static ACTIVE: Mutex<Weak<Monitor>> = Mutex::new(Weak::new());
 
+pub(crate) fn input_settled() -> bool {
+    let Ok(active) = ACTIVE.try_lock() else {
+        return false;
+    };
+    active
+        .upgrade()
+        .is_none_or(|monitor| monitor.writer.try_lock().is_ok())
+}
+
 thread_local! {
     static CALLBACK_MONITOR: OnceCell<Arc<Monitor>> = const { OnceCell::new() };
+    static LAST_POINTER: std::cell::Cell<Option<[i32; 2]>> = const { std::cell::Cell::new(None) };
 }
 
 struct Monitor {
@@ -136,6 +146,7 @@ impl InputGuard {
     pub fn start(
         cancel: Arc<AtomicBool>,
         hotkey: &str,
+        approved_stamp: Option<u32>,
         notify: impl Fn(StopCause) + Send + Sync + 'static,
     ) -> Result<Self, String> {
         let hotkey = parse_hotkey(hotkey)?;
@@ -169,6 +180,12 @@ impl InputGuard {
             threads: Vec::with_capacity(2),
         };
         let baseline = last_input_stamp()?;
+        if let Some(approved) = approved_stamp.filter(|approved| *approved != baseline) {
+            guard.monitor.interrupt(StopCause::StartupStamp(
+                baseline.wrapping_sub(approved) as i32
+            ));
+            return Err("确认后又检测到键鼠操作，本次不接管".into());
+        }
         let (hooks, hooks_ready) = spawn_monitor(
             &guard.monitor,
             "aerodesk-input-hooks",
@@ -256,7 +273,7 @@ pub(crate) fn shell_click(
     button: aerodesk_protocol::MouseButton,
     allowed: &impl Fn() -> bool,
     hit: impl Fn([i32; 2]) -> bool,
-    before_press: impl FnMut() -> Result<(), String>,
+    mut before_press: impl FnMut() -> Result<(), String>,
 ) -> Result<(), String> {
     if !allowed() {
         return Err("控制已经结束，未触碰任务栏".into());
@@ -277,7 +294,8 @@ pub(crate) fn shell_click(
         allowed,
         allowed,
         hit,
-        before_press,
+        || Ok(()),
+        |_| before_press(),
     )
 }
 
@@ -380,7 +398,7 @@ fn next_marker() -> usize {
     }
 }
 
-fn last_input_stamp() -> Result<u32, String> {
+pub(crate) fn last_input_stamp() -> Result<u32, String> {
     let mut info = LASTINPUTINFO {
         cbSize: size_of::<LASTINPUTINFO>() as u32,
         dwTime: 0,
@@ -513,6 +531,12 @@ struct Hooks {
 impl Hooks {
     fn install() -> Result<Self, String> {
         let module = Some(instance()?);
+        let mut point = windows::Win32::Foundation::POINT::default();
+        LAST_POINTER.set(
+            unsafe { GetCursorPos(&mut point) }
+                .ok()
+                .map(|()| [point.x, point.y]),
+        );
         let keyboard = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), module, 0) }
             .map_err(|error| format!("无法安装键盘让手监视：{error}"))?;
         let mut hooks = Self {
@@ -538,10 +562,21 @@ impl Drop for Hooks {
     }
 }
 
+fn external_input(injected: bool, marker: usize, current: usize) -> bool {
+    !injected || current == 0 || marker != current
+}
+
+fn stationary_move(message: u32, event: &MSLLHOOKSTRUCT, previous: Option<[i32; 2]>) -> bool {
+    message == WM_MOUSEMOVE
+        && event.mouseData == 0
+        && event.dwExtraInfo == 0
+        && previous == Some([event.pt.x, event.pt.y])
+}
+
 fn stop_if_external(injected: bool, marker: usize, cause: StopCause) {
     let _ = CALLBACK_MONITOR.try_with(|slot| {
         if let Some(monitor) = slot.get() {
-            if !injected || marker != monitor.marker {
+            if external_input(injected, marker, monitor.marker) {
                 monitor.interrupt(cause);
             }
         }
@@ -567,17 +602,20 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
 
 unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && lparam.0 != 0 {
-        let event = lparam.0 as *const MSLLHOOKSTRUCT;
-        let injected = unsafe { (*event).flags & LLMHF_INJECTED != 0 };
-        stop_if_external(
-            injected,
-            unsafe { (*event).dwExtraInfo },
-            if injected {
-                StopCause::ExternalMouse
-            } else {
-                StopCause::MouseHook
-            },
-        );
+        let event = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
+        let previous = LAST_POINTER.replace(Some([event.pt.x, event.pt.y]));
+        if !stationary_move(wparam.0 as u32, event, previous) {
+            let injected = event.flags & LLMHF_INJECTED != 0;
+            stop_if_external(
+                injected,
+                event.dwExtraInfo,
+                if injected {
+                    StopCause::ExternalMouse
+                } else {
+                    StopCause::MouseHook
+                },
+            );
+        }
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
@@ -839,6 +877,39 @@ fn parse_hotkey(hotkey: &str) -> Result<Hotkey, String> {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn only_own_nonzero_current_injection_is_exempt_from_takeover() {
+        let tag = next_marker();
+        assert!(!external_input(true, tag, tag));
+        assert!(external_input(true, 0, tag));
+        assert!(external_input(true, next_marker(), tag));
+        assert!(external_input(true, 0, 0));
+        assert!(external_input(false, tag, tag));
+        assert!(StopCause::ExternalMouse.is_takeover());
+        assert!(StopCause::ExternalKeyboard.is_takeover());
+        assert!(StopCause::Emergency.is_takeover());
+    }
+
+    #[test]
+    fn stationary_move_never_swallows_a_pixel_button_wheel_or_tagged_move() {
+        use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDOWN, WM_MOUSEWHEEL};
+        let mut event = MSLLHOOKSTRUCT::default();
+        event.pt.x = -55;
+        event.pt.y = 23;
+        let same = Some([-55, 23]);
+        assert!(stationary_move(WM_MOUSEMOVE, &event, same));
+        assert!(!stationary_move(WM_MOUSEMOVE, &event, None));
+        assert!(!stationary_move(WM_MOUSEMOVE, &event, Some([-55, 24])));
+        assert!(!stationary_move(WM_MOUSEMOVE, &event, Some([-54, 23])));
+        assert!(!stationary_move(WM_LBUTTONDOWN, &event, same));
+        assert!(!stationary_move(WM_MOUSEWHEEL, &event, same));
+        event.dwExtraInfo = 17;
+        assert!(!stationary_move(WM_MOUSEMOVE, &event, same));
+        event.dwExtraInfo = 0;
+        event.mouseData = 120;
+        assert!(!stationary_move(WM_MOUSEMOVE, &event, same));
+    }
 
     #[test]
     fn shell_click_requires_a_live_lease_before_hitting_or_moving() {

@@ -5,7 +5,8 @@ use std::thread;
 use std::time::Duration;
 
 use aerodesk_protocol::{
-    ElementRef, TargetContext, TypeTextExecutionOutcome, UiElementSummary, WindowSummary,
+    DesktopSkill, ElementRef, SkillScopeTag, SkillStats, SkillStatus, TargetContext,
+    TypeTextExecutionOutcome, UiElementSummary, WindowSummary,
 };
 use crate::session::LocalTestMutexProvider;
 
@@ -17,6 +18,9 @@ struct FakeBackend {
     next_observe: Mutex<Option<ObserveResult>>,
     target_ctx: Mutex<Option<TargetContext>>,
     glow_history: Mutex<Vec<GlowVisualState>>,
+    banner_history: Mutex<Vec<VisualBannerUpdate>>,
+    visual_releases: Mutex<Vec<u64>>,
+    remote_holds: Mutex<Vec<bool>>,
     stops: AtomicUsize,
     chunk_delay_ms: AtomicUsize,
     first_char_typed: Arc<(Mutex<bool>, std::sync::Condvar)>,
@@ -32,6 +36,9 @@ impl FakeBackend {
             next_observe: Mutex::new(None),
             target_ctx: Mutex::new(None),
             glow_history: Mutex::new(Vec::new()),
+            banner_history: Mutex::new(Vec::new()),
+            visual_releases: Mutex::new(Vec::new()),
+            remote_holds: Mutex::new(Vec::new()),
             stops: AtomicUsize::new(0),
             chunk_delay_ms: AtomicUsize::new(0),
             first_char_typed: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
@@ -81,6 +88,7 @@ impl DesktopBackend for FakeBackend {
                 focused: true,
                 bounds: [100, 100, 800, 600],
             }),
+            page_url: None,
             elements: vec![UiElementSummary {
                 element_ref: ElementRef::parse("@s8:e2").unwrap(),
                 role: "Document".into(),
@@ -88,9 +96,16 @@ impl DesktopBackend for FakeBackend {
                 value_preview: Some(String::new()),
                 editable: true,
                 focused: true,
+                enabled: None,
+                selected: None,
+                checked: None,
+                expanded: None,
+                aria_role: None,
                 bounds: [110, 150, 780, 540],
             }],
             image: None,
+            copied_to_clipboard: false,
+            skill_hints: Vec::new(),
             truncated: false,
             code: None,
             message: None,
@@ -163,6 +178,18 @@ impl DesktopBackend for FakeBackend {
 
     fn set_glow_state(&self, state: GlowVisualState) {
         self.glow_history.lock().unwrap().push(state);
+    }
+
+    fn update_visual_banner(&self, update: VisualBannerUpdate) {
+        self.banner_history.lock().unwrap().push(update);
+    }
+
+    fn mark_visual_release(&self, epoch: u64) {
+        self.visual_releases.lock().unwrap().push(epoch);
+    }
+
+    fn set_remote_control_hold(&self, active: bool, _reason: Option<&str>) {
+        self.remote_holds.lock().unwrap().push(active);
     }
 }
 
@@ -560,16 +587,10 @@ fn failed_initial_observe_releases_lock_and_hides_glow_without_ghost_busy() {
     // Simulate initial observe failing (e.g., foreground window hard-forbidden)
     backend.set_next_observe(ObserveResult {
         ok: false,
-        snapshot_id: None,
-        control_epoch: None,
-        window: None,
-        elements: Vec::new(),
-        image: None,
-        truncated: false,
         code: Some(ErrorCode::HardForbidden),
         message: Some("foreground is hard forbidden".into()),
         next: Some(NextHint::HandoffToUser),
-        owner: None,
+        ..Default::default()
     });
     let fail_res = dispatcher.handle_request_on_connection(
         make_req(1, "desktop_observe", json!({"view": "tree"}), Some(caller_a)),
@@ -757,14 +778,7 @@ fn signal_takeover_if_current_guards_new_owner_and_unknown_in_flight_merges_pend
                 ok: true,
                 snapshot_id: Some("s9".into()),
                 control_epoch: Some(control_epoch),
-                window: None,
-                elements: Vec::new(),
-                image: None,
-                truncated: false,
-                code: None,
-                message: None,
-                next: None,
-                owner: None,
+                ..Default::default()
             }
         }
         fn check_hard_forbidden(&self, _target: &OperationTarget) -> Option<String> { None }
@@ -833,4 +847,929 @@ fn signal_takeover_if_current_guards_new_owner_and_unknown_in_flight_merges_pend
 
     let _ = std::fs::remove_file(&ledger_path);
     let _ = std::fs::remove_file(&ledger2);
+}
+
+#[test]
+fn desktop_skill_proactive_recall_dedup_counter_example_and_crud_never_claims_desktop() {
+    let ledger_path = test_ledger("skill_proactive");
+    let skill_path = std::env::temp_dir()
+        .join("aerodesk_tests")
+        .join(format!("skills_{}.json", uuid::Uuid::new_v4()));
+    let backend = Arc::new(FakeBackend::new());
+    let mutex = Arc::new(LocalTestMutexProvider::new());
+    let dispatcher = DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        mutex.clone(),
+        OperationLedger::load_or_new(&ledger_path),
+        backend.clone(),
+    )
+    .with_skill_store(SkillStore::open(&skill_path).unwrap());
+
+    assert!(dispatcher.capabilities().iter().any(|c| c == "desktop_skill"));
+    let caller = CallerCard::new("antigravity", "conv-skill", Some("AGY".into()), true);
+    let disc = DisconnectSignal::new();
+
+    // 1. desktop_skill(list/get/save/mark/rollback) works without acquiring desktop lock or lighting glow
+    let list_res: SkillResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(1, "desktop_skill", json!({"action": "list", "app": "chrome.exe"}), Some(caller.clone())),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(list_res.ok);
+    assert!(list_res.hints.iter().any(|h| h.skill_id == "web.model_speed_selector"));
+    assert!(!mutex.is_held(), "desktop_skill must never claim desktop mutex");
+    assert!(backend.glow_history.lock().unwrap().is_empty());
+
+    // Save a custom skill for notepad.exe and verify proactive recall + same-window dedup
+    let custom = DesktopSkill {
+        skill_id: "notepad.test_tip".into(),
+        version: 1,
+        status: SkillStatus::Active,
+        title: "记事本快速核验".into(),
+        match_apps: vec!["notepad.exe".into()],
+        match_title_keywords: vec!["记事本".into()],
+        applicable_scope: "记事本草稿核验".into(),
+        counter_examples: vec!["只读归档".into()],
+        required_scope: SkillScopeTag::ReadOnly,
+        requests_permission_expansion: false,
+        summary_hint: "输入前核对光标在正文区。".into(),
+        steps: vec!["检查编辑框聚焦".into()],
+        checkpoints: vec!["正文区已聚焦".into()],
+        failure_fallback: "未聚焦则先点击正文区".into(),
+        winter_binding: None,
+        source_event_id: None,
+        stats: SkillStats::default(),
+    };
+    let save_res: SkillResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    2,
+                    "desktop_skill",
+                    json!({"action": "save", "skill": custom}),
+                    Some(caller.clone()),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(save_res.ok);
+    assert!(!mutex.is_held());
+
+    // First observe on matching notepad window proactively injects the hint
+    let obs1: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request(make_req(3, "desktop_observe", json!({"view": "tree"}), Some(caller.clone())), &disc)
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(obs1.ok);
+    assert_eq!(obs1.skill_hints.len(), 1);
+    assert_eq!(obs1.skill_hints[0].skill_id, "notepad.test_tip");
+    assert_eq!(obs1.skill_hints[0].checkpoint.as_deref(), Some("正文区已聚焦"));
+
+    // Second observe on the exact same unchanged window within same epoch deduplicates (0 repeat hints)
+    let obs2: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request(make_req(4, "desktop_observe", json!({"view": "tree"}), Some(caller.clone())), &disc)
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(obs2.ok);
+    assert!(obs2.skill_hints.is_empty(), "same window in same epoch must dedup skill_hints");
+
+    // Visual banner received trusted preauthorized=false (never auto-true from AuthorizationScope::default)
+    let banners = backend.banner_history.lock().unwrap().clone();
+    assert!(!banners.is_empty());
+    assert!(banners.iter().all(|b| !b.preauthorized));
+
+    // Normal release triggers mark_visual_release exactly once
+    let _ = dispatcher.handle_request(
+        make_req(5, "desktop_control", json!({"action": "release"}), Some(caller.clone())),
+        &disc,
+    );
+    assert_eq!(backend.visual_releases.lock().unwrap().len(), 1);
+
+    // ReadOnly scope blocks saving/marking skills
+    let ro_save: SkillResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    6,
+                    "desktop_skill",
+                    json!({"action": "mark", "skill_id": "notepad.test_tip", "success": false, "scope": {"mode": "read_only"}}),
+                    Some(caller),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!ro_save.ok);
+    assert_eq!(ro_save.code, Some(ErrorCode::ScopeDenied));
+
+    let _ = std::fs::remove_file(&ledger_path);
+    let _ = std::fs::remove_file(&skill_path);
+}
+
+#[test]
+fn remote_control_hold_preempts_ai_blocks_new_claims_and_never_auto_resumes() {
+    let ledger_path = test_ledger("remote_priority");
+    let backend = Arc::new(FakeBackend::new());
+    let mutex = Arc::new(LocalTestMutexProvider::new());
+    let dispatcher = DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        mutex.clone(),
+        OperationLedger::load_or_new(&ledger_path),
+        backend.clone(),
+    );
+    let caller = CallerCard::new("antigravity", "conv-r", Some("AGY".into()), true);
+    let disc = DisconnectSignal::new();
+
+    // Active AI session
+    let obs = dispatcher.handle_request(
+        make_req(1, "desktop_observe", json!({"view": "tree"}), Some(caller.clone())),
+        &disc,
+    );
+    assert_eq!(obs.result.unwrap()["ok"], true);
+    assert!(mutex.is_held());
+
+    // Business channel MUST NOT invoke remote_hold
+    let bad_channel = dispatcher.handle_request(
+        make_req(2, "desktop_control", json!({"action": "remote_hold"}), Some(caller.clone())),
+        &disc,
+    );
+    assert_eq!(bad_channel.error.unwrap().code, ErrorCode::ProtocolError);
+
+    // Control channel engages remote_hold even without caller -> immediately preempts AI, releases mutex, notifies backend
+    let hold_resp = dispatcher.handle_request(
+        IpcRequest {
+            id: 3,
+            method: "desktop_control".into(),
+            params: json!({"action": "remote_hold", "reason": "猫猫连线远控热键接管"}),
+            caller: None,
+            channel: IpcChannelKind::Control,
+        },
+        &disc,
+    );
+    let hold_res: ControlResult = serde_json::from_value(hold_resp.result.unwrap()).unwrap();
+    assert!(hold_res.ok);
+    assert_eq!(hold_res.state, "user_takeover");
+    assert!(!mutex.is_held(), "remote_hold must release OS mutex immediately");
+    assert_eq!(backend.remote_holds.lock().unwrap().last().copied(), Some(true));
+    assert!(backend.visual_releases.lock().unwrap().is_empty(), "remote preemption is NOT a normal completion");
+
+    // New AI attempts during remote hold are rejected with UserControl
+    let blocked: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request(make_req(4, "desktop_observe", json!({"view": "tree"}), Some(caller.clone())), &disc)
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!blocked.ok);
+    assert_eq!(blocked.code, Some(ErrorCode::UserControl));
+
+    // Release remote hold -> returns to idle, never auto-resumes prior AI session
+    let rel_resp = dispatcher.handle_request(
+        IpcRequest {
+            id: 5,
+            method: "desktop_control".into(),
+            params: json!({"action": "remote_release"}),
+            caller: None,
+            channel: IpcChannelKind::Control,
+        },
+        &disc,
+    );
+    let rel_res: ControlResult = serde_json::from_value(rel_resp.result.unwrap()).unwrap();
+    assert!(rel_res.ok);
+    assert_eq!(rel_res.state, "idle");
+    assert_eq!(backend.remote_holds.lock().unwrap().last().copied(), Some(false));
+    assert!(!mutex.is_held());
+
+    // Old snapshot @s8:e2 is invalidated and cannot sneak back in
+    let stale_act: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    6,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-after-remote",
+                        "steps": [{"action": "type_text", "target": {"ref": "@s8:e2"}, "text": "x"}]
+                    }),
+                    Some(caller),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stale_act.code, Some(ErrorCode::StaleRef));
+
+    let _ = std::fs::remove_file(&ledger_path);
+}
+
+#[test]
+fn copy_to_clipboard_enforces_scope_and_image_mode_and_unknown_in_flight_pauses_session() {
+    let ledger_path = test_ledger("clip_and_unknown");
+    let backend = Arc::new(FakeBackend::new());
+    let mutex = Arc::new(LocalTestMutexProvider::new());
+    let dispatcher = DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        mutex.clone(),
+        OperationLedger::load_or_new(&ledger_path),
+        backend.clone(),
+    );
+    let caller = CallerCard::new("antigravity", "conv-cu", Some("AGY".into()), true);
+    let disc = DisconnectSignal::new();
+
+    // 1. ReadOnly scope cannot copy_to_clipboard on observe or zoom (0 desktop lock claimed)
+    let ro_obs: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    1,
+                    "desktop_observe",
+                    json!({"view": "image", "copy_to_clipboard": true, "scope": {"mode": "read_only"}}),
+                    Some(caller.clone()),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ro_obs.code, Some(ErrorCode::ScopeDenied));
+    assert!(!mutex.is_held());
+
+    let ro_zoom: ZoomResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    2,
+                    "desktop_zoom",
+                    json!({"snapshot_id": "s8", "region": [0, 0, 100, 100], "copy_to_clipboard": true, "scope": {"mode": "read_only"}}),
+                    Some(caller.clone()),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ro_zoom.code, Some(ErrorCode::ScopeDenied));
+    assert!(!mutex.is_held());
+
+    // 2. observe(copy_to_clipboard=true) without view=image or region is rejected as InvalidParams
+    let bad_view: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    3,
+                    "desktop_observe",
+                    json!({"view": "tree", "copy_to_clipboard": true}),
+                    Some(caller.clone()),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bad_view.code, Some(ErrorCode::InvalidParams));
+    assert!(!mutex.is_held());
+
+    // 3. UnknownInFlight pauses session so subsequent desktop_windows does NOT silently re-light glow
+    let _ = dispatcher.handle_request(
+        make_req(4, "desktop_observe", json!({"view": "tree"}), Some(caller.clone())),
+        &disc,
+    );
+    backend.set_next_outcome(TypeTextExecutionOutcome::UnknownInFlight {
+        reason: "lost response".into(),
+    });
+    let unk: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    5,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-unk-pause",
+                        "steps": [{"action": "type_text", "target": {"ref": "@s8:e2"}, "text": "hi"}]
+                    }),
+                    Some(caller.clone()),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(unk.phase, ActionPhase::Unknown);
+    assert_eq!(backend.glow_history.lock().unwrap().last().copied(), Some(GlowVisualState::Hidden));
+    let glows_before = backend.glow_history.lock().unwrap().len();
+
+    let next_win: WindowsResult = serde_json::from_value(
+        dispatcher
+            .handle_request(make_req(6, "desktop_windows", json!({}), Some(caller)), &disc)
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!next_win.ok);
+    assert_eq!(next_win.code, Some(ErrorCode::UserControl));
+    assert_eq!(
+        backend.glow_history.lock().unwrap().len(),
+        glows_before,
+        "UnknownInFlight paused session must NEVER silently re-light glow on next list_windows"
+    );
+
+    let _ = std::fs::remove_file(&ledger_path);
+}
+
+#[test]
+fn read_endpoints_discard_payload_on_midflight_remote_preemption_while_preserving_clipboard_fact() {
+    use std::sync::Barrier;
+
+    struct BarrierReadBackend {
+        enter_barrier: Arc<Barrier>,
+        exit_barrier: Arc<Barrier>,
+        arm_barrier: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl DesktopBackend for BarrierReadBackend {
+        fn ocr_available(&self) -> bool {
+            false
+        }
+        fn list_windows(&self, _req: &WindowsRequest, control_epoch: u64) -> WindowsResult {
+            if self.arm_barrier.load(Ordering::SeqCst) {
+                self.enter_barrier.wait();
+                self.exit_barrier.wait();
+            }
+            WindowsResult {
+                ok: true,
+                windows: vec![WindowSummary {
+                    window_id: "w_secret".into(),
+                    hwnd: 1,
+                    pid: 2,
+                    app: "notepad.exe".into(),
+                    title: "敏感标题".into(),
+                    focused: true,
+                    bounds: [0, 0, 400, 300],
+                }],
+                tray_items: Vec::new(),
+                skill_hints: Vec::new(),
+                control_epoch: Some(control_epoch),
+                code: None,
+                message: None,
+                next: None,
+                owner: None,
+            }
+        }
+        fn observe(&self, req: &ObserveRequest, control_epoch: u64) -> ObserveResult {
+            if self.arm_barrier.load(Ordering::SeqCst) {
+                self.enter_barrier.wait();
+                self.exit_barrier.wait();
+            }
+            ObserveResult {
+                ok: true,
+                snapshot_id: Some("s_bar".into()),
+                control_epoch: Some(control_epoch),
+                window: Some(WindowSummary {
+                    window_id: "w_secret".into(),
+                    hwnd: 1,
+                    pid: 2,
+                    app: "notepad.exe".into(),
+                    title: "敏感标题".into(),
+                    focused: true,
+                    bounds: [0, 0, 400, 300],
+                }),
+                page_url: Some("https://example.invalid/private".into()),
+                elements: vec![UiElementSummary {
+                    element_ref: ElementRef::parse("@s_bar:e1").unwrap(),
+                    role: "Edit".into(),
+                    name: "敏感框".into(),
+                    value_preview: Some("secret".into()),
+                    editable: true,
+                    focused: true,
+                    enabled: None,
+                    selected: None,
+                    checked: None,
+                    expanded: None,
+                    aria_role: None,
+                    bounds: [0, 0, 100, 30],
+                }],
+                image: Some(aerodesk_protocol::ImagePayload {
+                    image_id: "img_bar".into(),
+                    mime_type: "image/png".into(),
+                    width: 100,
+                    height: 100,
+                    virtual_origin: [0, 0],
+                    scale: [1.0, 1.0],
+                    data_base64: "AAAA".into(),
+                }),
+                copied_to_clipboard: req.copy_to_clipboard,
+                skill_hints: Vec::new(),
+                truncated: false,
+                code: None,
+                message: None,
+                next: None,
+                owner: None,
+            }
+        }
+        fn zoom(&self, req: &ZoomRequest, control_epoch: u64) -> ZoomResult {
+            if self.arm_barrier.load(Ordering::SeqCst) {
+                self.enter_barrier.wait();
+                self.exit_barrier.wait();
+            }
+            ZoomResult {
+                ok: true,
+                snapshot_id: Some(req.snapshot_id.clone()),
+                control_epoch: Some(control_epoch),
+                image: Some(aerodesk_protocol::ImagePayload {
+                    image_id: "crop_bar".into(),
+                    mime_type: "image/png".into(),
+                    width: 50,
+                    height: 50,
+                    virtual_origin: [0, 0],
+                    scale: [1.0, 1.0],
+                    data_base64: "BBBB".into(),
+                }),
+                ocr_text: None,
+                copied_to_clipboard: req.copy_to_clipboard,
+                code: None,
+                message: None,
+                next: None,
+                owner: None,
+            }
+        }
+        fn check_hard_forbidden(&self, _target: &OperationTarget) -> Option<String> {
+            None
+        }
+        fn execute_type_text(
+            &self,
+            _: &ElementRef,
+            _: &str,
+            _: Option<&aerodesk_protocol::BeforeCondition>,
+            _: Option<&aerodesk_protocol::ExpectCondition>,
+            _: u64,
+            _: &DisconnectSignal,
+        ) -> TypeTextExecutionOutcome {
+            TypeTextExecutionOutcome::Confirmed { matched_text_len: 0 }
+        }
+        fn emergency_stop_and_release_keys(&self, _new_epoch: u64) {}
+        fn set_glow_state(&self, _state: GlowVisualState) {}
+    }
+
+    let ledger_path = test_ledger("barrier_reads");
+    let enter = Arc::new(Barrier::new(2));
+    let exit = Arc::new(Barrier::new(2));
+    let arm = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let backend = Arc::new(BarrierReadBackend {
+        enter_barrier: Arc::clone(&enter),
+        exit_barrier: Arc::clone(&exit),
+        arm_barrier: Arc::clone(&arm),
+    });
+    let dispatcher = Arc::new(DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        Arc::new(LocalTestMutexProvider::new()),
+        OperationLedger::load_or_new(&ledger_path),
+        backend,
+    ));
+    let caller = CallerCard::new("antigravity", "conv-bar", Some("AGY".into()), true);
+    let disc = DisconnectSignal::new();
+
+    // 1. Mid-flight remote_hold during desktop_observe(copy_to_clipboard=true) discards image/window/elements
+    //    AND truthfully preserves `copied_to_clipboard: true`.
+    let d1 = Arc::clone(&dispatcher);
+    let e1 = Arc::clone(&enter);
+    let x1 = Arc::clone(&exit);
+    let preempt_obs = thread::spawn(move || {
+        e1.wait();
+        let _ = d1.handle_request(
+            IpcRequest {
+                id: 901,
+                method: "desktop_control".into(),
+                params: json!({"action": "remote_hold", "reason": "远控介入"}),
+                caller: None,
+                channel: IpcChannelKind::Control,
+            },
+            &DisconnectSignal::new(),
+        );
+        x1.wait();
+    });
+    let obs_resp = dispatcher.handle_request(
+        make_req(
+            1,
+            "desktop_observe",
+            json!({"view": "image", "copy_to_clipboard": true}),
+            Some(caller.clone()),
+        ),
+        &disc,
+    );
+    preempt_obs.join().unwrap();
+    let obs: ObserveResult = serde_json::from_value(obs_resp.result.unwrap()).unwrap();
+    assert!(!obs.ok);
+    assert_eq!(obs.code, Some(ErrorCode::UserControl));
+    assert!(obs.window.is_none());
+    assert!(obs.elements.is_empty());
+    assert!(obs.image.is_none());
+    assert!(obs.page_url.is_none());
+    assert!(obs.copied_to_clipboard, "must truthfully retain clipboard mutation fact");
+
+    // Release remote hold before testing windows & zoom
+    let _ = dispatcher.handle_request(
+        IpcRequest {
+            id: 902,
+            method: "desktop_control".into(),
+            params: json!({"action": "remote_release"}),
+            caller: None,
+            channel: IpcChannelKind::Control,
+        },
+        &disc,
+    );
+
+    // 2. Mid-flight remote_hold during desktop_windows discards window list cleanly
+    let d2 = Arc::clone(&dispatcher);
+    let e2 = Arc::clone(&enter);
+    let x2 = Arc::clone(&exit);
+    let preempt_win = thread::spawn(move || {
+        e2.wait();
+        let _ = d2.handle_request(
+            IpcRequest {
+                id: 903,
+                method: "desktop_control".into(),
+                params: json!({"action": "remote_hold"}),
+                caller: None,
+                channel: IpcChannelKind::Control,
+            },
+            &DisconnectSignal::new(),
+        );
+        x2.wait();
+    });
+    let win_resp = dispatcher.handle_request(
+        make_req(2, "desktop_windows", json!({}), Some(caller.clone())),
+        &disc,
+    );
+    preempt_win.join().unwrap();
+    let win: WindowsResult = serde_json::from_value(win_resp.result.unwrap()).unwrap();
+    assert!(!win.ok);
+    assert_eq!(win.code, Some(ErrorCode::UserControl));
+    assert!(win.windows.is_empty());
+    assert!(win.tray_items.is_empty());
+
+    let _ = dispatcher.handle_request(
+        IpcRequest {
+            id: 904,
+            method: "desktop_control".into(),
+            params: json!({"action": "remote_release"}),
+            caller: None,
+            channel: IpcChannelKind::Control,
+        },
+        &disc,
+    );
+
+    // 3. Establish valid snapshot (barrier disarmed), then preempt mid-zoom
+    arm.store(false, Ordering::SeqCst);
+    let ok_obs = dispatcher.handle_request(
+        make_req(3, "desktop_observe", json!({"view": "image"}), Some(caller.clone())),
+        &disc,
+    );
+    assert_eq!(ok_obs.result.unwrap()["ok"], true);
+
+    arm.store(true, Ordering::SeqCst);
+    let d3 = Arc::clone(&dispatcher);
+    let e3 = Arc::clone(&enter);
+    let x3 = Arc::clone(&exit);
+    let preempt_zoom = thread::spawn(move || {
+        e3.wait();
+        let _ = d3.handle_request(
+            IpcRequest {
+                id: 905,
+                method: "desktop_control".into(),
+                params: json!({"action": "remote_hold"}),
+                caller: None,
+                channel: IpcChannelKind::Control,
+            },
+            &DisconnectSignal::new(),
+        );
+        x3.wait();
+    });
+    let zoom_resp = dispatcher.handle_request(
+        make_req(
+            4,
+            "desktop_zoom",
+            json!({"snapshot_id": "s_bar", "region": [0, 0, 50, 50], "copy_to_clipboard": true}),
+            Some(caller),
+        ),
+        &disc,
+    );
+    preempt_zoom.join().unwrap();
+    let zoom: ZoomResult = serde_json::from_value(zoom_resp.result.unwrap()).unwrap();
+    assert!(!zoom.ok);
+    assert_eq!(zoom.code, Some(ErrorCode::UserControl));
+    assert!(zoom.image.is_none());
+    assert!(zoom.copied_to_clipboard);
+
+    let _ = std::fs::remove_file(&ledger_path);
+}
+
+#[test]
+fn idle_act_batch_never_claims_lock_and_browser_observe_populates_page_url() {
+    let ledger_path = test_ledger("idle_batch_and_page_url");
+    let backend = Arc::new(FakeBackend::new());
+    let mutex = Arc::new(LocalTestMutexProvider::new());
+    let dispatcher = DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        mutex.clone(),
+        OperationLedger::load_or_new(&ledger_path),
+        backend.clone(),
+    );
+    let caller = CallerCard::new("antigravity", "conv-url", Some("AGY".into()), true);
+    let disc = DisconnectSignal::new();
+
+    // 1. Blind act_batch from Idle MUST return StaleRef WITHOUT claiming OS mutex!
+    let blind: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    1,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-idle-blind",
+                        "steps": [{"action": "type_text", "target": {"ref": "@s8:e2"}, "text": "x"}]
+                    }),
+                    Some(caller.clone()),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!blind.ok);
+    assert_eq!(blind.code, Some(ErrorCode::StaleRef));
+    assert!(!mutex.is_held(), "idle blind act_batch must NEVER lock global mutex");
+
+    // 2. Observing Chrome with an address bar Edit populates ObserveResult.page_url automatically
+    backend.set_next_observe(ObserveResult {
+        ok: true,
+        snapshot_id: Some("s_chrome".into()),
+        control_epoch: Some(2),
+        window: Some(WindowSummary {
+            window_id: "w_chrome".into(),
+            hwnd: 888,
+            pid: 9001,
+            app: "chrome.exe".into(),
+            title: "Example - Google Chrome".into(),
+            focused: true,
+            bounds: [0, 0, 1280, 800],
+        }),
+        page_url: None,
+        elements: vec![UiElementSummary {
+            element_ref: ElementRef::parse("@s_chrome:e1").unwrap(),
+            role: "Edit".into(),
+            name: "地址和搜索栏".into(),
+            value_preview: Some("https://x.com/example".into()),
+            editable: true,
+            focused: false,
+            enabled: None,
+            selected: None,
+            checked: None,
+            expanded: None,
+            aria_role: None,
+            bounds: [160, 52, 720, 32],
+        }],
+        ..Default::default()
+    });
+    let obs: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request(make_req(2, "desktop_observe", json!({"view": "tree"}), Some(caller)), &disc)
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(obs.ok);
+    assert_eq!(obs.page_url.as_deref(), Some("https://x.com/example"));
+
+    let _ = std::fs::remove_file(&ledger_path);
+}
+
+#[test]
+fn browser_page_url_rejects_non_address_edits_accounts_and_excludes_lookalike_chatgpt_pages() {
+    let ledger_path = test_ledger("page_url_strict_and_domain_filter");
+    let backend = Arc::new(FakeBackend::new());
+    let mutex = Arc::new(LocalTestMutexProvider::new());
+    let dispatcher = DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        mutex,
+        OperationLedger::load_or_new(&ledger_path),
+        backend.clone(),
+    );
+    let caller = CallerCard::new("antigravity", "conv-url-strict", Some("AGY".into()), true);
+    let disc = DisconnectSignal::new();
+
+    // 1. Page-top non-address Edits (email, searchbox, dotted draft) MUST NOT be reported as page_url
+    backend.set_next_observe(ObserveResult {
+        ok: true,
+        snapshot_id: Some("s_non_addr".into()),
+        control_epoch: Some(1),
+        window: Some(WindowSummary {
+            window_id: "w_chrome_1".into(),
+            hwnd: 901,
+            pid: 9001,
+            app: "chrome.exe".into(),
+            title: "Settings - Google Chrome".into(),
+            focused: true,
+            bounds: [0, 0, 1280, 800],
+        }),
+        page_url: None,
+        elements: vec![
+            UiElementSummary {
+                element_ref: ElementRef::parse("@s_non_addr:e1").unwrap(),
+                role: "Edit".into(),
+                name: "邮箱".into(),
+                value_preview: Some("alice@example.com".into()),
+                editable: true,
+                focused: false,
+                enabled: None,
+                selected: None,
+                checked: None,
+                expanded: None,
+                aria_role: None,
+                bounds: [100, 80, 300, 32],
+            },
+            UiElementSummary {
+                element_ref: ElementRef::parse("@s_non_addr:e2").unwrap(),
+                role: "Edit".into(),
+                name: "Search".into(),
+                value_preview: Some("https://spoofed.example/".into()),
+                editable: true,
+                focused: false,
+                enabled: None,
+                selected: None,
+                checked: None,
+                expanded: None,
+                aria_role: Some("searchbox".into()),
+                bounds: [120, 110, 300, 32],
+            },
+            UiElementSummary {
+                element_ref: ElementRef::parse("@s_non_addr:e3").unwrap(),
+                role: "Edit".into(),
+                name: "地址和搜索栏".into(),
+                value_preview: Some("alice@openai.com".into()),
+                editable: true,
+                focused: false,
+                enabled: None,
+                selected: None,
+                checked: None,
+                expanded: None,
+                aria_role: None,
+                bounds: [160, 52, 720, 32],
+            },
+            UiElementSummary {
+                element_ref: ElementRef::parse("@s_non_addr:e4").unwrap(),
+                role: "Edit".into(),
+                name: "Address and search bar".into(),
+                value_preview: Some("v6.2".into()),
+                editable: true,
+                focused: false,
+                enabled: None,
+                selected: None,
+                checked: None,
+                expanded: None,
+                aria_role: None,
+                bounds: [160, 52, 720, 32],
+            },
+        ],
+        ..Default::default()
+    });
+    let obs1: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(1, "desktop_observe", json!({"view": "tree"}), Some(caller.clone())),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(obs1.ok);
+    assert!(obs1.page_url.is_none(), "non-address edits and accounts must not become page_url: {:?}", obs1.page_url);
+
+    // 2. Lookalike title "ChatGPT Notes" hosted on github.com MUST NOT surface ChatGPT skill hint
+    backend.set_next_observe(ObserveResult {
+        ok: true,
+        snapshot_id: Some("s_lookalike".into()),
+        control_epoch: Some(1),
+        window: Some(WindowSummary {
+            window_id: "w_chrome_1".into(),
+            hwnd: 901,
+            pid: 9001,
+            app: "chrome.exe".into(),
+            title: "ChatGPT 笔记 - Google Chrome".into(),
+            focused: true,
+            bounds: [0, 0, 1280, 800],
+        }),
+        page_url: None,
+        elements: vec![UiElementSummary {
+            element_ref: ElementRef::parse("@s_lookalike:e1").unwrap(),
+            role: "Edit".into(),
+            name: "地址和搜索栏".into(),
+            value_preview: Some("github.com/demo/chatgpt-notes".into()),
+            editable: true,
+            focused: false,
+            enabled: None,
+            selected: None,
+            checked: None,
+            expanded: None,
+            aria_role: None,
+            bounds: [160, 52, 720, 32],
+        }],
+        ..Default::default()
+    });
+    let obs2: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(2, "desktop_observe", json!({"view": "tree"}), Some(caller.clone())),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(obs2.ok);
+    assert_eq!(obs2.page_url.as_deref(), Some("https://github.com/demo/chatgpt-notes"));
+    assert!(
+        !obs2.skill_hints.iter().any(|h| h.skill_id == "web.model_speed_selector"),
+        "lookalike ChatGPT title on github.com must NOT trigger ChatGPT skill hint"
+    );
+
+    // 3. Genuine chatgpt.com URL surfaces web.model_speed_selector cleanly
+    backend.set_next_observe(ObserveResult {
+        ok: true,
+        snapshot_id: Some("s_real_gpt".into()),
+        control_epoch: Some(1),
+        window: Some(WindowSummary {
+            window_id: "w_chrome_1".into(),
+            hwnd: 901,
+            pid: 9001,
+            app: "chrome.exe".into(),
+            title: "ChatGPT - Google Chrome".into(),
+            focused: true,
+            bounds: [0, 0, 1280, 800],
+        }),
+        page_url: None,
+        elements: vec![UiElementSummary {
+            element_ref: ElementRef::parse("@s_real_gpt:e1").unwrap(),
+            role: "Edit".into(),
+            name: "Address and search bar".into(),
+            value_preview: Some("https://chatgpt.com/c/demo".into()),
+            editable: true,
+            focused: false,
+            enabled: None,
+            selected: None,
+            checked: None,
+            expanded: None,
+            aria_role: None,
+            bounds: [160, 52, 720, 32],
+        }],
+        ..Default::default()
+    });
+    let obs3: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(3, "desktop_observe", json!({"view": "tree"}), Some(caller)),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(obs3.ok);
+    assert_eq!(obs3.page_url.as_deref(), Some("https://chatgpt.com/c/demo"));
+    assert!(
+        obs3.skill_hints.iter().any(|h| h.skill_id == "web.model_speed_selector"),
+        "genuine chatgpt.com page MUST surface web.model_speed_selector"
+    );
+
+    let _ = std::fs::remove_file(&ledger_path);
 }

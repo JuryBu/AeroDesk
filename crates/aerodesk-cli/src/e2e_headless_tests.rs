@@ -189,6 +189,9 @@ impl DesktopBackend for SimNotepadBackend {
         let val = self.buffer.lock().unwrap().clone();
         ObserveResult {
             ok: true,
+            page_url: None,
+            copied_to_clipboard: false,
+            skill_hints: Vec::new(),
             snapshot_id: Some("s8".into()),
             control_epoch: Some(control_epoch),
             window: Some(WindowSummary {
@@ -203,6 +206,11 @@ impl DesktopBackend for SimNotepadBackend {
             elements: vec![UiElementSummary {
                 element_ref: ElementRef::parse("@s8:e2").unwrap(),
                 role: "Document".into(),
+                enabled: None,
+                selected: None,
+                checked: None,
+                expanded: None,
+                aria_role: None,
                 name: "文本编辑器".into(),
                 value_preview: Some(val),
                 editable: true,
@@ -401,7 +409,6 @@ fn full_stack_scenarios_1_2_3a_4_and_shutdown_honesty() {
         factory.clone(),
     );
 
-    // 0. MCP initialize & tools/list check (exactly 4 tools, server name aero-desk)
     let init = call_mcp(
         &mut mcp_a,
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#,
@@ -411,7 +418,23 @@ fn full_stack_scenarios_1_2_3a_4_and_shutdown_honesty() {
         &mut mcp_a,
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
     );
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 4);
+    let mut names: Vec<_> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "desktop_act_batch",
+            "desktop_control",
+            "desktop_observe",
+            "desktop_skill",
+            "desktop_status"
+        ]
+    );
 
     // 1. Observe + write "春天来了" while simulating receipt drop (Scenario 1 + 3A combined!)
     let obs = call_mcp(

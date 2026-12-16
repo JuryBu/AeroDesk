@@ -1,5 +1,7 @@
 use super::*;
 
+mod structure;
+
 const PATCH_RADIUS: i32 = 24;
 
 pub(super) struct Baseline {
@@ -26,8 +28,15 @@ impl Capture {
             self.compare_desktop(&baseline)
                 .map_err(|error| error.to_string())
         });
+        self.finish_comparison(baseline, result)
+    }
+
+    fn finish_comparison(
+        &mut self,
+        baseline: Baseline,
+        result: Result<bool, String>,
+    ) -> Result<bool, String> {
         if baseline.stamp.elapsed() >= FRAME_LIFETIME {
-            self.reset();
             return Err("stale_ref:复核时原始画面已过期".into());
         }
         match result {
@@ -35,17 +44,14 @@ impl Capture {
                 self.baseline = Some(baseline);
                 Ok(true)
             }
-            result => {
-                self.reset();
-                result.map_err(|error| format!("stale_ref:无法复核原始画面：{error}"))
-            }
+            Ok(false) => Err("stale_ref:原图中要操作的位置已经改变".into()),
+            Err(error) => Err(format!("stale_ref:无法复核原始画面：{error}")),
         }
     }
 
     fn take_baseline(&mut self, snapshot: &str, points: &[[i32; 2]]) -> Result<Baseline, String> {
-        if let Some(baseline) = self.baseline.take() {
-            if baseline.snapshot == snapshot
-                && baseline.stamp.elapsed() < FRAME_LIFETIME
+        if let Some(baseline) = self.baseline.take_if(|saved| saved.snapshot == snapshot) {
+            if baseline.stamp.elapsed() < FRAME_LIFETIME
                 && baseline
                     .patches
                     .iter()
@@ -70,6 +76,7 @@ impl Capture {
                 frame
                     .outputs
                     .iter()
+                    .filter(|output| output.has_pixels)
                     .find_map(|output| {
                         Patch::from_original(frame.bounds, &frame.pixels, output.key, *point)
                     })
@@ -120,14 +127,16 @@ impl OutputCapture {
                 }
             }
             Ok(true)
-        })?;
-        if let Some(unchanged) = update {
-            self.has_pixels = false;
-            Ok(unchanged)
-        } else {
-            Ok(true)
-        }
+        });
+        use_patch_update(&mut self.has_pixels, update)
     }
+}
+
+fn use_patch_update(has_pixels: &mut bool, update: GrabResult<Option<bool>>) -> GrabResult<bool> {
+    if !matches!(&update, Ok(None)) {
+        *has_pixels = false;
+    }
+    update.map(|matched| matched.unwrap_or(true))
 }
 
 impl Patch {
@@ -169,9 +178,13 @@ impl Patch {
 
     fn matches_tile<'row>(&self, tile: &Tile, rows: impl Fn(usize) -> &'row [u8]) -> bool {
         let mut current = vec![0; self.pixels.len()];
-        let stride = self.bounds.size()[0] as usize * PIXEL_BYTES;
-        tile.paint(&mut current, stride, rows);
-        current == self.pixels
+        let size = self.bounds.size().map(|extent| extent as usize);
+        let center = [
+            self.point[0].abs_diff(self.bounds.left) as usize,
+            self.point[1].abs_diff(self.bounds.top) as usize,
+        ];
+        tile.paint(&mut current, size[0] * PIXEL_BYTES, rows);
+        structure::matches(&self.pixels, &current, size, center)
     }
 }
 
@@ -179,17 +192,53 @@ impl Patch {
 mod tests {
     use super::*;
 
-    fn synthetic() -> (Rect, OutputKey, Vec<u8>) {
-        let rect = Rect::requested([-64, 79, 64, 3]).unwrap();
-        let key = OutputKey {
+    fn output(rect: Rect) -> OutputKey {
+        OutputKey {
             adapter: (0, 0),
             monitor: 1,
             name: [0; 32],
             rect,
             rotation: Rotation::Upright,
-        };
+        }
+    }
+
+    fn synthetic() -> (Rect, OutputKey, Vec<u8>) {
+        let rect = Rect::requested([-64, 79, 64, 3]).unwrap();
         let pixels = (0..192u8).flat_map(|index| [index, 22, 33, 255]).collect();
-        (rect, key, pixels)
+        (rect, output(rect), pixels)
+    }
+
+    fn textured_scene() -> (Rect, OutputKey, Vec<u8>) {
+        let rect = Rect::requested([-91, -43, 73, 69]).unwrap();
+        let [width, height] = rect.size();
+        let pixels = (0..height)
+            .flat_map(|row| {
+                (0..width).flat_map(move |col| {
+                    let shade = 40 + ((row * 17 + col * 11) % 110) as u8;
+                    [shade, shade + 9, shade + 16, 255]
+                })
+            })
+            .collect();
+        (rect, output(rect), pixels)
+    }
+
+    fn matches_scene(original: &Patch, frame: Rect, pixels: &[u8]) -> bool {
+        let live = Patch::from_original(frame, pixels, original.output, original.point).unwrap();
+        let tile = Tile::new(
+            original.bounds,
+            original.output.rect,
+            original.bounds,
+            original.output.rotation,
+        );
+        let stride = live.bounds.size()[0] as usize * PIXEL_BYTES;
+        original.matches_tile(&tile, |row| &live.pixels[row * stride..(row + 1) * stride])
+    }
+
+    fn paint(frame: Rect, pixels: &mut [u8], [col, row]: [i32; 2], bgr: [u8; 3]) {
+        let [width, _] = frame.size();
+        let index = ((row - frame.top) as usize * width as usize + (col - frame.left) as usize)
+            * PIXEL_BYTES;
+        pixels[index..index + 3].copy_from_slice(&bgr);
     }
 
     #[test]
@@ -198,17 +247,129 @@ mod tests {
         let point = [-25, 80];
         let original = Patch::from_original(bounds, &pixels, key, point).unwrap();
         assert_eq!(original.bounds, Rect::requested([-49, 79, 49, 3]).unwrap());
-        let tile = Tile::new(original.bounds, key.rect, original.bounds, key.rotation);
-        let matches = |pixels: &[u8]| {
-            let live = Patch::from_original(bounds, pixels, key, point).unwrap();
-            let stride = live.bounds.size()[0] as usize * PIXEL_BYTES;
-            original.matches_tile(&tile, |row| &live.pixels[row * stride..(row + 1) * stride])
-        };
         pixels[0] ^= 1;
-        assert!(matches(&pixels));
+        assert!(matches_scene(&original, bounds, &pixels));
         pixels[15 * PIXEL_BYTES] ^= 1;
-        assert!(!matches(&pixels));
+        assert!(!matches_scene(&original, bounds, &pixels));
         assert!(Patch::from_original(bounds, &pixels, key, [0, 80]).is_none());
+    }
+
+    #[test]
+    fn accepts_only_small_uniform_tint_and_sparse_outer_particles() {
+        let (bounds, key, pixels) = textured_scene();
+        let patch = Patch::from_original(bounds, &pixels, key, [-53, -8]).unwrap();
+        for brightness in [-8, 0, 12, 22] {
+            let mut live = pixels.clone();
+            for pixel in live.chunks_exact_mut(PIXEL_BYTES) {
+                for channel in &mut pixel[..3] {
+                    *channel = (i16::from(*channel) + brightness) as u8;
+                }
+            }
+            paint(bounds, &mut live, [-72, 7], [217, 77, 31]);
+            paint(bounds, &mut live, [-35, -27], [191, 162, 57]);
+            assert_eq!(matches_scene(&patch, bounds, &live), brightness <= 18);
+        }
+    }
+
+    #[test]
+    fn rejects_a_changed_core_stroke_a_popup_and_an_outer_repaint() {
+        let (bounds, key, pixels) = textured_scene();
+        let patch = Patch::from_original(bounds, &pixels, key, [-53, -8]).unwrap();
+        let mut changed_text = pixels.clone();
+        paint(bounds, &mut changed_text, [-52, -11], [236, 236, 236]);
+        assert!(!matches_scene(&patch, bounds, &changed_text));
+
+        for (columns, rows) in [(-58..-40, -14..-2), (-72..-66, -30..-21)] {
+            let mut live = pixels.clone();
+            for row in rows {
+                for col in columns.clone() {
+                    paint(bounds, &mut live, [col, row], [221, 200, 206]);
+                }
+            }
+            assert!(!matches_scene(&patch, bounds, &live));
+        }
+
+        let mut too_many_particles = pixels.clone();
+        for col in (-74..=-34).step_by(5) {
+            for row in [-30, 14] {
+                paint(bounds, &mut too_many_particles, [col, row], [225, 194, 68]);
+            }
+        }
+        assert!(!matches_scene(&patch, bounds, &too_many_particles));
+    }
+
+    #[test]
+    fn four_pixel_translation_cannot_be_treated_as_lighting_or_two_particles() {
+        let (bounds, key, pixels) = textured_scene();
+        for offsets in [[-1, 3], [-17, -13]] {
+            let mut original = pixels.clone();
+            let mut shifted = pixels.clone();
+            paint(
+                bounds,
+                &mut original,
+                [-53 + offsets[0], -8],
+                [223, 192, 41],
+            );
+            paint(bounds, &mut shifted, [-53 + offsets[1], -8], [223, 192, 41]);
+            let patch = Patch::from_original(bounds, &original, key, [-53, -8]).unwrap();
+            assert!(!matches_scene(&patch, bounds, &shifted));
+        }
+    }
+
+    #[test]
+    fn overlapping_patches_keep_each_target_core_protected() {
+        let (bounds, key, mut pixels) = textured_scene();
+        let first = Patch::from_original(bounds, &pixels, key, [-53, -8]).unwrap();
+        let second = Patch::from_original(bounds, &pixels, key, [-35, -8]).unwrap();
+        assert!(first.bounds.intersect(second.bounds).is_some());
+        paint(bounds, &mut pixels, second.point, [240, 210, 24]);
+        assert!(matches_scene(&first, bounds, &pixels));
+        assert!(!matches_scene(&second, bounds, &pixels));
+    }
+
+    #[test]
+    fn consuming_or_failing_to_sample_an_update_invalidates_the_full_canvas() {
+        let mut has_pixels = true;
+        assert!(use_patch_update(&mut has_pixels, Ok(None)).unwrap());
+        assert!(has_pixels);
+        assert!(use_patch_update(&mut has_pixels, Ok(Some(true))).unwrap());
+        assert!(use_patch_update(&mut has_pixels, Ok(None)).unwrap());
+        assert!(!has_pixels);
+
+        let mut has_pixels = true;
+        assert!(!use_patch_update(&mut has_pixels, Ok(Some(false))).unwrap());
+        assert!(!has_pixels);
+
+        let mut has_pixels = true;
+        assert!(use_patch_update(&mut has_pixels, Err(GrabError::Changed)).is_err());
+        assert!(!has_pixels);
+    }
+
+    #[test]
+    fn pixel_failure_releases_the_reference_without_dropping_the_canvas() {
+        let (bounds, key, pixels) = textured_scene();
+        let points = [[-53, -8]];
+        let mut capture = Capture::new();
+        let patch = Patch::from_original(bounds, &pixels, key, points[0]).unwrap();
+        capture.frame = Some(Frame {
+            bounds,
+            outputs: Vec::new(),
+            pixels,
+            encoded: None,
+        });
+        capture.baseline = Some(Baseline {
+            snapshot: "original".into(),
+            stamp: Instant::now(),
+            patches: vec![patch],
+        });
+        assert!(capture.take_baseline("unrelated", &points).is_err());
+        let baseline = capture.take_baseline("original", &points).unwrap();
+        assert!(capture
+            .finish_comparison(baseline, Ok(false))
+            .unwrap_err()
+            .starts_with("stale_ref:"));
+        assert!(capture.take_baseline("original", &points).is_err());
+        assert!(capture.frame.is_some());
     }
 
     #[test]

@@ -99,6 +99,22 @@ pub trait PipeClientFactory: Send + Sync {
     fn connect_control(&self, timeout: Duration) -> Result<Box<dyn PipeConnection>, PipeError>;
 }
 
+/// Dynamic visual banner metadata pushed to the Windows overlay/capsule host without blocking state locks.
+#[derive(Debug, Clone)]
+pub struct VisualBannerUpdate {
+    pub epoch: u64,
+    pub caller_label: String,
+    pub task_summary: String,
+    pub step_note: Option<String>,
+    /// Derived strictly by trusted host/daemon config (never trusted from model arguments).
+    pub preauthorized: bool,
+    /// Optional per-session preference for pre-start approval prompt (`None` = daemon default).
+    pub require_approval: Option<bool>,
+    /// Optional per-session preference for expanded active info panel (`None` = daemon default).
+    pub expanded_panel: Option<bool>,
+    pub disconnect: DisconnectSignal,
+}
+
 /// Visual state pushed to the lightweight Phase 1A edge-glow overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlowVisualState {
@@ -410,6 +426,7 @@ pub trait DesktopBackend: Send + Sync {
             ok: false,
             windows: Vec::new(),
             tray_items: Vec::new(),
+            skill_hints: Vec::new(),
             control_epoch: Some(control_epoch),
             code: Some(ErrorCode::ProtocolError),
             message: Some("desktop_windows is not implemented by this backend.".into()),
@@ -427,6 +444,7 @@ pub trait DesktopBackend: Send + Sync {
             control_epoch: Some(control_epoch),
             image: None,
             ocr_text: None,
+            copied_to_clipboard: false,
             code: Some(ErrorCode::ProtocolError),
             message: Some("desktop_zoom is not implemented by this backend.".into()),
             next: Some(NextHint::FixRequest),
@@ -448,6 +466,7 @@ pub trait DesktopBackend: Send + Sync {
             effect: ActionEffect::None,
             window: None,
             reused: false,
+            skill_hints: Vec::new(),
             control_epoch: Some(control_epoch),
             code: Some(ErrorCode::ProtocolError),
             message: Some("desktop_launch_app is not implemented by this backend.".into()),
@@ -541,6 +560,18 @@ pub trait DesktopBackend: Send + Sync {
 
     /// Updates the lightweight edge glow indicator (must never block input/stop paths).
     fn set_glow_state(&self, state: GlowVisualState);
+
+    /// Pushes lightweight session/task visual metadata (caller label, summary, preauthorization, disconnect signal)
+    /// to the overlay host without blocking state locks.
+    fn update_visual_banner(&self, _update: VisualBannerUpdate) {}
+
+    /// Marks `epoch` as a clean normal completion right before `release` so the handoff toast can distinguish
+    /// "已完成" from takeover/stop/error ("已停手"). All other exits conservatively show "已停手".
+    fn mark_visual_release(&self, _epoch: u64) {}
+
+    /// Notifies the OS backend when a higher-priority remote-control session (e.g. CatLink remote) holds or releases
+    /// exclusive human desktop priority.
+    fn set_remote_control_hold(&self, _active: bool, _reason: Option<&str>) {}
 }
 
 #[cfg(test)]

@@ -1,13 +1,18 @@
 use super::process::Process;
-use super::{thread_and_pid, visible, Target, STALE};
+use super::{rect, thread_and_pid, visible, Target, STALE};
 use aerodesk_protocol::{ErrorCode, NextHint, WindowSummary, WindowsRequest, WindowsResult};
+use std::collections::HashSet;
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetShellWindow,
-    GetWindowLongW, IsIconic, IsWindowVisible, GWL_EXSTYLE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW,
+    GetWindowLongW, GetWindowTextW, IsIconic, IsWindowVisible, GWL_EXSTYLE, WS_EX_APPWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
+
+const MAX_LISTED_WINDOWS: usize = 48;
+const MIN_FLOATING_TOOL_WIDTH: i32 = 24;
+const MIN_FLOATING_TOOL_HEIGHT: i32 = 16;
 
 pub(super) enum ScanError {
     Stopped,
@@ -44,9 +49,78 @@ fn offered(handle: HWND) -> bool {
         return false;
     }
     let style = unsafe { GetWindowLongW(handle, GWL_EXSTYLE) } as u32;
-    style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) == 0
+    let is_standard = style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) == 0
         || style & WS_EX_APPWINDOW.0 != 0
-        || unsafe { GetForegroundWindow() } == handle
+        || unsafe { GetForegroundWindow() } == handle;
+    if !is_standard {
+        return false;
+    }
+    // Exclude tiny untitled helper event targets (e.g. 15x15 Tao/WebView2 hidden message windows)
+    // so launch/tray wake does not mistake them for a visible main window.
+    if let Some(bounds) = rect(handle) {
+        if bounds[2] < MIN_FLOATING_TOOL_WIDTH && bounds[3] < MIN_FLOATING_TOOL_HEIGHT {
+            let mut title = [0u16; 32];
+            if unsafe { GetWindowTextW(handle, &mut title) } <= 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Identifies visible, interactive (non-click-through), titled floating tool windows
+/// (such as topmost non-activating monitor capsules/panels) while strictly excluding
+/// transparent overlays and tiny untitled event targets.
+fn offered_floating_tool(handle: HWND) -> bool {
+    if !visible(handle) || unsafe { GetShellWindow() } == handle {
+        return false;
+    }
+    let mut name = [0u16; 64];
+    let count = unsafe { GetClassNameW(handle, &mut name) }.max(0) as usize;
+    if matches!(
+        String::from_utf16_lossy(&name[..count]).as_str(),
+        "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    ) {
+        return false;
+    }
+    let style = unsafe { GetWindowLongW(handle, GWL_EXSTYLE) } as u32;
+    if (style & WS_EX_TRANSPARENT.0) != 0 {
+        return false;
+    }
+    if style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) == 0 {
+        return false;
+    }
+    let Some(bounds) = rect(handle) else {
+        return false;
+    };
+    if bounds[2] < MIN_FLOATING_TOOL_WIDTH || bounds[3] < MIN_FLOATING_TOOL_HEIGHT {
+        return false;
+    }
+    let mut title = [0u16; 64];
+    let len = unsafe { GetWindowTextW(handle, &mut title) }.max(0) as usize;
+    !String::from_utf16_lossy(&title[..len]).trim().is_empty()
+}
+
+fn scan_floating_tools(allowed: &impl Fn() -> bool) -> Result<Vec<Target>, ScanError> {
+    if !allowed() {
+        return Err(ScanError::Stopped);
+    }
+    let enumerated = enumerate();
+    if !allowed() {
+        return Err(ScanError::Stopped);
+    }
+    let mut targets = Vec::new();
+    for handle in enumerated.map_err(ScanError::Windows)? {
+        if !allowed() {
+            return Err(ScanError::Stopped);
+        }
+        if offered_floating_tool(handle) {
+            if let Ok(target) = Target::from_handle(handle) {
+                targets.push(target);
+            }
+        }
+    }
+    Ok(targets)
 }
 
 pub(super) fn verify_hosted_app(handle: HWND, owner: &Process) -> Result<(), String> {
@@ -128,6 +202,7 @@ pub(crate) fn list_windows(
         ok: false,
         windows: Vec::new(),
         tray_items: Vec::new(),
+        skill_hints: Vec::new(),
         control_epoch: Some(epoch),
         code: None,
         message: None,
@@ -137,7 +212,8 @@ pub(crate) fn list_windows(
     match scan(&allowed, |_| true) {
         Ok(targets) => {
             let foreground = unsafe { GetForegroundWindow() };
-            result.windows = targets
+            let mut seen_ids = HashSet::new();
+            let mut listed: Vec<WindowSummary> = targets
                 .into_iter()
                 .filter(|target| target.same_instance() && matches_query(&target.window, &query))
                 .map(|target| {
@@ -147,7 +223,36 @@ pub(crate) fn list_windows(
                         ..target.window
                     }
                 })
+                .filter(|w| seen_ids.insert(w.window_id.clone()))
                 .collect();
+            let floating_cap = if !query.is_empty() || request.include_tray {
+                MAX_LISTED_WINDOWS
+            } else {
+                8
+            };
+            if let Ok(tools) = scan_floating_tools(&allowed) {
+                let mut added_floating = 0usize;
+                for tool in tools {
+                    if added_floating >= floating_cap {
+                        break;
+                    }
+                    if tool.same_instance()
+                        && matches_query(&tool.window, &query)
+                        && seen_ids.insert(tool.window.window_id.clone())
+                    {
+                        let focused = tool.handle() == foreground;
+                        listed.push(WindowSummary {
+                            focused,
+                            ..tool.window
+                        });
+                        added_floating += 1;
+                    }
+                }
+            }
+            if listed.len() > MAX_LISTED_WINDOWS {
+                listed.truncate(MAX_LISTED_WINDOWS);
+            }
+            result.windows = listed;
             if request.include_tray || !query.is_empty() {
                 match super::shell::list_tray_items(&query, request.include_tray, &allowed) {
                     Ok(items) => result.tray_items = items,

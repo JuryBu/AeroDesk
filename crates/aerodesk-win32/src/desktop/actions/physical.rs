@@ -38,7 +38,7 @@ fn validate(
 ) -> Result<(), ResultStep> {
     if before
         .and_then(|value| value.window_focused.as_deref())
-        .is_some_and(|name| name != known.target.window.window_id)
+        .is_some_and(|name| name != known.target.window.window_id || !known.target.window.focused)
     {
         return Err(ResultStep::PreconditionFailed {
             actual_preview: "窗口未聚焦".into(),
@@ -192,6 +192,18 @@ pub(super) fn perform(
             count,
             ..
         } => {
+            if *count > 1 {
+                if checked.info.critical_action.is_some() {
+                    return ResultStep::Unsupported {
+                        reason: "需要单独确认的动作只能单击一次".into(),
+                    };
+                }
+                if !matches!(target, ResolvedTarget::Element(_)) && !checked.has_control() {
+                    return ResultStep::Unsupported {
+                        reason: "连击需要能逐次复核的控件，请单击或重新获取控件引用".into(),
+                    };
+                }
+            }
             let Ok(at) = resolve(known, target) else {
                 return stale();
             };
@@ -306,16 +318,29 @@ pub(super) fn perform(
         points.push([point.x, point.y]);
     }
     let stamp = known.image_at;
-    let before_press = || -> Result<(), String> {
+    let check_picture = |compare| -> Result<(), String> {
+        if points.is_empty() {
+            return Ok(());
+        }
+        if !stamp.is_some_and(|start| start.elapsed() < crate::capture::FRAME_LIFETIME) {
+            return Err("stale_ref:原始画面已过期".into());
+        }
+        if compare && !pictures.matches_original(known.epoch, &known.id, &points)? {
+            return Err("stale_ref:原图中要操作的位置已经改变".into());
+        }
+        if points.iter().any(|&point| !known.target.hit(point)) {
+            return Err("stale_ref:原图点位不再命中目标窗口".into());
+        }
+        Ok(())
+    };
+    let before_move = || check_picture(true);
+    let before_press = |compare_picture: bool| -> Result<(), String> {
         if !active() || !known.target.current(keyboard) {
             return Err("stale_ref:输入前目标或控制已改变".into());
         }
-        if !points.is_empty() {
-            if !stamp.is_some_and(|start| start.elapsed() < crate::capture::FRAME_LIFETIME)
-                || !pictures.matches_original(known.epoch, &known.id, &points)?
-            {
-                return Err("stale_ref:原图中要操作的位置已经改变".into());
-            }
+        check_picture(compare_picture)?;
+        if !active() {
+            return Err("stale_ref:复核期间控制已结束".into());
         }
         if let Some(ResolvedTarget::Element(reference)) = primary.as_ref() {
             let verification = if keyboard {
@@ -366,7 +391,7 @@ pub(super) fn perform(
                 return Err("stale_ref:按下前控件已变化".into());
             }
         }
-        Ok(())
+        check_picture(false)
     };
     if let Err(reason) = input::gesture(
         cancel,
@@ -374,6 +399,7 @@ pub(super) fn perform(
         &active,
         || known.target.current(keyboard),
         |point| known.target.hit(point),
+        before_move,
         before_press,
     ) {
         return reject(reason);

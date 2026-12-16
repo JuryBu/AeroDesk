@@ -3,6 +3,7 @@
 pub mod caller;
 pub mod constants;
 pub mod ipc;
+pub mod skill;
 pub mod transport;
 pub mod types;
 
@@ -20,10 +21,14 @@ pub use ipc::{
     decode_jsonl_line, encode_jsonl_line, HelloParams, HelloResult, IpcChannelKind, IpcError,
     IpcRequest, IpcResponse, MAX_JSONL_LINE_BYTES,
 };
+pub use skill::{
+    DesktopSkill, SkillAction, SkillHint, SkillRequest, SkillResult, SkillScopeTag, SkillStats,
+    SkillStatus, WinterRecipeLink, MAX_SKILL_HISTORY_VERSIONS, SKILL_STALE_FAILURE_THRESHOLD,
+};
 pub use transport::{
     DesktopBackend, DisconnectSignal, GlowVisualState, PipeClientFactory, PipeConnection,
     PipeError, ResolvedActStep, ResolvedScreenPoint, ResolvedTarget, StepExecutionOutcome,
-    TargetInspection, TypeTextExecutionOutcome,
+    TargetInspection, TypeTextExecutionOutcome, VisualBannerUpdate,
 };
 pub use types::{
     ActBatchRequest, ActBatchResult, ActStep, ActionEffect, ActionPhase, BeforeCondition,

@@ -1,4 +1,4 @@
-use crate::capture::Capture;
+use crate::capture::{clipboard::ClipboardImage, Capture};
 use crate::glow::Glow;
 use crate::input::{InputGuard, StopCause};
 use aerodesk_protocol::{GlowVisualState, ImagePayload};
@@ -72,13 +72,14 @@ impl Active {
         epoch: u64,
         hotkey: &str,
         state: GlowVisualState,
+        approved_stamp: Option<u32>,
     ) -> Result<Self, String> {
         let cancel = Arc::new(AtomicBool::new(false));
         let handoff = Arc::new(Handoff::default());
         let notice = handoff.clone();
         let signal = control.signal.clone();
         let fault_epoch = control.fault_epoch.clone();
-        let guard = InputGuard::start(cancel.clone(), hotkey, move |cause| {
+        let guard = InputGuard::start(cancel.clone(), hotkey, approved_stamp, move |cause| {
             if cause.is_takeover() {
                 signal(epoch);
             } else {
@@ -92,6 +93,9 @@ impl Active {
         }
         let ended = Arc::new(AtomicBool::new(false));
         let closed = ended.clone();
+        let trace_handoff = std::env::var_os("AERODESK_TRACE_HANDOFF").as_deref()
+            == Some(std::ffi::OsStr::new("1"));
+        let running_since = Instant::now();
         let flush = control.flush.clone();
         let retire = control.retire.clone();
         let pending = handoff.clone();
@@ -104,12 +108,16 @@ impl Active {
             let fault_epoch = control.fault_epoch.clone();
             let notice = handoff.clone();
             let interrupted = cancel.clone();
-            let light = Glow::start(cancel.clone(), move || {
-                if !interrupted.swap(true, Ordering::AcqRel) {
-                    fault_epoch.fetch_max(epoch, Ordering::Release);
-                    notice.notify(StopCause::GlowFault);
-                }
-            })
+            let light = Glow::start(
+                cancel.clone(),
+                state == GlowVisualState::ActiveFlowing,
+                move || {
+                    if !interrupted.swap(true, Ordering::AcqRel) {
+                        fault_epoch.fetch_max(epoch, Ordering::Release);
+                        notice.notify(StopCause::GlowFault);
+                    }
+                },
+            )
             .map_err(|error| handoff.diagnostic("等待亮边").unwrap_or(error))?;
             Some(light)
         } else {
@@ -119,10 +127,16 @@ impl Active {
             .name("desktop-handoff".into())
             .spawn(move || {
                 pending.wait(&closed);
+                let elapsed_ms = running_since.elapsed().as_millis();
                 if pending.detected() {
                     flush();
                 } else if pending.failed() {
                     retire(epoch);
+                }
+                if trace_handoff {
+                    if let Some(cause) = pending.cause.get() {
+                        eprintln!("[aerodesk-handoff] epoch={epoch} elapsed_ms={elapsed_ms} source={cause:?}");
+                    }
                 }
             })
             .map_err(|err| err.to_string())?;
@@ -134,6 +148,19 @@ impl Active {
             watcher: Some(watcher),
             glow,
             _guard: guard,
+        })
+    }
+
+    pub fn panel_fault(&self, control: &Control) -> Arc<dyn Fn() + Send + Sync> {
+        let cancel = self.cancel.clone();
+        let epoch = self.epoch;
+        let notice = self.handoff.clone();
+        let fault = control.fault_epoch.clone();
+        Arc::new(move || {
+            if !cancel.swap(true, Ordering::AcqRel) {
+                fault.fetch_max(epoch, Ordering::Release);
+                notice.notify(StopCause::GlowFault);
+            }
         })
     }
 
@@ -245,13 +272,17 @@ enum PictureQuery {
         points: Vec<[i32; 2]>,
         deadline: Instant,
     },
+    Clipboard {
+        region: Option<[i32; 4]>,
+        deadline: Instant,
+    },
 }
 
 impl PictureQuery {
     fn deadline(&self) -> Option<Instant> {
         match self {
             Self::Image { .. } => None,
-            Self::Match { deadline, .. } => Some(*deadline),
+            Self::Match { deadline, .. } | Self::Clipboard { deadline, .. } => Some(*deadline),
         }
     }
 }
@@ -259,6 +290,7 @@ impl PictureQuery {
 enum PictureReply {
     Image(ImagePayload),
     Match(bool),
+    Clipboard(ClipboardImage),
 }
 
 struct PictureRequest {
@@ -288,7 +320,7 @@ struct CaptureThread {
 }
 
 impl CaptureThread {
-    fn start(valid_from: Arc<AtomicU64>) -> Result<Self, String> {
+    fn start(valid_from: Arc<AtomicU64>, remote: Arc<AtomicBool>) -> Result<Self, String> {
         let (commands, receiver) = mpsc::sync_channel::<Option<PictureRequest>>(1);
         let worker = thread::Builder::new()
             .name("desktop-image".into())
@@ -296,16 +328,21 @@ impl CaptureThread {
                 let mut capture = Capture::new();
                 let mut last_epoch = None;
                 loop {
-                    if capture.remaining().is_zero() {
+                    if capture.remaining().is_zero() || remote.load(Ordering::Acquire) {
                         capture.reset();
                         last_epoch = None;
                     }
                     match receiver.recv_timeout(capture.remaining()) {
                         Ok(Some(request)) => {
                             let deadline = request.query.deadline();
-                            if let Some(reason) =
-                                capture_interrupted(request.epoch, &valid_from, deadline)
-                            {
+                            let interrupted = || {
+                                if remote.load(Ordering::Acquire) {
+                                    Some("远控已接手，停止抓图")
+                                } else {
+                                    capture_interrupted(request.epoch, &valid_from, deadline)
+                                }
+                            };
+                            if let Some(reason) = interrupted() {
                                 capture.reset();
                                 last_epoch = None;
                                 let _ = request.answer.send(Err(reason.into()));
@@ -326,10 +363,11 @@ impl CaptureThread {
                                 PictureQuery::Match { points, .. } => capture
                                     .matches_original(&request.snapshot, &points)
                                     .map(PictureReply::Match),
+                                PictureQuery::Clipboard { region, .. } => capture
+                                    .clipboard_image(&request.snapshot, region)
+                                    .map(PictureReply::Clipboard),
                             };
-                            if let Some(reason) =
-                                capture_interrupted(request.epoch, &valid_from, deadline)
-                            {
+                            if let Some(reason) = interrupted() {
                                 capture.reset();
                                 last_epoch = None;
                                 let _ = request.answer.send(Err(reason.into()));
@@ -338,8 +376,9 @@ impl CaptureThread {
                             }
                         }
                         Ok(None) => {
-                            if last_epoch
-                                .is_some_and(|epoch| epoch < valid_from.load(Ordering::Acquire))
+                            if remote.load(Ordering::Acquire)
+                                || last_epoch
+                                    .is_some_and(|epoch| epoch < valid_from.load(Ordering::Acquire))
                             {
                                 capture.reset();
                                 last_epoch = None;
@@ -374,9 +413,17 @@ impl Drop for CaptureThread {
 pub(crate) struct Pictures {
     worker: Mutex<Option<CaptureThread>>,
     valid_from: Arc<AtomicU64>,
+    remote: Arc<AtomicBool>,
 }
 
 impl Pictures {
+    pub fn set_remote_hold(&self, active: bool, epoch: u64) {
+        self.remote.store(active, Ordering::Release);
+        if active {
+            self.forget_before(epoch.saturating_add(1));
+        }
+    }
+
     pub fn forget_before(&self, epoch: u64) {
         self.valid_from.fetch_max(epoch, Ordering::AcqRel);
         if let Ok(worker) = self.worker.lock() {
@@ -395,7 +442,23 @@ impl Pictures {
     ) -> Result<ImagePayload, String> {
         match self.request(epoch, snapshot, PictureQuery::Image { bounds, crop_id })? {
             PictureReply::Image(image) => Ok(image),
-            PictureReply::Match(_) => Err("抓图线程未返回图像".into()),
+            _ => Err("抓图线程未返回图像".into()),
+        }
+    }
+
+    pub fn clipboard_image(
+        &self,
+        epoch: u64,
+        snapshot: &str,
+        region: Option<[i32; 4]>,
+    ) -> Result<ClipboardImage, String> {
+        let query = PictureQuery::Clipboard {
+            region,
+            deadline: Instant::now() + PICTURE_TIMEOUT,
+        };
+        match self.request(epoch, snapshot, query)? {
+            PictureReply::Clipboard(data) => Ok(data),
+            _ => Err("原图不可用，未写入剪贴板".into()),
         }
     }
 
@@ -414,7 +477,7 @@ impl Pictures {
         };
         match self.request(epoch, snapshot, query) {
             Ok(PictureReply::Match(unchanged)) => Ok(unchanged),
-            Ok(PictureReply::Image(_)) => Err("stale_ref:抓图线程未返回复核结果".into()),
+            Ok(_) => Err("stale_ref:抓图线程未返回复核结果".into()),
             Err(reason) if reason.starts_with("stale_ref:") => Err(reason),
             Err(reason) => Err(format!("stale_ref:{reason}")),
         }
@@ -427,6 +490,9 @@ impl Pictures {
         query: PictureQuery,
     ) -> Result<PictureReply, String> {
         let deadline = query.deadline();
+        if self.remote.load(Ordering::Acquire) {
+            return Err("远控使用中，不启动抓图".into());
+        }
         let (answer, reply) = mpsc::sync_channel(1);
         {
             let mut worker = self.worker.lock().map_err(|_| "抓图线程异常")?;
@@ -441,7 +507,10 @@ impl Pictures {
                 if deadline.is_some() {
                     return Err("抓图线程不可用".into());
                 }
-                *worker = Some(CaptureThread::start(self.valid_from.clone())?);
+                *worker = Some(CaptureThread::start(
+                    self.valid_from.clone(),
+                    self.remote.clone(),
+                )?);
             }
             let channel = worker
                 .as_ref()
@@ -460,6 +529,9 @@ impl Pictures {
             deadline.saturating_duration_since(Instant::now())
         });
         let result = reply.recv_timeout(wait).map_err(|_| "抓图未能按时完成")?;
+        if self.remote.load(Ordering::Acquire) {
+            return Err("远控已接手，已丢弃画面".into());
+        }
         if let Some(reason) = capture_interrupted(epoch, &self.valid_from, deadline) {
             return Err(reason.into());
         }

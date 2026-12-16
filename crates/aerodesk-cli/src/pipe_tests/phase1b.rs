@@ -69,6 +69,7 @@ impl DesktopBackend for SimulatedDesktop {
         self.launches.lock().unwrap().push(request.clone());
         LaunchAppResult {
             ok: true,
+            skill_hints: Vec::new(),
             phase: ActionPhase::Succeeded,
             effect: ActionEffect::Confirmed,
             window: Some(Self::window()),
@@ -86,6 +87,7 @@ impl DesktopBackend for SimulatedDesktop {
         assert_eq!(self.launches.lock().unwrap().len(), 1);
         WindowsResult {
             ok: true,
+            skill_hints: Vec::new(),
             windows: vec![Self::window()],
             tray_items: Vec::new(),
             control_epoch: Some(control_epoch),
@@ -125,6 +127,7 @@ impl DesktopBackend for SimulatedDesktop {
         assert_eq!(request.region, CROP_REGION);
         ZoomResult {
             ok: true,
+            copied_to_clipboard: false,
             snapshot_id: Some(request.snapshot_id.clone()),
             control_epoch: Some(control_epoch),
             image: Some(ImagePayload {
@@ -327,7 +330,7 @@ fn assert_image_reply(reply: &Value, image_id: &str, size: [u32; 2], origin: [i3
 }
 
 #[test]
-fn real_pipe_phase1b_lists_seven_tools_and_reads_back_one_conditional_draft() {
+fn real_pipe_phase1b_lists_eight_tools_and_reads_back_one_conditional_draft() {
     let backend = Arc::new(SimulatedDesktop::new());
     with_simulated_pipe(backend.clone(), |paths, client| {
         let mut bridge = Bridge::start(client, paths, "fixture-desktop");
@@ -345,6 +348,7 @@ fn real_pipe_phase1b_lists_seven_tools_and_reads_back_one_conditional_draft() {
                 "desktop_control",
                 "desktop_launch_app",
                 "desktop_observe",
+                "desktop_skill",
                 "desktop_status",
                 "desktop_windows",
                 "desktop_zoom",

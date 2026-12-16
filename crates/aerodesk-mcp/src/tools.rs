@@ -1,27 +1,26 @@
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 /// Generates the MCP `tools/list` array strictly matching actually implemented daemon capabilities.
-/// Unimplemented tools (and `desktop_skill` until Phase 3) are NEVER exposed as hollow stubs.
+/// Unimplemented tools (including `desktop_skill` when not advertised) are NEVER exposed as hollow stubs.
 pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String]) -> Vec<Value> {
     let has_cap = |name: &str| capabilities.iter().any(|c| c == name);
 
     let mut observe_props = json!({
         "view": { "type": "string", "enum": ["auto", "image", "tree"], "default": "auto" },
-        "detail": { "type": "string", "enum": ["brief", "normal", "full"], "default": "normal" }
+        "detail": { "type": "string", "enum": ["brief", "normal", "full"], "default": "normal" },
+        "copy_to_clipboard": { "type": "boolean", "default": false, "description": "Needs view=image or region." }
     });
 
     if has_cap("observe_window_id") {
-        observe_props["window_id"] = json!({
-            "type": "string",
-            "description": "Foreground window_id to assert."
-        });
+        observe_props["window_id"] = json!({ "type": "string" });
     }
     if has_cap("observe_region") {
         observe_props["region"] = json!({
             "type": "array",
             "items": { "type": "integer" },
             "minItems": 4,
-            "maxItems": 4
+            "maxItems": 4,
+            "description": "Window physical px [l,t,w,h]."
         });
     }
     if has_cap("observe_root") {
@@ -38,34 +37,6 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
         "properties": { "ref": { "type": "string" } },
         "additionalProperties": false
     });
-    let image_point_schema = json!({
-        "type": "object",
-        "required": ["image_id", "x", "y"],
-        "properties": {
-            "image_id": { "type": "string", "minLength": 1 },
-            "x": { "type": "integer", "minimum": 0 },
-            "y": { "type": "integer", "minimum": 0 }
-        },
-        "additionalProperties": false
-    });
-    let window_target_schema = json!({
-        "type": "object",
-        "required": ["window_id"],
-        "properties": { "window_id": { "type": "string", "minLength": 1 } },
-        "additionalProperties": false
-    });
-
-    let elem_or_point_target = if allow_image_point {
-        json!({ "oneOf": [element_ref_obj_schema.clone(), image_point_schema.clone()] })
-    } else {
-        element_ref_obj_schema.clone()
-    };
-
-    let elem_point_or_window_target = if allow_image_point {
-        json!({ "oneOf": [element_ref_obj_schema.clone(), image_point_schema.clone(), window_target_schema.clone()] })
-    } else {
-        json!({ "oneOf": [element_ref_obj_schema.clone(), window_target_schema.clone()] })
-    };
 
     let any_1b_action = [
         "focus",
@@ -106,6 +77,39 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
             "additionalProperties": false
         })
     } else {
+        let image_point_schema = json!({
+            "type": "object",
+            "required": ["image_id", "x", "y"],
+            "properties": {
+                "image_id": { "type": "string" },
+                "x": { "type": "integer" },
+                "y": { "type": "integer" }
+            },
+            "additionalProperties": false
+        });
+        let window_target_schema = json!({
+            "type": "object",
+            "required": ["window_id"],
+            "properties": { "window_id": { "type": "string" } },
+            "additionalProperties": false
+        });
+        let elem_or_point_target = if allow_image_point {
+            json!({ "oneOf": [element_ref_obj_schema.clone(), image_point_schema.clone()] })
+        } else {
+            element_ref_obj_schema.clone()
+        };
+        let has_window_target = has_cap("hotkey") || has_cap("scroll");
+        let has_button_action = has_cap("click") || has_cap("drag");
+        let parent_target_schema = if has_window_target {
+            if allow_image_point {
+                json!({ "oneOf": [element_ref_obj_schema.clone(), image_point_schema, window_target_schema] })
+            } else {
+                json!({ "oneOf": [element_ref_obj_schema.clone(), window_target_schema] })
+            }
+        } else {
+            elem_or_point_target.clone()
+        };
+
         let condition_schema = json!({
             "type": "object",
             "properties": {
@@ -123,19 +127,33 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
             },
             "additionalProperties": false
         });
-        // Placeholder allowing parent `steps.items.properties.{before,expect}` to enforce the shared
-        // condition schema while every `oneOf` branch strictly keeps `additionalProperties: false`.
-        let shared_cond = json!({});
+
+        // Shared placeholders allow parent `steps.items.properties` to enforce full target/button/condition
+        // schemas once while every `oneOf` branch strictly keeps `additionalProperties: false` and narrows
+        // allowed target shapes without any external `$ref`.
+        let shared_prop = json!({});
+        let ref_only_target = if !has_window_target && !allow_image_point {
+            shared_prop.clone()
+        } else {
+            json!({ "required": ["ref"] })
+        };
+        let click_target = if !has_window_target {
+            shared_prop.clone()
+        } else if allow_image_point {
+            json!({ "oneOf": [{ "required": ["ref"] }, { "required": ["image_id"] }] })
+        } else {
+            json!({ "required": ["ref"] })
+        };
 
         let mut variants = vec![json!({
             "type": "object",
             "required": ["action", "target", "text"],
             "properties": {
                 "action": { "const": "type_text" },
-                "target": element_ref_obj_schema.clone(),
+                "target": ref_only_target.clone(),
                 "text": { "type": "string" },
-                "before": shared_cond.clone(),
-                "expect": shared_cond.clone()
+                "before": shared_prop.clone(),
+                "expect": shared_prop.clone()
             },
             "additionalProperties": false
         })];
@@ -146,7 +164,7 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
                 "required": ["action", "window_id"],
                 "properties": {
                     "action": { "const": "focus" },
-                    "window_id": { "type": "string", "minLength": 1 },
+                    "window_id": { "type": "string" },
                     "expect": focus_expect_schema
                 },
                 "additionalProperties": false
@@ -158,12 +176,12 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
                 "required": ["action", "target"],
                 "properties": {
                     "action": { "const": "click" },
-                    "target": elem_or_point_target.clone(),
-                    "button": { "type": "string", "enum": ["left", "right", "middle"] },
+                    "target": click_target,
+                    "button": shared_prop.clone(),
                     "count": { "type": "integer", "minimum": 1, "maximum": 3 },
                     "prefer_control": { "type": "boolean" },
-                    "before": shared_cond.clone(),
-                    "expect": shared_cond.clone()
+                    "before": shared_prop.clone(),
+                    "expect": shared_prop.clone()
                 },
                 "additionalProperties": false
             }));
@@ -176,12 +194,12 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
                     "action": { "const": "hotkey" },
                     "keys": {
                         "type": "array",
-                        "items": { "type": "string", "minLength": 1 },
+                        "items": { "type": "string" },
                         "minItems": 1
                     },
-                    "target": elem_point_or_window_target.clone(),
-                    "before": shared_cond.clone(),
-                    "expect": shared_cond.clone()
+                    "target": shared_prop.clone(),
+                    "before": shared_prop.clone(),
+                    "expect": shared_prop.clone()
                 },
                 "additionalProperties": false
             }));
@@ -192,11 +210,11 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
                 "required": ["action"],
                 "properties": {
                     "action": { "const": "scroll" },
-                    "target": elem_point_or_window_target,
+                    "target": shared_prop.clone(),
                     "delta_x": { "type": "integer" },
                     "delta_y": { "type": "integer" },
-                    "before": shared_cond.clone(),
-                    "expect": shared_cond.clone()
+                    "before": shared_prop.clone(),
+                    "expect": shared_prop.clone()
                 },
                 "additionalProperties": false
             }));
@@ -209,10 +227,10 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
                     "action": { "const": "drag" },
                     "from": elem_or_point_target.clone(),
                     "to": elem_or_point_target,
-                    "button": { "type": "string", "enum": ["left", "right", "middle"] },
+                    "button": shared_prop.clone(),
                     "steps": { "type": "integer", "minimum": 1, "maximum": 200 },
-                    "before": shared_cond.clone(),
-                    "expect": shared_cond.clone()
+                    "before": shared_prop.clone(),
+                    "expect": shared_prop.clone()
                 },
                 "additionalProperties": false
             }));
@@ -223,9 +241,9 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
                 "required": ["action", "target"],
                 "properties": {
                     "action": { "const": "invoke" },
-                    "target": element_ref_obj_schema.clone(),
-                    "before": shared_cond.clone(),
-                    "expect": shared_cond.clone()
+                    "target": ref_only_target.clone(),
+                    "before": shared_prop.clone(),
+                    "expect": shared_prop.clone()
                 },
                 "additionalProperties": false
             }));
@@ -236,10 +254,10 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
                 "required": ["action", "target", "value"],
                 "properties": {
                     "action": { "const": "set_value" },
-                    "target": element_ref_obj_schema.clone(),
+                    "target": ref_only_target.clone(),
                     "value": { "type": "string" },
-                    "before": shared_cond.clone(),
-                    "expect": shared_cond.clone()
+                    "before": shared_prop.clone(),
+                    "expect": shared_prop.clone()
                 },
                 "additionalProperties": false
             }));
@@ -250,27 +268,35 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
                 "required": ["action", "target"],
                 "properties": {
                     "action": { "const": "select" },
-                    "target": element_ref_obj_schema,
-                    "before": shared_cond.clone(),
-                    "expect": shared_cond
+                    "target": ref_only_target,
+                    "before": shared_prop.clone(),
+                    "expect": shared_prop
                 },
                 "additionalProperties": false
             }));
         }
 
+        let mut step_props = Map::new();
+        step_props.insert("target".into(), parent_target_schema);
+        if has_button_action {
+            step_props.insert(
+                "button".into(),
+                json!({ "type": "string", "enum": ["left", "right", "middle"] }),
+            );
+        }
+        step_props.insert("before".into(), condition_schema.clone());
+        step_props.insert("expect".into(), condition_schema);
+
         json!({
             "type": "object",
-            "properties": {
-                "before": condition_schema.clone(),
-                "expect": condition_schema
-            },
+            "properties": Value::Object(step_props),
             "oneOf": variants
         })
     };
 
     let mut tools = vec![json!({
         "name": "desktop_status",
-        "description": "Check daemon status, capabilities, owner, or prior operation_id receipt without claiming desktop.",
+        "description": "Check daemon status, capabilities, owner, or operation_id receipt without claiming desktop.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -297,7 +323,7 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
 
     tools.push(json!({
         "name": "desktop_observe",
-        "description": "Observe foreground window via compact UIA refs (@sN:eM) and/or frame.",
+        "description": "Observe foreground window via UIA refs (@sN:eM) and/or frame.",
         "inputSchema": {
             "type": "object",
             "properties": observe_props,
@@ -312,16 +338,18 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
                 "type": "array",
                 "items": { "type": "integer" },
                 "minItems": 4,
-                "maxItems": 4
+                "maxItems": 4,
+                "description": "Overview image pixel coords [left,top,w,h]; do not multiply by scale."
             },
-            "detail": { "type": "string", "enum": ["brief", "normal", "full"], "default": "normal" }
+            "detail": { "type": "string", "enum": ["brief", "normal", "full"], "default": "normal" },
+            "copy_to_clipboard": { "type": "boolean", "default": false }
         });
         if ocr_available {
             zoom_props["ocr"] = json!({ "type": "boolean", "default": false });
         }
         tools.push(json!({
             "name": "desktop_zoom",
-            "description": "Crop cached current-epoch snapshot region [left,top,width,height] to a tiny image_id.",
+            "description": "Crop cached snapshot region to a crisp image_id.",
             "inputSchema": {
                 "type": "object",
                 "required": ["snapshot_id", "region"],
@@ -334,7 +362,7 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
     let act_desc = if is_phase1a_only {
         "Run verified idempotent type_text steps under operation_id."
     } else {
-        "Run verified idempotent desktop steps (element refs, epoch image points, or wakeable window/tray ids)."
+        "Run verified idempotent desktop steps (refs, image points, or window/tray ids)."
     };
 
     tools.push(json!({
@@ -358,7 +386,7 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
     if has_cap("desktop_launch_app") {
         tools.push(json!({
             "name": "desktop_launch_app",
-            "description": "Launch, reuse, or wake a tray/single-instance app under operation_id and verify its window.",
+            "description": "Launch, reuse, or wake an app under operation_id and verify its window.",
             "inputSchema": {
                 "type": "object",
                 "required": ["operation_id", "app"],
@@ -374,6 +402,7 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
         }));
     }
 
+    // Strictly expose only user/agent control actions; internal remote_hold/remote_release are never exposed in MCP.
     tools.push(json!({
         "name": "desktop_control",
         "description": "Fast-lane pause, resume, stop, or release active desktop control.",
@@ -386,6 +415,27 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
             "additionalProperties": false
         }
     }));
+
+    if has_cap("desktop_skill") {
+        tools.push(json!({
+            "name": "desktop_skill",
+            "description": "Read/save verified desktop experience hints & checkpoints (hint-only; never executes raw steps).",
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "get", "save", "mark", "rollback"] },
+                    "skill_id": { "type": "string" },
+                    "app": { "type": "string" },
+                    "title": { "type": "string" },
+                    "skill": { "type": "object" },
+                    "success": { "type": "boolean" },
+                    "note": { "type": "string" }
+                },
+                "additionalProperties": false
+            }
+        }));
+    }
 
     tools
 }
@@ -423,6 +473,7 @@ mod tests {
         assert!(obs_props.get("window_id").is_none());
         assert!(obs_props.get("region").is_none());
         assert!(obs_props.get("root").is_none());
+        assert!(obs_props.get("copy_to_clipboard").is_some());
 
         let with_caps = phase1a_tools_list(true, &["observe_window_id".into()]);
         assert!(with_caps[1]["inputSchema"]["properties"].get("ocr").is_some());
@@ -432,12 +483,11 @@ mod tests {
     }
 
     #[test]
-    fn phase1b_exposes_seven_live_tools_requires_launch_op_id_and_never_exposes_desktop_skill() {
-        let mut caps: Vec<String> = PHASE1B_FULL_CAPABILITIES
+    fn phase1b_without_skill_cap_exposes_seven_live_tools_and_hides_desktop_skill() {
+        let caps: Vec<String> = PHASE1B_FULL_CAPABILITIES
             .iter()
             .map(|s| (*s).to_string())
             .collect();
-        caps.push("desktop_skill".into());
 
         let tools = tools_list_for_capabilities(false, &caps);
         let names: Vec<&str> = tools
@@ -458,6 +508,31 @@ mod tests {
         );
         assert!(!names.contains(&"desktop_skill"));
 
+        // observe and zoom expose copy_to_clipboard and never expose scope; zoom warns against double-scaling
+        let obs_tool = tools
+            .iter()
+            .find(|t| t["name"] == "desktop_observe")
+            .unwrap();
+        assert_eq!(
+            obs_tool["inputSchema"]["properties"]["copy_to_clipboard"]["type"],
+            "boolean"
+        );
+        assert!(obs_tool["inputSchema"]["properties"].get("scope").is_none());
+        let zoom_tool = tools
+            .iter()
+            .find(|t| t["name"] == "desktop_zoom")
+            .unwrap();
+        assert_eq!(
+            zoom_tool["inputSchema"]["properties"]["copy_to_clipboard"]["type"],
+            "boolean"
+        );
+        assert!(zoom_tool["inputSchema"]["properties"].get("scope").is_none());
+        let region_desc = zoom_tool["inputSchema"]["properties"]["region"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(region_desc.contains("[left,top,w,h]"));
+        assert!(region_desc.contains("scale"));
+
         // launch_app requires both operation_id and app, and never exposes scope
         let launch_tool = tools
             .iter()
@@ -472,7 +547,20 @@ mod tests {
         assert_eq!(req_fields, vec!["operation_id", "app"]);
         assert!(launch_tool["inputSchema"]["properties"].get("scope").is_none());
 
-        // act_batch exposes per-action oneOf variants (including hotkey window target and UIA element_ref obj)
+        // desktop_control strictly restricts MCP actions (never remote_hold/remote_release)
+        let ctrl_tool = tools
+            .iter()
+            .find(|t| t["name"] == "desktop_control")
+            .unwrap();
+        let ctrl_actions: Vec<&str> = ctrl_tool["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(ctrl_actions, vec!["pause", "resume", "stop", "release"]);
+
+        // act_batch exposes per-action oneOf variants with shared parent target/button/condition schemas
         let act_tool = tools
             .iter()
             .find(|t| t["name"] == "desktop_act_batch")
@@ -514,6 +602,75 @@ mod tests {
         assert!(
             serialized_bytes < 7_500,
             "tools/list schema too large for low-context budget: {serialized_bytes} B"
+        );
+    }
+
+    #[test]
+    fn phase3_with_desktop_skill_and_ocr_exposes_eight_tools_within_6800_bytes() {
+        let mut caps: Vec<String> = PHASE1B_FULL_CAPABILITIES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        caps.push("desktop_skill".into());
+
+        let tools = tools_list_for_capabilities(true, &caps);
+        let names: Vec<&str> = tools
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "desktop_status",
+                "desktop_windows",
+                "desktop_observe",
+                "desktop_zoom",
+                "desktop_act_batch",
+                "desktop_launch_app",
+                "desktop_control",
+                "desktop_skill"
+            ]
+        );
+
+        let skill_tool = tools
+            .iter()
+            .find(|t| t["name"] == "desktop_skill")
+            .unwrap();
+        assert_eq!(skill_tool["inputSchema"]["additionalProperties"], false);
+        assert_eq!(skill_tool["inputSchema"]["required"], json!(["action"]));
+        assert_eq!(
+            skill_tool["inputSchema"]["properties"]["action"]["enum"],
+            json!(["list", "get", "save", "mark", "rollback"])
+        );
+        for field in ["skill_id", "app", "title", "skill", "success", "note"] {
+            assert!(
+                skill_tool["inputSchema"]["properties"].get(field).is_some(),
+                "desktop_skill missing field {field}"
+            );
+        }
+        assert!(skill_tool["inputSchema"]["properties"].get("scope").is_none());
+
+        let ctrl_tool = tools
+            .iter()
+            .find(|t| t["name"] == "desktop_control")
+            .unwrap();
+        assert_eq!(
+            ctrl_tool["inputSchema"]["properties"]["action"]["enum"],
+            json!(["pause", "resume", "stop", "release"])
+        );
+
+        let serialized_json = serde_json::to_string(&tools).unwrap();
+        assert!(!serialized_json.contains("\"$ref\""));
+        assert!(!serialized_json.contains("remote_hold"));
+        assert!(!serialized_json.contains("remote_release"));
+        let serialized_bytes = serialized_json.len();
+        assert!(
+            serialized_bytes < 7_500,
+            "8-tool schema exceeded hard 7500 B budget: {serialized_bytes} B"
+        );
+        assert!(
+            serialized_bytes < 6_800,
+            "8-tool schema with ocr=true exceeded compact 6800 B target: {serialized_bytes} B"
         );
     }
 }

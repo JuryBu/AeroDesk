@@ -2,6 +2,7 @@ mod actions;
 mod intent;
 mod views;
 
+use crate::capsule::{OverlayHost, VisualOptions};
 use crate::input;
 use crate::session::{Active, Control, Handoff, Pictures};
 use crate::target::Target;
@@ -10,8 +11,8 @@ use aerodesk_protocol::{
     Evidence, ExpectCondition, GlowVisualState, LaunchAppRequest, LaunchAppResult, NextHint,
     ObserveRequest, ObserveResult, ObserveView, OperationTarget, ResolvedActStep as Step,
     ResolvedTarget, StepExecutionOutcome as ResultStep, StepTargetInfo,
-    TypeTextExecutionOutcome as Outcome, UiElementSummary, WindowSummary, WindowsRequest,
-    WindowsResult, ZoomRequest, ZoomResult, PHASE1B_FULL_CAPABILITIES,
+    TypeTextExecutionOutcome as Outcome, UiElementSummary, VisualBannerUpdate, WindowSummary,
+    WindowsRequest, WindowsResult, ZoomRequest, ZoomResult, PHASE1B_FULL_CAPABILITIES,
 };
 use std::collections::hash_map::RandomState;
 use std::collections::HashMap;
@@ -67,6 +68,7 @@ struct Work<Reader> {
 
 pub struct WindowsDesktop<Reader> {
     control: OnceLock<Control>,
+    overlay: OverlayHost,
     work: Mutex<Work<Reader>>,
     active: Mutex<Option<Active>>,
     light: AtomicU8,
@@ -103,6 +105,9 @@ fn failure(epoch: u64, code: ErrorCode, note: impl Into<String>) -> ObserveResul
     };
     ObserveResult {
         ok: false,
+        page_url: None,
+        copied_to_clipboard: false,
+        skill_hints: Vec::new(),
         snapshot_id: None,
         control_epoch: Some(epoch),
         window: None,
@@ -178,8 +183,13 @@ fn validate_write(
 
 impl<Reader: Accessibility> WindowsDesktop<Reader> {
     pub fn new(reader: Reader, hotkey: String) -> Self {
+        Self::with_visuals(reader, hotkey, VisualOptions::default())
+    }
+
+    pub fn with_visuals(reader: Reader, hotkey: String, options: VisualOptions) -> Self {
         Self {
             control: OnceLock::new(),
+            overlay: OverlayHost::new(options),
             work: Mutex::new(Work {
                 reader,
                 snapshot: None,
@@ -203,12 +213,13 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
         flush: impl Fn() + Send + Sync + 'static,
         interrupt: impl Fn() + Send + Sync + 'static,
     ) -> Result<(), String> {
+        let signal = self.overlay.takeover_signal(epoch.clone(), signal);
         self.control
             .set(Control {
                 epoch,
                 fault_epoch,
                 retire: Arc::new(retire),
-                signal: Arc::new(signal),
+                signal,
                 flush: Arc::new(flush),
                 interrupt: Arc::new(interrupt),
             })
@@ -216,47 +227,81 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
     }
 
     fn current(&self, epoch: u64) -> bool {
-        self.control
-            .get()
-            .is_some_and(|control| control.epoch.load(Ordering::Acquire) == epoch)
+        self.overlay.allowed(epoch)
+            && self
+                .control
+                .get()
+                .is_some_and(|control| control.epoch.load(Ordering::Acquire) == epoch)
     }
 
     fn activate(&self, epoch: u64) -> Result<(Arc<AtomicBool>, Arc<Handoff>), String> {
-        let mut active = self.active.lock().map_err(|_| "接管监视不可用")?;
         let control = self.control.get().ok_or("桌面控制未连接")?;
+        let _opening = self.overlay.reserve()?;
         if !self.current(epoch) {
             return Err("控制已交还".into());
         }
-        if let Some(session) = active.as_ref().filter(|session| session.epoch == epoch) {
-            if let Some(reason) = session.handoff.diagnostic("当前控制已结束") {
-                return Err(reason);
+        {
+            let mut active = self.active.lock().map_err(|_| "接管监视不可用")?;
+            if let Some(session) = active.as_ref().filter(|session| session.epoch == epoch) {
+                if let Some(reason) = session.handoff.diagnostic("当前控制已结束") {
+                    return Err(reason);
+                }
+                if session.cancel.load(Ordering::Acquire) || !self.current(epoch) {
+                    return Err("控制已交还".into());
+                }
+                return Ok((session.cancel.clone(), session.handoff.clone()));
             }
-            return Ok((session.cancel.clone(), session.handoff.clone()));
+            active.take();
         }
-        active.take();
+        let approved = self
+            .overlay
+            .approve(epoch, || self.current(epoch))
+            .inspect_err(|_| {
+                (control.retire)(epoch);
+            })?;
+        if !self.current(epoch) {
+            return Err("本次开跑许可已撤回".into());
+        }
         let state = match self.light.load(Ordering::Acquire) {
             1 => GlowVisualState::ActiveMonochrome,
             2 => GlowVisualState::ActiveFlowing,
-            _ => GlowVisualState::Hidden,
+            _ if !self.overlay.border_enabled() => GlowVisualState::Hidden,
+            _ => {
+                (control.retire)(epoch);
+                return Err("屏幕提示未启用，本次不接管".into());
+            }
         };
-        let session = match Active::start(control, epoch, &self.hotkey, state) {
+        let session = match Active::start(control, epoch, &self.hotkey, state, approved) {
             Ok(session) => session,
             Err(reason) => {
-                drop(active);
                 if !reason.starts_with("user_control:") {
                     (control.retire)(epoch);
                 }
                 return Err(reason);
             }
         };
+        if let Err(reason) = self
+            .overlay
+            .present(epoch, session.panel_fault(control), || {
+                self.current(epoch) && !session.cancel.load(Ordering::Acquire)
+            })
+        {
+            if let Some(diagnostic) = session.handoff.diagnostic("显示控制小窗") {
+                return Err(diagnostic);
+            }
+            (control.retire)(epoch);
+            return Err(reason);
+        }
+        let mut active = self.active.lock().map_err(|_| "接管监视不可用")?;
         if let Some(reason) = session.handoff.diagnostic("进入操作状态") {
             return Err(reason);
         }
-        if !self.current(epoch) {
+        if !self.current(epoch) || session.cancel.load(Ordering::Acquire) {
             return Err("控制已交还".into());
         }
         let signals = (session.cancel.clone(), session.handoff.clone());
         *active = Some(session);
+        self.overlay.confirm_started(epoch, approved);
         Ok(signals)
     }
 }
@@ -299,6 +344,18 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
     }
 
     fn inspect_step_checked(&self, step: &Step) -> aerodesk_protocol::TargetInspection {
+        let live = self.active.try_lock().is_ok_and(|guard| {
+            guard.as_ref().is_some_and(|session| {
+                self.current(session.epoch) && !session.cancel.load(Ordering::Acquire)
+            })
+        });
+        if !live {
+            return aerodesk_protocol::TargetInspection::Unavailable {
+                code: ErrorCode::StaleRef,
+                next: NextHint::Reobserve,
+                reason: "当前没有已开始的控制会话，请先观察或列窗".into(),
+            };
+        }
         self.inspect_action(step)
     }
 
@@ -314,12 +371,32 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
         if request.root.is_some() {
             return failure(epoch, ErrorCode::InvalidParams, "暂不支持指定子树");
         }
+        if request.copy_to_clipboard
+            && request.view != ObserveView::Image
+            && request.region.is_none()
+        {
+            return failure(
+                epoch,
+                ErrorCode::InvalidParams,
+                "复制图片需要指定图片模式或局部范围",
+            );
+        }
+        let (cancel, handoff) = match self.activate(epoch) {
+            Ok(signals) => signals,
+            Err(error) if error.starts_with("user_control:") => {
+                return failure(epoch, ErrorCode::UserControl, error)
+            }
+            Err(error) if error.starts_with("busy:") => {
+                return failure(epoch, ErrorCode::Busy, error)
+            }
+            Err(error) => return failure(epoch, ErrorCode::InternalError, error),
+        };
         let Ok(mut work) = self.work.try_lock() else {
             return failure(epoch, ErrorCode::Busy, "另一项桌面操作正在执行");
         };
         work.snapshot = None;
         work.inspected = None;
-        let target = match Target::foreground() {
+        let target = match Target::resolve_observe_target(request.window_id.as_deref()) {
             Ok(target) => target,
             Err(error) if error.starts_with("hard_forbidden:") => {
                 return failure(epoch, ErrorCode::HardForbidden, error)
@@ -335,13 +412,6 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
         }
         let Some(bounds) = crop(target.window.bounds, request.region) else {
             return failure(epoch, ErrorCode::InvalidParams, "裁切范围超出当前窗口");
-        };
-        let (cancel, handoff) = match self.activate(epoch) {
-            Ok(signals) => signals,
-            Err(error) if error.starts_with("user_control:") => {
-                return failure(epoch, ErrorCode::UserControl, error)
-            }
-            Err(error) => return failure(epoch, ErrorCode::InternalError, error),
         };
         let stopped = || cancel.load(Ordering::Acquire) || !self.current(epoch);
         let user_control = || {
@@ -368,41 +438,43 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
             DetailLevel::Full => 96,
         };
         let mut note = None;
-        let (elements, truncated) =
-            if request.view != ObserveView::Image && request.region.is_none() {
-                let pid = target.window.pid;
-                let now = Instant::now();
-                work.cooling_down.retain(|_, until| *until > now);
-                let inspection = if work.cooling_down.contains_key(&pid) {
-                    Err("刚才这个窗口的控件读取超时".into())
-                } else {
-                    let budget = Duration::from_millis(1400);
-                    let attempt = work.reader.inspect(&snapshot, limit, budget);
-                    if attempt.is_err() && now.elapsed() >= budget && !stopped() {
-                        work.cooling_down
-                            .insert(pid, Instant::now() + Duration::from_secs(5));
-                    }
-                    attempt
-                };
-                match inspection {
-                    Ok((window, elements, truncated))
-                        if window.hwnd == target.window.hwnd && window.pid == target.window.pid =>
-                    {
-                        (elements, truncated)
-                    }
-                    Ok(_) => return stale("控件和前台窗口不一致"),
-                    Err(error) if error.starts_with("hard_forbidden:") => {
-                        return failure(epoch, ErrorCode::HardForbidden, error)
-                    }
-                    Err(error) if error.starts_with("stale_ref:") => return stale(&error),
-                    Err(_) => {
-                        note = Some("控件读取不可用，仅返回图片".to_string());
-                        (Vec::new(), true)
-                    }
-                }
+        let (elements, truncated) = if request.view != ObserveView::Image
+            && request.region.is_none()
+            && !target.is_non_activating_tool()
+        {
+            let pid = target.window.pid;
+            let now = Instant::now();
+            work.cooling_down.retain(|_, until| *until > now);
+            let inspection = if work.cooling_down.contains_key(&pid) {
+                Err("刚才这个窗口的控件读取超时".into())
             } else {
-                (Vec::new(), false)
+                let budget = Duration::from_millis(1400);
+                let attempt = work.reader.inspect(&snapshot, limit, budget);
+                if attempt.is_err() && now.elapsed() >= budget && !stopped() {
+                    work.cooling_down
+                        .insert(pid, Instant::now() + Duration::from_secs(5));
+                }
+                attempt
             };
+            match inspection {
+                Ok((window, elements, truncated))
+                    if window.hwnd == target.window.hwnd && window.pid == target.window.pid =>
+                {
+                    (elements, truncated)
+                }
+                Ok(_) => return stale("控件和前台窗口不一致"),
+                Err(error) if error.starts_with("hard_forbidden:") => {
+                    return failure(epoch, ErrorCode::HardForbidden, error)
+                }
+                Err(error) if error.starts_with("stale_ref:") => return stale(&error),
+                Err(_) => {
+                    note = Some("控件读取不可用，仅返回图片".to_string());
+                    (Vec::new(), true)
+                }
+            }
+        } else {
+            (Vec::new(), false)
+        };
         if stopped() {
             return user_control();
         }
@@ -432,6 +504,16 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
         if !target.current(needs_focus) {
             return stale("获取结果时前台或输入焦点已改变");
         }
+        if request.copy_to_clipboard {
+            let active =
+                || !stopped() && self.overlay.connected(epoch) && target.current(needs_focus);
+            if let Err(reason) = self.copy_snapshot(epoch, &snapshot, None, active) {
+                if reason.starts_with("stale_ref:") {
+                    return stale(&reason);
+                }
+                return failure(epoch, ErrorCode::InternalError, reason);
+            }
+        }
         let window = target.window.clone();
         if image.is_none() {
             self.pictures.forget_before(epoch);
@@ -445,6 +527,9 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
         });
         ObserveResult {
             ok: true,
+            page_url: None,
+            copied_to_clipboard: request.copy_to_clipboard,
+            skill_hints: Vec::new(),
             snapshot_id: Some(snapshot),
             control_epoch: Some(epoch),
             window: Some(window),
@@ -662,16 +747,51 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
         }
     }
 
+    fn update_visual_banner(&self, update: VisualBannerUpdate) {
+        if self.current(update.epoch) {
+            self.overlay.update(update);
+        }
+    }
+
+    fn mark_visual_release(&self, epoch: u64) {
+        self.overlay.mark_release(epoch);
+    }
+
+    fn set_remote_control_hold(&self, active: bool, _reason: Option<&str>) {
+        self.overlay.set_hold(active);
+        if let Some(control) = self.control.get() {
+            let epoch = control.epoch.load(Ordering::Acquire);
+            self.pictures.set_remote_hold(active, epoch);
+            if active {
+                if let Ok(current) = self.active.try_lock() {
+                    if let Some(session) = current.as_ref() {
+                        session.cancel.store(true, Ordering::Release);
+                        session.hide();
+                    }
+                }
+                self.overlay.finish_before(epoch.saturating_add(1), true);
+            }
+        }
+    }
+
     fn emergency_stop_and_release_keys(&self, new_epoch: u64) {
         self.pictures.forget_before(new_epoch);
+        let mut interrupted = true;
         if let Ok(mut active) = self.active.lock() {
             if active.as_ref().is_some_and(|state| state.epoch < new_epoch) {
+                if let Some(session) = active.as_ref() {
+                    interrupted = session.cancel.swap(true, Ordering::AcqRel)
+                        || session.handoff.detected()
+                        || session.handoff.failed();
+                    session.hide();
+                }
                 if let Some(control) = self.control.get() {
                     (control.interrupt)();
                 }
                 active.take();
             }
         }
+        self.overlay.finish_before(new_epoch, interrupted);
         if let Ok(mut work) = self.work.try_lock() {
             if work
                 .snapshot

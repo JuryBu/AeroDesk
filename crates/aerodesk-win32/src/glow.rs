@@ -11,18 +11,17 @@ use std::time::{Duration, Instant};
 use windows::core::{w, Error, BOOL, PCWSTR};
 use windows::Win32::Foundation::{
     COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, TRUE, WAIT_FAILED,
-    WAIT_OBJECT_0, WPARAM,
+    WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::DwmFlush;
-use windows::Win32::Graphics::Gdi::UpdateWindow;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateSolidBrush, DeleteDC, DeleteObject,
-    EndPaint, EnumDisplayMonitors, FillRect, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, HMONITOR,
-    PAINTSTRUCT,
+    EndPaint, EnumDisplayMonitors, FillRect, RedrawWindow, SelectObject, UpdateWindow,
+    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
+    HBITMAP, HDC, HGDIOBJ, HMONITOR, PAINTSTRUCT, RDW_INVALIDATE, RDW_NOERASE, RDW_UPDATENOW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{CreateEventW, SetEvent, INFINITE};
+use windows::Win32::System::Threading::{CreateEventW, SetEvent};
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -37,6 +36,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, GWL_EXSTYLE};
+
+mod flow;
+mod frame;
+
+use self::flow::{FlowStrip, PaintRegistration, Side};
+use self::frame::{wait_millis, FrameClock};
 
 const CLASS_NAME: PCWSTR = w!("AeroDesk.Glow.Border");
 const MAX_STRIP_PIXELS: usize = 4 * 1024 * 1024;
@@ -55,6 +60,7 @@ pub struct Glow {
 impl Glow {
     pub fn start(
         cancel: Arc<AtomicBool>,
+        flowing: bool,
         on_loss: impl FnOnce() + Send + 'static,
     ) -> Result<Self, String> {
         let event = unsafe { CreateEventW(None, false, false, PCWSTR::null()) }
@@ -73,7 +79,7 @@ impl Glow {
                 let mut ready = Some(ready_tx);
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let class = WindowClass::register()?;
-                    run(&class, &worker_request, &mut ready)
+                    run(&class, &worker_request, flowing, &mut ready)
                 }))
                 .unwrap_or_else(|_| Err("荧光线程异常退出".into()));
                 if let Some(channel) = ready {
@@ -169,17 +175,25 @@ fn verify_borders<Border>(
 fn run(
     class: &WindowClass,
     requested: &Requested,
+    flowing: bool,
     ready: &mut Option<mpsc::Sender<Result<(), String>>>,
 ) -> Result<(), String> {
     let mut windows = Vec::new();
     let handles = [requested.handle()];
+    let mut clock = flowing.then(|| FrameClock::new(Instant::now()));
     while requested.visible() {
         if !dispatch_messages() {
             return Err("荧光窗口已被关闭".into());
         }
+        if !requested.visible() {
+            return Ok(());
+        }
         let layout_changed = LAYOUT_CHANGED.with(Cell::take);
         if windows.is_empty() || layout_changed {
-            let replacement = show_borders(class, requested)?;
+            if let Some(clock) = &clock {
+                flow::set_elapsed(clock.elapsed_at(Instant::now()));
+            }
+            let replacement = show_borders(class, requested, flowing)?;
             if !requested.visible() {
                 return Ok(());
             }
@@ -192,20 +206,42 @@ fn run(
             if !requested.visible() {
                 return Ok(());
             }
+            if let Some(clock) = &mut clock {
+                clock.drawn(Instant::now());
+            }
             if let Some(channel) = ready.take() {
                 if channel.send(Ok(())).is_err() {
                     return Ok(());
                 }
             }
+        } else if let Some(clock) = &mut clock {
+            let elapsed = clock.elapsed_at(Instant::now());
+            if clock.due(elapsed) {
+                flow::set_elapsed(elapsed);
+                for window in &windows {
+                    if !requested.visible() {
+                        return Ok(());
+                    }
+                    window.repaint()?;
+                }
+                clock.drawn(Instant::now());
+            }
         }
         if PAINT_FAILED.with(Cell::take) {
             return Err("荧光窗口绘制失败".into());
         }
+        if !requested.visible() {
+            return Ok(());
+        }
+        let timeout = wait_millis(clock.as_ref(), Instant::now);
         let wake = unsafe {
-            MsgWaitForMultipleObjectsEx(Some(&handles), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+            MsgWaitForMultipleObjectsEx(Some(&handles), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
         };
         if wake == WAIT_FAILED {
             return Err(format!("等待荧光消息失败：{}", Error::from_thread()));
+        }
+        if wake == WAIT_TIMEOUT && flowing {
+            continue;
         }
         if wake.0 > WAIT_OBJECT_0.0 + 1 {
             return Err(format!("意外的荧光等待结果：{}", wake.0));
@@ -239,7 +275,11 @@ unsafe extern "system" fn border_proc(
             let mut paint = PAINTSTRUCT::default();
             let dc = BeginPaint(window, &mut paint);
             let color = GetWindowLongPtrW(window, GWLP_USERDATA);
-            if color != 0 {
+            if color == flow::PAINT_SLOT {
+                if dc.is_invalid() || !flow::paint(window, dc) {
+                    PAINT_FAILED.with(|failed| failed.set(true));
+                }
+            } else if color != 0 {
                 let brush = CreateSolidBrush(COLORREF(color as u32));
                 if dc.is_invalid() || brush.is_invalid() || FillRect(dc, &paint.rcPaint, brush) == 0
                 {
@@ -312,7 +352,7 @@ impl WindowClass {
             )
         }
         .map_err(|error| format!("创建荧光边条失败：{error}"))?;
-        Ok(BorderWindow(window))
+        Ok(BorderWindow(window, None))
     }
 }
 
@@ -322,9 +362,34 @@ impl Drop for WindowClass {
     }
 }
 
-struct BorderWindow(HWND);
+struct BorderWindow(HWND, Option<PaintRegistration>);
 
 impl BorderWindow {
+    fn attach_flow(&mut self, strip: FlowStrip) -> Result<(), String> {
+        self.1 = Some(PaintRegistration::new(self.0, strip));
+        unsafe { SetWindowLongPtrW(self.0, GWLP_USERDATA, flow::PAINT_SLOT) };
+        if unsafe { GetWindowLongPtrW(self.0, GWLP_USERDATA) } != flow::PAINT_SLOT {
+            return Err("设置流光边条绘制数据失败".into());
+        }
+        Ok(())
+    }
+
+    fn repaint(&self) -> Result<(), String> {
+        if !unsafe {
+            RedrawWindow(
+                Some(self.0),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_NOERASE | RDW_UPDATENOW,
+            )
+        }
+        .as_bool()
+        {
+            return Err("未能刷新流光边条".into());
+        }
+        Ok(())
+    }
+
     fn exclude_from_capture(&self) -> Result<(), String> {
         unsafe { SetWindowDisplayAffinity(self.0, WDA_EXCLUDEFROMCAPTURE) }
             .map_err(|error| format!("设置荧光边条抓屏排除失败：{error}"))?;
@@ -380,18 +445,34 @@ impl Drop for BorderWindow {
     }
 }
 
-fn show_borders(class: &WindowClass, requested: &Requested) -> Result<Vec<BorderWindow>, String> {
+fn show_borders(
+    class: &WindowClass,
+    requested: &Requested,
+    flowing: bool,
+) -> Result<Vec<BorderWindow>, String> {
+    if flowing {
+        return uniform_borders(class, requested, true);
+    }
     match per_pixel_borders(class, requested) {
         Err(error) if error.starts_with("设置荧光边条抓屏排除失败") => {
-            uniform_borders(class, requested)
+            uniform_borders(class, requested, false)
         }
         other => other,
+    }
+}
+
+fn band_thickness(depth: i32, core: i32, inset: i32) -> i32 {
+    if inset == 0 {
+        core
+    } else {
+        ((depth - core + 11) / 12).min(depth - 1 - inset)
     }
 }
 
 fn uniform_borders(
     class: &WindowClass,
     requested: &Requested,
+    flowing: bool,
 ) -> Result<Vec<BorderWindow>, String> {
     let mut windows = Vec::new();
     for screen in monitors()? {
@@ -418,21 +499,27 @@ fn uniform_borders(
             if inner.width <= 0 || inner.height <= 0 {
                 break;
             }
-            let size = if inset == 0 {
-                core
-            } else {
-                ((depth - core + 11) / 12).min(depth - 1 - inset)
-            };
+            let size = band_thickness(depth, core, inset);
             let color = if inset == 0 { 0x00a098e5 } else { 0x00c4bcf5 };
             let opacity = (palette[(inset + (size - 1) / 2) as usize] >> 24) as u8;
-            for strip in inner.strips(size) {
+            for (side, strip) in [Side::Top, Side::Bottom, Side::Left, Side::Right]
+                .into_iter()
+                .zip(inner.strips(size))
+            {
                 if strip.width == 0 || strip.height == 0 || opacity == 0 {
                     continue;
                 }
+                if flowing && !requested.visible() {
+                    return Ok(Vec::new());
+                }
                 let origin = inner.origin(strip);
-                let window = class.create(origin)?;
+                let mut window = class.create(origin)?;
+                if flowing {
+                    window.attach_flow(FlowStrip::new(screen, side, strip, inset, depth))?;
+                } else {
+                    unsafe { SetWindowLongPtrW(window.0, GWLP_USERDATA, color) };
+                }
                 unsafe {
-                    SetWindowLongPtrW(window.0, GWLP_USERDATA, color);
                     SetWindowPos(
                         window.0,
                         Some(HWND_TOPMOST),

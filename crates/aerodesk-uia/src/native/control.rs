@@ -7,7 +7,8 @@ use std::time::Instant;
 use windows::core::{Interface, BSTR};
 use windows::Win32::UI::Accessibility::{
     IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationSelectionItemPattern,
-    IUIAutomationValuePattern, UIA_InvokePatternId, UIA_SelectionItemPatternId, UIA_ValuePatternId,
+    IUIAutomationTogglePattern, IUIAutomationValuePattern, ToggleState, ToggleState_On,
+    UIA_InvokePatternId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
     UIA_PATTERN_ID,
 };
 
@@ -153,12 +154,7 @@ impl Observed {
             None
         };
         let selected = if needs_selection {
-            let pattern = selection_pattern(element)?;
-            Some(
-                unsafe { pattern.CurrentIsSelected() }
-                    .map_err(|error| ui_error("读回控件的选中状态", error))?
-                    .as_bool(),
-            )
+            Some(read_selected_or_toggled(element)?)
         } else {
             None
         };
@@ -293,6 +289,36 @@ fn selection_pattern(
     pattern(element, UIA_SelectionItemPatternId, "SelectionItemPattern")
 }
 
+fn toggle_state_is_selected(state: ToggleState) -> bool {
+    state == ToggleState_On
+}
+
+fn read_selected_or_toggled(element: &IUIAutomationElement) -> Result<bool, String> {
+    match unsafe {
+        element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+    } {
+        Ok(pattern) => Ok(unsafe { pattern.CurrentIsSelected() }
+            .map_err(|error| ui_error("读回控件的选中状态", error))?
+            .as_bool()),
+        Err(error) if missing_pattern(&error) => {
+            match unsafe {
+                element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+            } {
+                Ok(toggle) => {
+                    let state = unsafe { toggle.CurrentToggleState() }
+                        .map_err(|error| ui_error("读回控件的勾选状态", error))?;
+                    Ok(toggle_state_is_selected(state))
+                }
+                Err(toggle_error) if missing_pattern(&toggle_error) => {
+                    Err(unsupported("控件不支持 SelectionItemPattern 或 TogglePattern"))
+                }
+                Err(toggle_error) => Err(ui_error("TogglePattern", toggle_error)),
+            }
+        }
+        Err(error) => Err(ui_error("SelectionItemPattern", error)),
+    }
+}
+
 fn value_pattern(element: &IUIAutomationElement) -> Result<IUIAutomationValuePattern, String> {
     pattern(element, UIA_ValuePatternId, "ValuePattern")
 }
@@ -358,5 +384,13 @@ mod tests {
             ..Conditions::default()
         };
         assert!(changed.verify_invocation(&initial).is_ok());
+    }
+
+    #[test]
+    fn toggle_pattern_fallback_maps_only_on_state_to_selected() {
+        use windows::Win32::UI::Accessibility::{ToggleState_Indeterminate, ToggleState_Off};
+        assert!(toggle_state_is_selected(ToggleState_On));
+        assert!(!toggle_state_is_selected(ToggleState_Off));
+        assert!(!toggle_state_is_selected(ToggleState_Indeterminate));
     }
 }

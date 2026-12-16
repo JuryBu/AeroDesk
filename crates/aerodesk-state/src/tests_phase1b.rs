@@ -159,6 +159,11 @@ impl DesktopBackend for Phase1BMockBackend {
                     value_preview: Some(self.inbox.lock().unwrap().draft_text.clone()),
                     editable: true,
                     focused: true,
+                    enabled: None,
+                    selected: None,
+                    checked: None,
+                    expanded: None,
+                    aria_role: None,
                     bounds: [10, 50, 400, 120],
                 },
                 UiElementSummary {
@@ -168,9 +173,15 @@ impl DesktopBackend for Phase1BMockBackend {
                     value_preview: None,
                     editable: false,
                     focused: false,
+                    enabled: None,
+                    selected: None,
+                    checked: None,
+                    expanded: None,
+                    aria_role: None,
                     bounds: [420, 50, 80, 32],
                 },
             ],
+            page_url: None,
             image: Some(ImagePayload {
                 image_id: "img_full".into(),
                 mime_type: "image/png".into(),
@@ -180,6 +191,8 @@ impl DesktopBackend for Phase1BMockBackend {
                 scale: [2.0, 2.0],
                 data_base64: "AAAA".into(),
             }),
+            copied_to_clipboard: false,
+            skill_hints: Vec::new(),
             truncated: false,
             code: None,
             message: None,
@@ -270,6 +283,7 @@ impl DesktopBackend for Phase1BMockBackend {
             ok: true,
             windows,
             tray_items,
+            skill_hints: Vec::new(),
             control_epoch: Some(control_epoch),
             code: None,
             message: None,
@@ -294,6 +308,7 @@ impl DesktopBackend for Phase1BMockBackend {
                 data_base64: "BBBB".into(),
             }),
             ocr_text: None,
+            copied_to_clipboard: req.copy_to_clipboard,
             code: None,
             message: None,
             next: None,
@@ -323,6 +338,7 @@ impl DesktopBackend for Phase1BMockBackend {
                 bounds: [0, 0, 1000, 700],
             }),
             reused: req.reuse_existing,
+            skill_hints: Vec::new(),
             control_epoch: Some(control_epoch),
             code: None,
             message: None,
@@ -857,6 +873,7 @@ fn windows_zoom_pixel_mapping_epoch_invalidation_and_no_silent_control_fallback(
                     params: serde_json::to_value(WindowsRequest {
                         query: Some("草稿".into()),
                         include_tray: false,
+                        scope: None,
                     })
                     .unwrap(),
                     caller: Some(caller_a.clone()),
@@ -915,6 +932,8 @@ fn windows_zoom_pixel_mapping_epoch_invalidation_and_no_silent_control_fallback(
                         region: [100, 40, 200, 120],
                         detail: DetailLevel::Normal,
                         ocr: false,
+                        copy_to_clipboard: false,
+                        scope: None,
                     })
                     .unwrap(),
                     caller: Some(caller_a.clone()),
@@ -1035,6 +1054,8 @@ fn windows_zoom_pixel_mapping_epoch_invalidation_and_no_silent_control_fallback(
                         region: [0, 0, 100, 100],
                         detail: DetailLevel::Normal,
                         ocr: false,
+                        copy_to_clipboard: false,
+                        scope: None,
                     })
                     .unwrap(),
                     caller: Some(caller_a.clone()),
@@ -1110,6 +1131,8 @@ fn idle_stale_zoom_never_claims_desktop_launch_is_idempotent_and_restricted_reje
                         region: [0, 0, 50, 50],
                         detail: DetailLevel::Normal,
                         ocr: false,
+                        copy_to_clipboard: false,
+                        scope: None,
                     })
                     .unwrap(),
                     caller: Some(codex.clone()),
@@ -1410,6 +1433,8 @@ fn idle_stale_zoom_never_claims_desktop_launch_is_idempotent_and_restricted_reje
                 region: [10, 10, 100, 100],
                 detail: DetailLevel::Normal,
                 ocr: false,
+                copy_to_clipboard: false,
+                scope: None,
             })
             .unwrap(),
             caller: Some(CallerCard::new("codex", "conv-codex", Some("Codex".into()), true)),
@@ -1429,14 +1454,7 @@ fn idle_stale_zoom_never_claims_desktop_launch_is_idempotent_and_restricted_reje
                 ok: true,
                 snapshot_id: Some("s1".into()),
                 control_epoch: Some(control_epoch),
-                window: None,
-                elements: Vec::new(),
-                image: None,
-                truncated: false,
-                code: None,
-                message: None,
-                next: None,
-                owner: None,
+                ..Default::default()
             }
         }
         fn check_hard_forbidden(&self, _t: &OperationTarget) -> Option<String> {
@@ -1752,6 +1770,7 @@ fn windows_registers_only_bound_tray_items_and_clears_them_on_release() {
                     params: serde_json::to_value(WindowsRequest {
                         query: None,
                         include_tray: true,
+                        scope: None,
                     })
                     .unwrap(),
                     caller: Some(caller.clone()),

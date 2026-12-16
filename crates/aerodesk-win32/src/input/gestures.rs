@@ -40,7 +40,8 @@ pub(crate) fn gesture(
     connected: impl Fn() -> bool,
     original_target: impl Fn() -> bool,
     hit: impl Fn([i32; 2]) -> bool,
-    mut before_press: impl FnMut() -> Result<(), String>,
+    mut before_move: impl FnMut() -> Result<(), String>,
+    mut before_press: impl FnMut(bool) -> Result<(), String>,
 ) -> Result<(), String> {
     let monitor = active_monitor(cancel)?;
     let _writer = monitor
@@ -59,6 +60,7 @@ pub(crate) fn gesture(
     } else {
         (None, None)
     };
+    let drag = matches!(&action, Gesture::Drag { .. });
     let check = |pressed_once| {
         monitor.check()?;
         if !is_input_desktop(desktop) {
@@ -70,7 +72,7 @@ pub(crate) fn gesture(
         }
         let own_modifiers = chord.as_ref().filter(|_| pressed_once);
         if keys::foreign_modifier_down(own_modifiers)
-            || ((chord.is_some() || !pressed_once) && pointer::button_down())
+            || ((!drag || !pressed_once) && pointer::button_down())
             || (!pressed_once && chord.as_ref().is_some_and(keys::Chord::primary_down))
         {
             monitor.interrupt(super::StopCause::HeldInput);
@@ -95,6 +97,7 @@ pub(crate) fn gesture(
     };
     let mut sequence = Sequence::new(&check, &hit, &pointer::cursor, &mut send);
     sequence.target = Some(&original_target);
+    sequence.before_move = Some(&mut before_move);
     sequence.before_press = Some(&mut before_press);
     let result = match (chord.as_ref(), screen) {
         (Some(chord), _) => chord.execute(&mut sequence),
@@ -152,9 +155,11 @@ struct Sequence<'run> {
     send: &'run mut dyn FnMut(&[Event]) -> usize,
     held: Vec<Press>,
     sent: bool,
+    sent_action: bool,
     pressed_once: bool,
     target: Option<&'run dyn Fn() -> bool>,
-    before_press: Option<&'run mut dyn FnMut() -> Result<(), String>>,
+    before_move: Option<&'run mut dyn FnMut() -> Result<(), String>>,
+    before_press: Option<&'run mut dyn FnMut(bool) -> Result<(), String>>,
 }
 
 impl<'run> Sequence<'run> {
@@ -171,8 +176,10 @@ impl<'run> Sequence<'run> {
             send,
             held: Vec::new(),
             sent: false,
+            sent_action: false,
             pressed_once: false,
             target: None,
+            before_move: None,
             before_press: None,
         }
     }
@@ -186,6 +193,12 @@ impl<'run> Sequence<'run> {
         if !releasing && self.target.is_some_and(|current| !current()) {
             return Err("stale_ref:输入前目标窗口或焦点已变化".into());
         }
+        if !self.sent && matches!(events, [Event::Move(_)]) {
+            self.check()?;
+            if let Some(validate) = self.before_move.as_mut() {
+                validate()?;
+            }
+        }
         if matches!(
             events.first(),
             Some(Event::Down(Press::Button(_)) | Event::Vertical(_) | Event::Horizontal(_))
@@ -194,8 +207,13 @@ impl<'run> Sequence<'run> {
             [Event::Down(Press::Key(_)), Event::Up(Press::Key(_))]
         ) {
             self.check()?;
+            let repeat_click = self.pressed_once
+                && matches!(
+                    events,
+                    [Event::Down(Press::Button(_)), Event::Up(Press::Button(_))]
+                );
             if let Some(validate) = self.before_press.as_mut() {
-                validate()?;
+                validate(!repeat_click)?;
             }
         }
         if let Anchor::Approach(at) | Anchor::At(at) = anchor {
@@ -217,6 +235,7 @@ impl<'run> Sequence<'run> {
             self.sent = true;
         }
         for event in events.iter().take(accepted) {
+            self.sent_action |= !matches!(event, Event::Move(_));
             match *event {
                 Event::Down(press) => {
                     self.held.push(press);
@@ -246,7 +265,12 @@ impl<'run> Sequence<'run> {
         });
         result.map_err(|reason| {
             let release_failed = !self.release_held();
-            let prefix = if self.sent { "unknown: " } else { "" };
+            let stale_before_action = !self.sent_action && reason.starts_with("stale_ref:");
+            let prefix = if self.sent && !stale_before_action {
+                "unknown: "
+            } else {
+                ""
+            };
             let note = if release_failed {
                 "，本次剩余键钮抬起未入队"
             } else {

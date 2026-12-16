@@ -93,9 +93,11 @@ fn probe_notify_icon_rect(hwnd: HWND, uid: u32) -> Option<[i32; 4]> {
 }
 
 fn is_tray_host_class(cls: &str) -> bool {
+    let lower = cls.to_ascii_lowercase();
     cls == "Electron_NotifyIconHostWindow"
-        || cls.contains("NotifyIcon")
-        || cls.contains("TrayIcon")
+        || lower.contains("notifyicon")
+        || lower.contains("trayicon")
+        || lower.contains("tray_icon")
 }
 
 const GATE_PENDING: u8 = 0;
@@ -340,9 +342,25 @@ fn is_shell_class(cls: &str) -> bool {
     )
 }
 
-/// Strict leading-name match only:
+fn split_brand_segments(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    for chunk in text.split(['·', '•', '|', '—', '–']) {
+        for sub in chunk.split(" - ") {
+            let norm = sub.trim().to_lowercase();
+            if norm.chars().count() >= 2 && !parts.contains(&norm) {
+                parts.push(norm);
+            }
+        }
+    }
+    parts
+}
+
+/// Strict leading-name or bilingual brand-segment match only:
 /// - Exact match of `stem` (e.g. `"QQ"`, `"OneDrive"`, `"ChatGPT"`) or exact live window title;
-/// - Or standard Windows tray delimiter prefix `"<stem>:"`, `"<stem>："`, `"<stem> -"` (never loose space-suffix like `"App Helper"`).
+/// - Standard Windows tray delimiter prefix `"<stem>:"`, `"<stem>："`, `"<stem> -"`, `"<stem> ·"`, `"<stem> |"`
+///   (never loose space-suffix like `"App Helper"`);
+/// - Exact unordered bilingual segment set match against a live window title (e.g. `"DemoApp · 示例应用"` ↔ `"示例应用 · DemoApp"`),
+///   or an exact full segment of a multi-segment live window title (protected by strict outer bidirectional uniqueness).
 fn label_strictly_matches_group(label: &str, group: &RunningAppGroup) -> bool {
     let lower = label.trim().to_lowercase();
     if lower.is_empty() {
@@ -358,6 +376,11 @@ fn label_strictly_matches_group(label: &str, group: &RunningAppGroup) -> bool {
                 || rest.starts_with(" -")
                 || rest.starts_with('-')
                 || rest.starts_with(" —")
+                || rest.starts_with(" ·")
+                || rest.starts_with('·')
+                || rest.starts_with(" •")
+                || rest.starts_with(" |")
+                || rest.starts_with('|')
                 || rest.starts_with('(')
                 || rest.starts_with('（')
             {
@@ -365,9 +388,29 @@ fn label_strictly_matches_group(label: &str, group: &RunningAppGroup) -> bool {
             }
         }
     }
+    let label_segs = split_brand_segments(&lower);
     group.titles.iter().any(|t| {
         let tl = t.trim().to_lowercase();
-        tl.len() >= 2 && lower == tl
+        if tl.len() < 2 {
+            return false;
+        }
+        if lower == tl {
+            return true;
+        }
+        let title_segs = split_brand_segments(&tl);
+        if title_segs.len() >= 2 {
+            // Exact unordered bilingual segment match (e.g. "App · 应用" <-> "应用 · App")
+            if label_segs.len() == title_segs.len()
+                && label_segs.iter().all(|s| title_segs.contains(s))
+            {
+                return true;
+            }
+            // Single-segment tray tooltip matching one complete brand segment of the titled window
+            if label_segs.len() == 1 && title_segs.iter().any(|s| s == &lower) {
+                return true;
+            }
+        }
+        false
     })
 }
 
@@ -696,7 +739,11 @@ fn enumerate_running_apps(allowed: &impl Fn() -> bool) -> Result<Vec<RunningAppG
         });
 
         let has_frame = style & (WS_CAPTION.0 | WS_THICKFRAME.0) != 0;
-        if is_vis {
+        let meaningful_visible = is_vis
+            && (has_frame
+                || !title.is_empty()
+                || bounds_opt.is_some_and(|b| b[2] >= 32 && b[3] >= 32));
+        if meaningful_visible {
             group.has_visible_window = true;
             if let Some(brand) = window_brand(&title) {
                 group.visible_brands.insert(brand);
@@ -1125,6 +1172,25 @@ fn matches_shell_query(item: &ShellTrayItem, query: &str) -> bool {
             .app
             .as_deref()
             .is_some_and(|a| a.to_lowercase().contains(query))
+}
+
+/// Finds a unique live local executable path matching `exe_name` across currently running
+/// non-Explorer desktop apps (including tray-hosted portable apps not present in PATH/System32).
+/// Returns `Ok(None)` if zero or multiple distinct paths match (never guesses).
+pub(super) fn find_unique_running_image_path(
+    exe_name: &str,
+    allowed: &impl Fn() -> bool,
+) -> Result<Option<PathBuf>, ScanError> {
+    let groups = enumerate_running_apps(allowed)?;
+    let matches: Vec<PathBuf> = groups
+        .into_iter()
+        .filter(|g| g.app.eq_ignore_ascii_case(exe_name))
+        .map(|g| g.image_path)
+        .collect();
+    match matches.as_slice() {
+        [only] => Ok(Some(only.clone())),
+        _ => Ok(None),
+    }
 }
 
 /// Lists shell tray / overflow tray (and optionally taskbar) items with exact physical bounds.
@@ -2394,6 +2460,7 @@ pub(super) fn wake_tray_for_launch(
             effect: ActionEffect::Confirmed,
             window: Some(window),
             reused: true,
+            skill_hints: Vec::new(),
             control_epoch: Some(epoch),
             code: None,
             message: None,
@@ -2406,6 +2473,7 @@ pub(super) fn wake_tray_for_launch(
             effect: ActionEffect::None,
             window: None,
             reused: false,
+            skill_hints: Vec::new(),
             control_epoch: Some(epoch),
             code: Some(ErrorCode::UserControl),
             message: Some("桌面控制已撤销，未唤醒托盘应用".into()),
@@ -2418,6 +2486,7 @@ pub(super) fn wake_tray_for_launch(
             effect: ActionEffect::Partial,
             window: None,
             reused: false,
+            skill_hints: Vec::new(),
             control_epoch: Some(epoch),
             code: Some(ErrorCode::OutcomeUnknown),
             message: Some("已触发托盘唤醒随后控制中断，请核实原窗口".into()),
@@ -2430,6 +2499,7 @@ pub(super) fn wake_tray_for_launch(
             effect: ActionEffect::None,
             window: None,
             reused: false,
+            skill_hints: Vec::new(),
             control_epoch: Some(epoch),
             code: Some(ErrorCode::HardForbidden),
             message: Some(reason),
@@ -2442,6 +2512,7 @@ pub(super) fn wake_tray_for_launch(
             effect: ActionEffect::None,
             window: None,
             reused: false,
+            skill_hints: Vec::new(),
             control_epoch: Some(epoch),
             code: Some(ErrorCode::AmbiguousTarget),
             message: Some("同一程序有多个窗口，请先列窗按编号选择".into()),
@@ -2454,6 +2525,7 @@ pub(super) fn wake_tray_for_launch(
             effect: ActionEffect::None,
             window: None,
             reused: false,
+            skill_hints: Vec::new(),
             control_epoch: Some(epoch),
             code: Some(ErrorCode::StaleRef),
             message: Some(reason),
@@ -2466,6 +2538,7 @@ pub(super) fn wake_tray_for_launch(
             effect: ActionEffect::Unverified,
             window: None,
             reused: false,
+            skill_hints: Vec::new(),
             control_epoch: Some(epoch),
             code: Some(ErrorCode::OutcomeUnknown),
             message: Some(reason),
@@ -2814,5 +2887,33 @@ mod tests {
             select_open_main_menu_item(&dup_items, menu_bounds, "demochat"),
             MenuSelection::NoClearMatch
         );
+    }
+
+    #[test]
+    fn bilingual_tray_labels_and_tauri_tray_host_class_match_without_space_false_positives() {
+        assert!(is_tray_host_class("tray_icon_app"));
+        assert!(is_tray_host_class("Electron_NotifyIconHostWindow"));
+        assert!(!is_tray_host_class("Tauri Window"));
+
+        let group = RunningAppGroup {
+            app: "DemoLink.exe".into(),
+            image_path: PathBuf::from(r"C:\Apps\DemoLink.exe"),
+            stem: "demolink".into(),
+            primary_pid: 100,
+            titles: vec!["示例连线 · DemoLink".into()],
+            visible_brands: HashSet::new(),
+            best_hidden: None,
+            has_tray_host: true,
+            has_titled_window: true,
+            has_visible_window: false,
+            verified_notify_icons: Vec::new(),
+        };
+
+        assert!(label_strictly_matches_group("DemoLink · 示例连线", &group));
+        assert!(label_strictly_matches_group("示例连线 · DemoLink", &group));
+        assert!(label_strictly_matches_group("示例连线", &group));
+        assert!(label_strictly_matches_group("DemoLink", &group));
+        assert!(!label_strictly_matches_group("DemoLink Helper", &group));
+        assert!(!label_strictly_matches_group("示例", &group));
     }
 }

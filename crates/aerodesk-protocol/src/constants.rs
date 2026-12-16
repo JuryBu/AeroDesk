@@ -189,6 +189,7 @@ pub struct DataPaths {
     pub bridge_ops_file: PathBuf,
     pub stopped_marker_file: PathBuf,
     pub daemon_state_file: PathBuf,
+    pub skills_file: PathBuf,
 }
 
 impl DataPaths {
@@ -199,6 +200,7 @@ impl DataPaths {
             bridge_ops_file: root.join("mcp-bridge-ops.json"),
             stopped_marker_file: root.join("user-stopped.flag"),
             daemon_state_file: root.join("daemon-runtime.json"),
+            skills_file: root.join("skills.json"),
             root,
         }
     }

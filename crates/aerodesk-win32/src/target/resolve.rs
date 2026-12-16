@@ -459,12 +459,23 @@ pub(super) fn resolve(
                 found
             } else {
                 let path = std::env::var_os("PATH").unwrap_or_default();
-                search_group(std::env::split_paths(&path), name, with_document, allowed)?
-                    .ok_or_else(|| {
-                        ResolveError::invalid(
-                            "系统目录和本地 PATH 无法解析这个应用名，请指定实际 .exe 的绝对路径",
-                        )
-                    })?
+                if let Some(found) =
+                    search_group(std::env::split_paths(&path), name, with_document, allowed)?
+                {
+                    found
+                } else {
+                    match super::shell::find_unique_running_image_path(name, allowed) {
+                        Ok(Some(live_path)) => checked_executable(&live_path, name, with_document)?,
+                        Err(super::catalog::ScanError::Stopped) => {
+                            return Err(ResolveError::invalid("控制已撤销，未解析应用路径"))
+                        }
+                        _ => {
+                            return Err(ResolveError::invalid(
+                                "系统目录、本地 PATH 与当前运行进程中均无法唯一解析这个应用名，请指定实际 .exe 的绝对路径",
+                            ))
+                        }
+                    }
+                }
             }
         }
     };

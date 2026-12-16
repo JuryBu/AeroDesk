@@ -1,6 +1,6 @@
 use super::{
-    current_name, editability, element_bounds, label, name_anchored, role_name, stale, ui_error,
-    usable, NativeUia, NodeKey, RuntimeId, WindowKey,
+    current_name, editability, element_bounds, label, name_anchored, read_element_states,
+    role_name, stale, ui_error, usable, NativeUia, NodeKey, RuntimeId, WindowKey,
 };
 use aerodesk_protocol::{ElementRef, UiElementSummary};
 use windows::Win32::Foundation::POINT;
@@ -46,6 +46,7 @@ impl NativeUia {
         let bounds = hit_bounds(&element, point)?;
         let role = role_name(key.role);
         let (editable, focused) = editability(&element, role, edit_style, point.is_none())?;
+        let states = read_element_states(&element, role, edit_style)?;
         if point.is_none() && !focused {
             return Err(stale("当前控件未确认聚焦"));
         }
@@ -87,6 +88,11 @@ impl NativeUia {
             value_preview: None,
             editable,
             focused,
+            enabled: states.enabled,
+            selected: states.selected,
+            checked: states.checked,
+            expanded: states.expanded,
+            aria_role: states.aria_role,
             bounds,
         })
     }

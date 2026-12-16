@@ -11,6 +11,11 @@ fn node(index: usize, role: &str, name: &str) -> UiElementSummary {
         value_preview: None,
         editable: false,
         focused: false,
+        enabled: None,
+        selected: None,
+        checked: None,
+        expanded: None,
+        aria_role: None,
         bounds: [10, 10, 32, 16],
     }
 }
@@ -42,14 +47,15 @@ fn dense_tree_keeps_late_composer_and_header_in_small_response() {
 
 #[test]
 fn empty_chromium_shell_is_rechecked_but_ready_controls_are_not() {
-    let class = "Chrome_WidgetWin_1";
-    assert!(needs_retry(class, &[]));
-    assert!(needs_retry(class, &[node(1, "Pane", "")]));
+    for class in ["Chrome_WidgetWin_1", "Tauri Window"] {
+        assert!(needs_retry(class, &[]));
+        assert!(needs_retry(class, &[node(1, "Pane", "")]));
+        assert!(!needs_retry(class, &[node(1, "Edit", "")]));
+        let mut editor = node(1, "Group", "");
+        editor.editable = true;
+        assert!(!needs_retry(class, &[editor]));
+    }
     assert!(!needs_retry("Notepad", &[]));
-    assert!(!needs_retry(class, &[node(1, "Edit", "")]));
-    let mut editor = node(1, "Group", "");
-    editor.editable = true;
-    assert!(!needs_retry(class, &[editor]));
 }
 
 #[test]
