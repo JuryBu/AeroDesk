@@ -75,6 +75,8 @@ fn sidebar_names_body_duplicates_moved_button_and_stale_headers_cannot_bind() {
 struct Probe {
     stale: bool,
     checks: usize,
+    transfer: bool,
+    covered: bool,
 }
 
 #[test]
@@ -162,7 +164,7 @@ impl Accessibility for Probe {
     }
     fn read(&mut self, target: &ElementRef, focused: bool, _: Duration) -> Result<String, String> {
         assert_eq!(target.element_id, "e2");
-        assert!(focused);
+        assert_eq!(focused, !self.transfer);
         Ok("文本  \n".into())
     }
     fn control(
@@ -175,8 +177,25 @@ impl Accessibility for Probe {
         active: &dyn Fn() -> bool,
     ) -> Result<Evidence, String> {
         assert!(active());
+        if self.transfer && target.element_id == "e2" {
+            assert_eq!(action, ("check_at", None));
+            return Ok(Evidence {
+                matched: Some(!self.covered),
+                ..Default::default()
+            });
+        }
         assert_eq!(target.element_id, "e3");
-        assert_eq!(action, ("check_header", None));
+        assert_eq!(
+            action,
+            (
+                if self.transfer {
+                    "check_at"
+                } else {
+                    "check_header"
+                },
+                None
+            )
+        );
         self.checks += 1;
         if self.stale {
             return Err("stale_ref:控件已改变".into());
@@ -194,6 +213,57 @@ impl Accessibility for Probe {
 }
 
 #[test]
+fn transfer_preview_can_lose_focus_but_only_the_verified_button_can_send() {
+    let (mut window, mut items) = fixture();
+    window.app = "CatLink.exe".into();
+    items[0].role = "Edit".into();
+    items[0].focused = false;
+    items[0].name = "发文字或文件...".into();
+    items[1].role = "Text".into();
+    items[1].name = "文件传输助手".into();
+    items[1].aria_role = Some("heading".into());
+    items[2].bounds = [0, 653, 36, 36];
+    let verify = |reader: &mut Probe, items: &[UiElementSummary], step: &Step| {
+        let mut intent = action_info(&click(), &window, Some(&items[2]))
+            .critical_action
+            .unwrap();
+        let result = bind(
+            reader,
+            &window,
+            items,
+            &items[2],
+            step,
+            &mut intent,
+            &|| true,
+        );
+        (result, intent.recipient_or_target)
+    };
+    let mut reader = Probe {
+        transfer: true,
+        ..Default::default()
+    };
+    let (success, recipient) = verify(&mut reader, &items, &click());
+    assert!(success.is_ok());
+    assert_eq!(recipient.as_deref(), Some("文件传输助手"));
+    assert_eq!(reader.checks, 1);
+    assert_eq!(verify(&mut reader, &items, &enter()).1, None);
+    reader.covered = true;
+    let (blocked, recipient) = verify(&mut reader, &items, &click());
+    assert!(blocked.is_err() && recipient.is_none());
+    reader.covered = false;
+    reader.stale = true;
+    assert!(verify(&mut reader, &items, &click()).0.is_err());
+    reader.stale = false;
+    let mut duplicate = items[0].clone();
+    duplicate.element_ref.element_id = "another".into();
+    items.push(duplicate);
+    assert_eq!(verify(&mut reader, &items, &click()).1, None);
+    items.pop();
+    items[1].name = "同名会话副本".into();
+    assert_eq!(verify(&mut reader, &items, &click()).1, None);
+}
+
+#[test]
 fn same_window_chat_change_invalidates_checked_send_without_losing_whitespace() {
     let (window, items) = fixture();
     let mut reader = Probe::default();
@@ -206,6 +276,7 @@ fn same_window_chat_change_invalidates_checked_send_without_losing_whitespace() 
         &window,
         &items,
         &items[2],
+        &click(),
         &mut intent,
         &|| true,
     )
@@ -218,6 +289,7 @@ fn same_window_chat_change_invalidates_checked_send_without_losing_whitespace() 
         &window,
         &items,
         &items[2],
+        &click(),
         &mut changed,
         &|| true
     )

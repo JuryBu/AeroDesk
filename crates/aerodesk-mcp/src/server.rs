@@ -633,11 +633,19 @@ impl McpStdioServer {
                             let mut text = if res.tray_items.is_empty() {
                                 format!("已列出 {} 个窗口。", res.windows.len())
                             } else {
-                                format!(
+                                let has_unbound_tray = res
+                                    .tray_items
+                                    .iter()
+                                    .any(|t| t.app.is_none() && t.hidden_window_id.is_none());
+                                let mut s = format!(
                                     "已列出 {} 个窗口、{} 个托盘/任务栏项。",
                                     res.windows.len(),
                                     res.tray_items.len()
-                                )
+                                );
+                                if has_unbound_tray {
+                                    s.push_str(" 注：未带 app/hidden_window_id 的托盘项不可 focus，请改用 desktop_launch_app 按应用名唤醒。");
+                                }
+                                s
                             };
                             append_skill_hints(&mut text, &res.skill_hints);
                             text
@@ -1268,8 +1276,14 @@ impl McpStdioServer {
         let mut parsed: ActBatchRequest = match serde_json::from_value(args) {
             Ok(p) => p,
             Err(e) => {
+                let err_str = e.to_string();
+                let hint = if err_str.contains("OperationTarget") || err_str.contains("ActStep") {
+                    " 提示：唤醒窗口/托盘 item_id 请用 {\"action\":\"focus\",\"window_id\":\"...\"}；click/type_text 的 target 请用 {\"ref\":\"@sN:eM\"}（click 另支持 {\"image_id\":\"...\",\"x\":0,\"y\":0}）。"
+                } else {
+                    ""
+                };
                 return mcp_tool_reply(
-                    format!("desktop_act_batch 参数有误，未执行任何桌面写入：{e}"),
+                    format!("desktop_act_batch 参数有误，未执行任何桌面写入：{err_str}{hint}"),
                     json!({
                         "ok": false,
                         "phase": ActionPhase::Failed,
@@ -1278,7 +1292,7 @@ impl McpStdioServer {
                         "stopped_at": 1,
                         "code": ErrorCode::InvalidParams,
                         "next": NextHint::FixRequest,
-                        "message": format!("Invalid desktop_act_batch params: {e}")
+                        "message": format!("Invalid desktop_act_batch params: {err_str}{hint}")
                     }),
                     None,
                     false,
@@ -1304,6 +1318,39 @@ impl McpStdioServer {
                 None,
                 false,
             );
+        }
+
+        for (idx, step) in parsed.steps.iter().enumerate() {
+            if let aerodesk_protocol::ActStep::Click {
+                target: aerodesk_protocol::OperationTarget::Window { window_id },
+                ..
+            } = step
+            {
+                if window_id.starts_with("tray:")
+                    || window_id.starts_with("tray_overflow:")
+                    || window_id.starts_with("taskbar:")
+                {
+                    let msg = format!(
+                        "托盘/任务栏条目 `{window_id}` 不能用 click 盲点，请改用 {{\"action\":\"focus\",\"window_id\":\"{window_id}\"}} 唤醒（若该托盘项无 app/hidden_window_id 请改用 desktop_launch_app）。"
+                    );
+                    return mcp_tool_reply(
+                        msg.clone(),
+                        json!({
+                            "ok": false,
+                            "operation_id": op_id,
+                            "phase": ActionPhase::Failed,
+                            "effect": ActionEffect::None,
+                            "completed": 0,
+                            "stopped_at": idx + 1,
+                            "code": ErrorCode::InvalidParams,
+                            "next": NextHint::FixRequest,
+                            "message": msg
+                        }),
+                        None,
+                        false,
+                    );
+                }
+            }
         }
 
         if self.is_eof() {
@@ -1357,7 +1404,7 @@ impl McpStdioServer {
         match self.send_on_business(req) {
             Ok(resp) => {
                 if let Some(val) = resp.result {
-                    if let Ok(res) = serde_json::from_value::<ActBatchResult>(val.clone()) {
+                    if let Ok(mut res) = serde_json::from_value::<ActBatchResult>(val.clone()) {
                         if matches!(
                             res.phase,
                             ActionPhase::Succeeded
@@ -1368,7 +1415,26 @@ impl McpStdioServer {
                         {
                             self.op_store.mark_resolved(&op_id);
                         }
-                        let summary = if res.code == Some(ErrorCode::ConfirmationRequired) {
+                        let image_block = res
+                            .post_observe
+                            .as_ref()
+                            .and_then(|po| po.image.as_ref())
+                            .filter(|img| !img.data_base64.is_empty())
+                            .map(|img| {
+                                json!({
+                                    "type": "image",
+                                    "data": img.data_base64,
+                                    "mimeType": img.mime_type
+                                })
+                            });
+                        if let Some(img) = res
+                            .post_observe
+                            .as_mut()
+                            .and_then(|po| po.image.as_mut())
+                        {
+                            img.data_base64.clear();
+                        }
+                        let mut summary = if res.code == Some(ErrorCode::ConfirmationRequired) {
                             let target_desc = res
                                 .confirmation
                                 .as_ref()
@@ -1380,6 +1446,15 @@ impl McpStdioServer {
                                 res.stopped_at.unwrap_or(1),
                                 target_desc
                             )
+                        } else if res.code == Some(ErrorCode::ValueMismatch) {
+                            format!(
+                                "操作 `{}` 第 {} 步读回值与预期不符（会话保持活跃，无需重新恢复）：{}",
+                                res.operation_id,
+                                res.stopped_at.unwrap_or(1),
+                                res.message
+                                    .as_deref()
+                                    .unwrap_or("请核对当前值或附带快照后继续。")
+                            )
                         } else {
                             match (res.phase, res.effect) {
                                 (ActionPhase::Succeeded, ActionEffect::Confirmed) => {
@@ -1390,7 +1465,7 @@ impl McpStdioServer {
                                 }
                                 (ActionPhase::Submitted, ActionEffect::Unverified) => {
                                     format!(
-                                        "操作 `{}` 已提交给系统但尚无目标结果证据，已停在第 {} 步并保留当前会话，请先观察核实目标，切勿重复执行。",
+                                        "操作 `{}` 已提交给系统但尚无目标结果证据，已停在第 {} 步并保留当前会话，请先核实目标，切勿重复执行。",
                                         res.operation_id,
                                         res.stopped_at.unwrap_or(1)
                                     )
@@ -1411,7 +1486,36 @@ impl McpStdioServer {
                                     .unwrap_or_else(|| format!("操作 `{}` 未完成。", res.operation_id)),
                             }
                         };
-                        return mcp_tool_reply(summary, val, None, false);
+                        if let Some(po) = res.post_observe.as_ref() {
+                            let win_title = po
+                                .window
+                                .as_ref()
+                                .map(|w| w.title.as_str())
+                                .unwrap_or("当前窗口");
+                            summary.push_str(&format!(
+                                "\n附带终态快照 `{}`（窗口：{}，控件 {} 项）。",
+                                po.snapshot_id,
+                                win_title,
+                                po.elements.len()
+                            ));
+                            if let Some(url) = po
+                                .page_url
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|u| !u.is_empty())
+                            {
+                                summary.push_str(" 当前页面：");
+                                summary.push_str(url);
+                                summary.push('。');
+                            }
+                            append_skill_hints(&mut summary, &po.skill_hints);
+                        }
+                        return mcp_tool_reply(
+                            summary,
+                            serde_json::to_value(res).unwrap(),
+                            image_block,
+                            false,
+                        );
                     }
                     return mcp_tool_reply("已返回批动作结果。", val, None, false);
                 }
@@ -1493,6 +1597,7 @@ impl McpStdioServer {
                     owner: None,
                     execution_attempts: None,
                     confirmation: None,
+                    post_observe: None,
                 };
                 mcp_tool_reply(
                     format!(

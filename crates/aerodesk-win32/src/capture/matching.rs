@@ -64,7 +64,9 @@ impl Capture {
         }
         let (snapshot, stamp) = self
             .original
-            .take_if(|(label, _)| label.as_str() == snapshot)
+            .take_if(|(label, stamp)| {
+                label.as_str() == snapshot && stamp.elapsed() < FRAME_LIFETIME
+            })
             .ok_or("stale_ref:没有可复核的原始画面，请重新观察")?;
         if stamp.elapsed() >= FRAME_LIFETIME || !matches!(points.len(), 1 | 2) {
             return Err("stale_ref:原始画面已过期或复核点位无效".into());
@@ -354,7 +356,7 @@ mod tests {
         capture.frame = Some(Frame {
             bounds,
             outputs: Vec::new(),
-            pixels,
+            pixels: pixels.into(),
             encoded: None,
         });
         capture.baseline = Some(Baseline {

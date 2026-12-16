@@ -332,6 +332,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
                     &window,
                     elements,
                     activated,
+                    step,
                     critical,
                     &|| self.current(known.epoch) && known.target.current(false),
                 )?;

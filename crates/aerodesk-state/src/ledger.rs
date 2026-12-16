@@ -55,6 +55,7 @@ impl StoredOperation {
             owner: None,
             execution_attempts: Some(self.execution_attempts),
             confirmation: self.confirmation.clone(),
+            post_observe: None,
         }
     }
 
@@ -203,6 +204,7 @@ impl OperationLedger {
                 owner: None,
                 execution_attempts: Some(existing.execution_attempts),
                 confirmation: None,
+                post_observe: None,
             }));
         }
 
@@ -510,6 +512,7 @@ mod tests {
             owner: None,
             execution_attempts: Some(1),
             confirmation: None,
+            post_observe: None,
         };
         ledger.record_outcome(&caller_a, &done).unwrap();
 
@@ -559,6 +562,7 @@ mod tests {
                         owner: None,
                         execution_attempts: Some(1),
                         confirmation: None,
+                        post_observe: None,
                     },
                 )
                 .unwrap();

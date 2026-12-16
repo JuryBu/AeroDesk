@@ -1,17 +1,18 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use aerodesk_protocol::{
     ActBatchRequest, ActBatchResult, ActStep, ActionEffect, ActionPhase, AuthorizationScope,
     CallerCard, ConfirmationPrompt, ControlAction, ControlRequest, ControlResult, DesktopBackend,
-    DisconnectSignal, ErrorCode, Evidence, GlowVisualState, HelloParams, HelloResult,
+    DetailLevel, DisconnectSignal, ErrorCode, Evidence, GlowVisualState, HelloParams, HelloResult,
     IpcChannelKind, IpcRequest, IpcResponse, LaunchAppRequest, LaunchAppResult, NextHint,
-    ObserveRequest, ObserveResult, ObserveView, OperationTarget, ResolvedActStep, ResolvedTarget,
-    SkillAction, SkillHint, SkillRequest, SkillResult, StatusRequest, StatusResult,
-    StepExecutionOutcome, TargetInspection, VisualBannerUpdate, WindowSummary, WindowsRequest,
-    WindowsResult, ZoomRequest, ZoomResult, PROTOCOL_VERSION,
+    ObserveRequest, ObserveResult, ObserveView, OperationTarget, PostObserveMode,
+    PostObserveSnapshot, ResolvedActStep, ResolvedTarget, SkillAction, SkillHint, SkillRequest,
+    SkillResult, StatusRequest, StatusResult, StepExecutionOutcome, TargetInspection,
+    VisualBannerUpdate, WindowSummary, WindowsRequest, WindowsResult, ZoomRequest, ZoomResult,
+    PROTOCOL_VERSION,
 };
 use serde_json::{json, Value};
 
@@ -42,16 +43,36 @@ impl Default for DaemonConfig {
     }
 }
 
+/// Bounded short-term cache size for same-window image snapshots within one active epoch.
+const MAX_RECENT_IMAGE_SNAPSHOTS: usize = 4;
+/// Bounded diagnostic memory of image_ids evicted by window switches within one active epoch.
+const MAX_EVICTED_WINDOW_IMAGE_IDS: usize = 64;
+/// Default interruptible post-action UI repaint settle window before `post_observe` captures a frame.
+const DEFAULT_POST_OBSERVE_SETTLE_DELAY: Duration = Duration::from_millis(180);
+/// Poll slice during `post_observe` settle wait so user takeover / remote control / disconnect abort within ~15ms.
+const POST_OBSERVE_SETTLE_SLICE: Duration = Duration::from_millis(15);
+
 struct DaemonInner {
     session: SessionManager,
     ledger: OperationLedger,
     skills: SkillStore,
     /// Tracks active snapshot_id -> epoch so stale references after takeover/release are rejected.
     last_snapshot_epoch: Option<(String, u64)>,
+    /// Bounded short-term cache (`<= 4`) of recent image-bearing snapshots `(snapshot_id, epoch, window_id, image_id)`
+    /// for the currently active window. Cleared on window switch, epoch bump, takeover, pause, or release.
+    recent_image_snapshots: VecDeque<(String, u64, String, String)>,
+    /// Window ID of the latest successful observation so window switches evict prior-window image caches.
+    last_observed_window_id: Option<String>,
     /// Epoch-bound image coordinate mappings for `desktop_observe` and `desktop_zoom`.
     images: ImageRegistry,
+    /// Image IDs evicted by switching `desktop_observe` to another window within the same epoch
+    /// (diagnostic only — never re-enables cross-window clicking).
+    evicted_window_image_ids: HashSet<String>,
     /// Window IDs surfaced in the current active control epoch.
     known_window_ids: HashSet<String>,
+    /// Unbound tray item IDs (`app == None && hidden_window_id == None`) surfaced in `desktop_windows`,
+    /// mapped to their display name so `focus` fails with a direct `desktop_launch_app` instruction instead of misleading `stale_ref`.
+    unbound_tray_items: HashMap<String, String>,
     /// Deduplicates proactive `skill_hints` by `(control_epoch, window_id, title, skill_id)` so repeated
     /// observations on the same unchanged window never repeat the same hint while newly relevant context hints still surface.
     surfaced_skill_hints: HashSet<(u64, String, String, String)>,
@@ -60,9 +81,33 @@ struct DaemonInner {
 impl DaemonInner {
     fn clear_ephemeral_refs(&mut self) {
         self.last_snapshot_epoch = None;
+        self.recent_image_snapshots.clear();
+        self.last_observed_window_id = None;
         self.images.clear();
+        self.evicted_window_image_ids.clear();
         self.known_window_ids.clear();
+        self.unbound_tray_items.clear();
         self.surfaced_skill_hints.clear();
+    }
+
+    /// Evicts prior-window snapshots & image caches on an explicit window switch within the same epoch,
+    /// recording the evicted prior-window `image_id`s (both active and recent same-window cached frames)
+    /// strictly for clearer diagnostics (never generalizing unrelated/unknown/stale-epoch image IDs).
+    fn evict_window_images_for_switch(&mut self) {
+        let mut evicted = self.images.image_ids();
+        for (_, _, _, img_id) in &self.recent_image_snapshots {
+            evicted.push(img_id.clone());
+        }
+        if !evicted.is_empty() {
+            if self.evicted_window_image_ids.len() + evicted.len() > MAX_EVICTED_WINDOW_IMAGE_IDS {
+                self.evicted_window_image_ids.clear();
+            }
+            for id in evicted {
+                self.evicted_window_image_ids.insert(id);
+            }
+        }
+        self.recent_image_snapshots.clear();
+        self.images.clear();
     }
 }
 
@@ -73,6 +118,8 @@ pub struct DaemonDispatcher {
     backend: Arc<dyn DesktopBackend>,
     /// Trusted host-level preauthorization flag (NEVER inferred from `AuthorizationScope::default()`).
     preauthorized_default: bool,
+    /// Interruptible repaint settle wait before `post_observe` runs after UI-mutating actions.
+    post_observe_settle_delay: Duration,
     /// Lock-free hot-path remote-control guard (CatLink/Apollo always sits below AeroDesk).
     remote_guard: Arc<RemoteControlGuard>,
     /// Serializes out-of-lock `backend.set_remote_control_hold` notifications so concurrent
@@ -102,6 +149,7 @@ impl DaemonDispatcher {
             policy,
             backend,
             preauthorized_default: false,
+            post_observe_settle_delay: DEFAULT_POST_OBSERVE_SETTLE_DELAY,
             remote_guard: Arc::new(RemoteControlGuard::new()),
             remote_sync_lock: Mutex::new(()),
             epoch_atomic,
@@ -112,11 +160,21 @@ impl DaemonDispatcher {
                 ledger,
                 skills: SkillStore::in_memory(),
                 last_snapshot_epoch: None,
+                recent_image_snapshots: VecDeque::new(),
+                last_observed_window_id: None,
                 images: ImageRegistry::new(),
+                evicted_window_image_ids: HashSet::new(),
                 known_window_ids: HashSet::new(),
+                unbound_tray_items: HashMap::new(),
                 surfaced_skill_hints: HashSet::new(),
             }),
         }
+    }
+
+    /// Overrides the interruptible repaint settle delay before `post_observe` (e.g. `Duration::ZERO` in tests).
+    pub fn with_post_observe_settle_delay(mut self, delay: Duration) -> Self {
+        self.post_observe_settle_delay = delay;
+        self
     }
 
     /// Replaces the default in-memory `SkillStore` with a persistent disk-backed store (e.g. `paths.skills_file`).
@@ -241,6 +299,32 @@ impl DaemonDispatcher {
                 NextHint::Reobserve,
                 "读取期间控制代次已变化或连接已中断，已丢弃过期画面与窗口信息。".into(),
             )
+        }
+    }
+
+    fn wait_for_post_observe_settle(
+        &self,
+        control_epoch: u64,
+        disconnect: &DisconnectSignal,
+    ) -> bool {
+        if self.post_observe_settle_delay.is_zero() {
+            return true;
+        }
+        let deadline = Instant::now() + self.post_observe_settle_delay;
+        loop {
+            if disconnect.is_triggered()
+                || self.remote_guard.is_active()
+                || self.pending_takeover_epoch.load(Ordering::Acquire) != 0
+                || self.epoch_atomic.load(Ordering::Acquire) != control_epoch
+            {
+                return false;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            std::thread::sleep(remaining.min(POST_OBSERVE_SETTLE_SLICE));
         }
     }
 
@@ -699,10 +783,16 @@ impl DaemonDispatcher {
                         guard.known_window_ids.insert(w.window_id.clone());
                     }
                     // Register only tray items that are uniquely bound to a verified live target
-                    // (unbound shell/system icons remain inspectable but cannot be focused blindly).
+                    // (unbound shell/system icons remain inspectable; track them separately so `focus`
+                    // returns a direct `desktop_launch_app` instruction rather than a misleading `stale_ref`).
+                    guard.unbound_tray_items.clear();
                     for item in &listed.tray_items {
                         if item.app.is_some() || item.hidden_window_id.is_some() {
                             guard.known_window_ids.insert(item.item_id.clone());
+                        } else {
+                            guard
+                                .unbound_tray_items
+                                .insert(item.item_id.clone(), item.name.clone());
                         }
                     }
                     // Proactively recall up to 2 compact hints honoring the caller's actual `scope`
@@ -794,6 +884,19 @@ impl DaemonDispatcher {
             }
         };
 
+        if let Some(max_edge) = parsed.max_edge {
+            if !(320..=2560).contains(&max_edge) {
+                let res = ObserveResult {
+                    ok: false,
+                    code: Some(ErrorCode::InvalidParams),
+                    message: Some("max_edge 必须在 320..=2560 像素范围内。".into()),
+                    next: Some(NextHint::FixRequest),
+                    ..Default::default()
+                };
+                return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
+            }
+        }
+
         if parsed.copy_to_clipboard {
             if scope_denies_clipboard(parsed.scope.as_ref()) {
                 let res = ObserveResult {
@@ -864,32 +967,8 @@ impl DaemonDispatcher {
                 && guard.session.is_owner(&caller)
                 && !disconnect.is_triggered();
             if session_still_valid {
-                if let Some(snap_id) = observed.snapshot_id.as_ref() {
-                    guard.last_snapshot_epoch = Some((snap_id.clone(), control_epoch));
-                    guard.images.retain_only_snapshot(snap_id);
-                    if let Some(img) = observed.image.as_ref() {
-                        guard.images.register(snap_id, control_epoch, img);
-                    }
-                }
-                if let Some(win) = observed.window.as_ref() {
-                    guard.known_window_ids.insert(win.window_id.clone());
-                    if observed.page_url.is_none() {
-                        observed.page_url = extract_browser_page_url(win, &observed.elements);
-                    }
-                    if observed.skill_hints.is_empty() {
-                        let effective_scope = parsed.scope.clone().unwrap_or_default();
-                        let has_address_bar =
-                            has_editable_browser_address_bar(win, &observed.elements);
-                        observed.skill_hints = recall_dedup_hints(
-                            &mut guard,
-                            control_epoch,
-                            win,
-                            observed.page_url.as_deref(),
-                            has_address_bar,
-                            &effective_scope,
-                        );
-                    }
-                }
+                let effective_scope = parsed.scope.clone().unwrap_or_default();
+                register_observe_into_inner(&mut guard, control_epoch, &mut observed, &effective_scope);
             } else {
                 let clipboard_written = observed.copied_to_clipboard;
                 let (code, next, mut msg) = self.stale_read_error(&guard);
@@ -975,7 +1054,7 @@ impl DaemonDispatcher {
             return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
         }
 
-        let control_epoch = {
+        let (control_epoch, register_zoom_coords) = {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
 
@@ -1010,12 +1089,31 @@ impl DaemonDispatcher {
                     return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
                 }
             };
-            // Strict epoch+snapshot binding: never silently swap in a newer frame when original snapshot expired.
-            let snapshot_valid = matches!(
+            // Strict epoch+snapshot binding with bounded same-window multi-frame read-only zoom cache:
+            // - Latest snapshot (`is_latest_snapshot`): allows zoom + copy_to_clipboard + click coord registration.
+            // - Latest image frame of active window even after intervening tree-only observe (`is_latest_image`):
+            //   allows zoom + copy_to_clipboard without registering stale click coordinates.
+            // - Earlier cached same-window image frames (`is_cached_older_image`): read-only zoom ONLY
+            //   (rejects `copy_to_clipboard`, never registers click coordinates, never swaps snapshot_id).
+            let is_latest_snapshot = matches!(
                 &guard.last_snapshot_epoch,
                 Some((snap_id, snap_epoch)) if snap_id == &parsed.snapshot_id && *snap_epoch == epoch
             );
-            if !snapshot_valid {
+            let is_latest_image = guard
+                .recent_image_snapshots
+                .back()
+                .is_some_and(|(snap_id, snap_epoch, _, _)| {
+                    snap_id == &parsed.snapshot_id && *snap_epoch == epoch
+                });
+            let is_cached_older_image = !is_latest_image
+                && guard
+                    .recent_image_snapshots
+                    .iter()
+                    .any(|(snap_id, snap_epoch, _, _)| {
+                        snap_id == &parsed.snapshot_id && *snap_epoch == epoch
+                    });
+
+            if !is_latest_snapshot && !is_latest_image && !is_cached_older_image {
                 let res = ZoomResult {
                     ok: false,
                     control_epoch: Some(epoch),
@@ -1029,7 +1127,21 @@ impl DaemonDispatcher {
                 };
                 return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
             }
-            epoch
+            if parsed.copy_to_clipboard && !is_latest_snapshot && !is_latest_image {
+                let res = ZoomResult {
+                    ok: false,
+                    control_epoch: Some(epoch),
+                    code: Some(ErrorCode::StaleRef),
+                    message: Some(format!(
+                        "Snapshot '{}' is an older cached frame (read-only zoom only); copy_to_clipboard requires the latest image frame of the active window.",
+                        parsed.snapshot_id
+                    )),
+                    next: Some(NextHint::Reobserve),
+                    ..Default::default()
+                };
+                return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
+            }
+            (epoch, is_latest_snapshot)
         };
 
         self.emit_visual_banner(
@@ -1054,8 +1166,10 @@ impl DaemonDispatcher {
                 && !disconnect.is_triggered();
             if zoomed.ok {
                 if session_still_valid {
-                    if let Some(img) = zoomed.image.as_ref() {
-                        guard.images.register(&parsed.snapshot_id, control_epoch, img);
+                    if register_zoom_coords {
+                        if let Some(img) = zoomed.image.as_ref() {
+                            guard.images.register(&parsed.snapshot_id, control_epoch, img);
+                        }
                     }
                 } else {
                     let clipboard_written = zoomed.copied_to_clipboard;
@@ -1294,6 +1408,7 @@ impl DaemonDispatcher {
                 owner: None,
                 execution_attempts: Some(1),
                 confirmation: None,
+                post_observe: None,
             };
             if let Err(err) = guard.ledger.record_outcome(&caller, &ledger_res) {
                 eprintln!(
@@ -1304,6 +1419,11 @@ impl DaemonDispatcher {
                 if guard.session.current_epoch() == control_epoch
                     && guard.session.state() == SessionState::Active
                 {
+                    // Switching/launching an app invalidates prior window snapshots/image caches
+                    // while preserving known_window_ids for immediate follow-up focus/observe.
+                    guard.last_snapshot_epoch = None;
+                    guard.evict_window_images_for_switch();
+                    guard.last_observed_window_id = None;
                     if let Some(win) = launched.window.as_ref() {
                         guard.known_window_ids.insert(win.window_id.clone());
                         if launched.skill_hints.is_empty() {
@@ -1512,6 +1632,7 @@ impl DaemonDispatcher {
                     }
                 }
             }
+            bind_followup_value(&mut resolved);
             let hint = resolved
                 .first()
                 .and_then(|s| s.primary_target())
@@ -1762,6 +1883,12 @@ impl DaemonDispatcher {
                 StepExecutionOutcome::Confirmed { evidence } => {
                     completed += 1;
                     last_evidence = Some(evidence);
+                    if matches!(step, ResolvedActStep::Focus { .. }) {
+                        let mut guard = self.inner.lock().expect("daemon state poisoned");
+                        guard.last_snapshot_epoch = None;
+                        guard.evict_window_images_for_switch();
+                        guard.last_observed_window_id = None;
+                    }
                 }
                 StepExecutionOutcome::SubmittedUnverified { evidence, reason } => {
                     // Cleanly submitted to OS without disconnect/takeover, but no target effect proof:
@@ -1781,7 +1908,26 @@ impl DaemonDispatcher {
                         owner: None,
                         execution_attempts: Some(1),
                         confirmation: None,
+                        post_observe: None,
                     });
+                    break;
+                }
+                StepExecutionOutcome::EditableMismatch { evidence, reason } => {
+                    // Non-sensitive editable readback differed (e.g. browser address-bar autocomplete):
+                    // stop cleanly WITHOUT pausing the session, hiding glow, or bumping control_epoch.
+                    let mut res = batch_error(
+                        req.operation_id.clone(),
+                        ActionPhase::Failed,
+                        ActionEffect::Partial,
+                        completed,
+                        step_num,
+                        ErrorCode::ValueMismatch,
+                        NextHint::InspectTarget,
+                        reason,
+                        Some(1),
+                    );
+                    res.evidence = Some(evidence);
+                    final_result = Some(res);
                     break;
                 }
                 StepExecutionOutcome::PreconditionFailed { actual_preview } => {
@@ -1954,7 +2100,7 @@ impl DaemonDispatcher {
             }
         }
 
-        let result = final_result.unwrap_or_else(|| ActBatchResult {
+        let mut result = final_result.unwrap_or_else(|| ActBatchResult {
             ok: true,
             operation_id: req.operation_id.clone(),
             phase: ActionPhase::Succeeded,
@@ -1968,17 +2114,78 @@ impl DaemonDispatcher {
             owner: None,
             execution_attempts: Some(1),
             confirmation: None,
+            post_observe: None,
         });
 
-        {
+        let can_post_observe = {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
             guard.session.finish_write(&req.operation_id);
-            if let Err(err) = guard.ledger.record_outcome(&caller, &result) {
+            let stripped = result.without_post_observe();
+            if let Err(err) = guard.ledger.record_outcome(&caller, &stripped) {
                 eprintln!(
                     "[aerodesk daemon] error: failed to persist outcome for '{}': {err}",
                     req.operation_id
                 );
+            }
+            should_run_post_observe(req.post_observe, &result, &resolved_steps)
+                && guard.session.current_epoch() == control_epoch
+                && guard.session.state() == SessionState::Active
+                && guard.session.is_owner(&caller)
+                && !self.remote_guard.is_active()
+                && !disconnect.is_triggered()
+        };
+
+        if can_post_observe {
+            let needs_settle = result.code != Some(ErrorCode::ValueMismatch)
+                && (completed > 0 || result.phase == ActionPhase::Submitted)
+                && should_settle_before_post_observe(&resolved_steps, &result);
+            let proceed_observe = !needs_settle
+                || self.wait_for_post_observe_settle(control_epoch, disconnect);
+            if proceed_observe {
+                let obs_req = ObserveRequest {
+                    view: if req.post_observe == PostObserveMode::Image {
+                        ObserveView::Image
+                    } else {
+                        ObserveView::Tree
+                    },
+                    detail: if req.post_observe == PostObserveMode::Image {
+                        DetailLevel::Normal
+                    } else {
+                        DetailLevel::Brief
+                    },
+                    // Always cap post_observe fallback images at 960px so sparse/non-activating windows
+                    // never inflate to 1280px during Auto/Tree post-action snapshots.
+                    max_edge: Some(960),
+                    scope: req.scope.clone(),
+                    ..Default::default()
+                };
+                let mut obs = self.backend.observe(&obs_req, control_epoch);
+                let mut guard = self.inner.lock().expect("daemon state poisoned");
+                self.sync_pending_takeover_locked(&mut guard);
+                if obs.ok {
+                    let still_valid = guard.session.current_epoch() == control_epoch
+                        && guard.session.state() == SessionState::Active
+                        && guard.session.is_owner(&caller)
+                        && !self.remote_guard.is_active()
+                        && !disconnect.is_triggered();
+                    if still_valid {
+                        register_observe_into_inner(&mut guard, control_epoch, &mut obs, &scope);
+                        if let Some(snapshot_id) = obs.snapshot_id {
+                            result.post_observe = Some(PostObserveSnapshot {
+                                snapshot_id,
+                                window: obs.window,
+                                page_url: obs.page_url,
+                                elements: obs.elements,
+                                image: obs.image,
+                                skill_hints: obs.skill_hints,
+                                truncated: obs.truncated,
+                            });
+                        }
+                    }
+                } else if obs.code == Some(ErrorCode::UserControl) {
+                    self.mark_takeover_if_same_session(&mut guard, &caller, control_epoch);
+                }
             }
         }
 
@@ -2532,6 +2739,28 @@ fn validate_document_path_only(doc: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn bind_followup_value(steps: &mut [ResolvedActStep]) {
+    for index in 1..steps.len() {
+        let (previous, following) = steps.split_at_mut(index);
+        let ResolvedActStep::SetValue { target: editor, value, .. } = &previous[index - 1] else {
+            continue;
+        };
+        let ResolvedActStep::Hotkey {
+            target: Some(ResolvedTarget::Element(target)),
+            before,
+            ..
+        } = &mut following[0] else {
+            continue;
+        };
+        if editor == target {
+            before
+                .get_or_insert_with(Default::default)
+                .value_equals
+                .get_or_insert_with(|| value.clone());
+        }
+    }
+}
+
 fn is_verified_address_bar_name(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     lower.contains("地址和搜索栏")
@@ -2756,6 +2985,125 @@ fn scope_denies_clipboard(scope: Option<&AuthorizationScope>) -> bool {
     )
 }
 
+fn register_observe_into_inner(
+    guard: &mut DaemonInner,
+    control_epoch: u64,
+    observed: &mut ObserveResult,
+    scope: &AuthorizationScope,
+) {
+    let win_id_opt = observed.window.as_ref().map(|w| w.window_id.clone());
+    if guard.last_observed_window_id != win_id_opt {
+        guard.evict_window_images_for_switch();
+        guard.last_observed_window_id = win_id_opt.clone();
+    }
+
+    if let Some(snap_id) = observed.snapshot_id.as_ref() {
+        guard.last_snapshot_epoch = Some((snap_id.clone(), control_epoch));
+        guard.images.retain_only_snapshot(snap_id);
+        if let Some(img) = observed.image.as_ref() {
+            guard.evicted_window_image_ids.remove(&img.image_id);
+            guard.images.register(snap_id, control_epoch, img);
+            let win_key = win_id_opt.clone().unwrap_or_default();
+            guard
+                .recent_image_snapshots
+                .retain(|(s, ep, w, _)| *ep == control_epoch && w == &win_key && s != snap_id);
+            while guard.recent_image_snapshots.len() >= MAX_RECENT_IMAGE_SNAPSHOTS {
+                guard.recent_image_snapshots.pop_front();
+            }
+            guard.recent_image_snapshots.push_back((
+                snap_id.clone(),
+                control_epoch,
+                win_key,
+                img.image_id.clone(),
+            ));
+        }
+    }
+
+    if let Some(win) = observed.window.as_ref() {
+        guard.known_window_ids.insert(win.window_id.clone());
+        if observed.page_url.is_none() {
+            observed.page_url = extract_browser_page_url(win, &observed.elements);
+        }
+        if observed.skill_hints.is_empty() {
+            let has_address_bar = has_editable_browser_address_bar(win, &observed.elements);
+            observed.skill_hints = recall_dedup_hints(
+                guard,
+                control_epoch,
+                win,
+                observed.page_url.as_deref(),
+                has_address_bar,
+                scope,
+            );
+        }
+    }
+}
+
+fn should_run_post_observe(
+    mode: PostObserveMode,
+    result: &ActBatchResult,
+    resolved_steps: &[ResolvedActStep],
+) -> bool {
+    if mode == PostObserveMode::None {
+        return false;
+    }
+    let eligible_outcome = result.ok
+        || result.phase == ActionPhase::Submitted
+        || result.code == Some(ErrorCode::ValueMismatch);
+    if !eligible_outcome {
+        return false;
+    }
+    match mode {
+        PostObserveMode::None => false,
+        PostObserveMode::Tree | PostObserveMode::Image => true,
+        PostObserveMode::Auto => {
+            if result.phase == ActionPhase::Submitted
+                || result.code == Some(ErrorCode::ValueMismatch)
+            {
+                return true;
+            }
+            matches!(
+                resolved_steps.last(),
+                Some(
+                    ResolvedActStep::Focus { .. }
+                        | ResolvedActStep::Click { .. }
+                        | ResolvedActStep::Hotkey { .. }
+                        | ResolvedActStep::Invoke { .. }
+                        | ResolvedActStep::Select { .. }
+                        | ResolvedActStep::Scroll { .. }
+                )
+            )
+        }
+    }
+}
+
+fn should_settle_before_post_observe(
+    resolved_steps: &[ResolvedActStep],
+    result: &ActBatchResult,
+) -> bool {
+    let last_executed = if result.phase == ActionPhase::Submitted {
+        result
+            .stopped_at
+            .and_then(|s| s.checked_sub(1))
+            .and_then(|idx| resolved_steps.get(idx))
+    } else if result.completed > 0 {
+        resolved_steps.get(result.completed - 1)
+    } else {
+        None
+    };
+    matches!(
+        last_executed,
+        Some(
+            ResolvedActStep::Focus { .. }
+                | ResolvedActStep::Click { .. }
+                | ResolvedActStep::Hotkey { .. }
+                | ResolvedActStep::Invoke { .. }
+                | ResolvedActStep::Select { .. }
+                | ResolvedActStep::Scroll { .. }
+                | ResolvedActStep::Drag { .. }
+        )
+    )
+}
+
 fn recall_dedup_hints(
     guard: &mut DaemonInner,
     epoch: u64,
@@ -2884,6 +3232,7 @@ fn batch_error(
         owner: None,
         execution_attempts,
         confirmation: None,
+        post_observe: None,
     }
 }
 
@@ -2913,6 +3262,7 @@ fn confirmation_stop_result(
         owner: None,
         execution_attempts: Some(execution_attempts),
         confirmation: Some(prompt),
+        post_observe: None,
     }
 }
 
@@ -2979,7 +3329,20 @@ fn resolve_target_against_epoch(
             let resolved = guard
                 .images
                 .resolve_point(&pt.image_id, pt.x, pt.y, epoch)
-                .map_err(|msg| (ErrorCode::StaleRef, NextHint::Reobserve, msg))?;
+                .map_err(|msg| {
+                    if guard.evicted_window_image_ids.contains(&pt.image_id) {
+                        (
+                            ErrorCode::StaleRef,
+                            NextHint::Reobserve,
+                            format!(
+                                "image_id '{}' 属于先前观察的窗口，已被后续其他窗口的 desktop_observe 替代；请先对目标窗口重新调用 desktop_observe。",
+                                pt.image_id
+                            ),
+                        )
+                    } else {
+                        (ErrorCode::StaleRef, NextHint::Reobserve, msg)
+                    }
+                })?;
             let snapshot_current = matches!(
                 &guard.last_snapshot_epoch,
                 Some((snap_id, snap_epoch)) if snap_id == &resolved.snapshot_id && *snap_epoch == epoch
@@ -3005,6 +3368,15 @@ fn resolve_target_against_epoch(
                 ));
             }
             if !guard.known_window_ids.contains(window_id) {
+                if let Some(tray_name) = guard.unbound_tray_items.get(window_id) {
+                    return Err((
+                        ErrorCode::ProtocolError,
+                        NextHint::FixRequest,
+                        format!(
+                            "托盘项 '{window_id}'（{tray_name}）未绑定可唤醒窗口，无法直接 focus；请改用 desktop_launch_app 按应用名唤醒。"
+                        ),
+                    ));
+                }
                 return Err((
                     ErrorCode::StaleRef,
                     NextHint::Reobserve,

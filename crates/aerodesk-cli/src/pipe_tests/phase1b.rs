@@ -330,6 +330,68 @@ fn assert_image_reply(reply: &Value, image_id: &str, size: [u32; 2], origin: [i3
 }
 
 #[test]
+fn occupied_desktop_denies_window_observation_and_action_on_a_second_pipe() {
+    let backend = Arc::new(SimulatedDesktop::new());
+    with_simulated_pipe(backend.clone(), |paths, client| {
+        let mut owner = Bridge::start(client.clone(), paths, "primary");
+        let request = json!({"view":"image","window_id":WINDOW_ID});
+        let seen = owner.call("desktop_observe", request.clone());
+        assert_eq!(seen["ok"], true, "{seen}");
+        let mut other = Bridge::start(client, paths, "contender");
+        for (method, arguments) in [
+            ("desktop_windows", json!({"query":APP})),
+            ("desktop_observe", request.clone()),
+            (
+                "desktop_act_batch",
+                json!({
+                    "operation_id":"competing-focus",
+                    "steps":[{"action":"focus","window_id":WINDOW_ID}],
+                    "post_observe":"image"
+                }),
+            ),
+        ] {
+            let started = std::time::Instant::now();
+            let reply = other.call_reply(method, arguments);
+            let result = &reply["structuredContent"];
+            assert_eq!(result["code"], "busy", "{method}: {result}");
+            assert_eq!(result["ok"], false);
+            assert_eq!(result["execution_attempts"].as_u64().unwrap_or(0), 0);
+            for name in ["image", "window", "snapshot_id", "post_observe"] {
+                assert!(result[name].is_null(), "{method}: {name}");
+            }
+            for name in ["windows", "tray_items", "elements", "skill_hints"] {
+                assert!(
+                    result[name].as_array().is_none_or(Vec::is_empty),
+                    "{method}: {name}"
+                );
+            }
+            assert!(reply["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|block| block["type"] != "image"));
+            assert!(!reply.to_string().contains(APP));
+            eprintln!(
+                "{method}: busy in {:?}, no payload or input",
+                started.elapsed()
+            );
+        }
+        other.end();
+        assert_eq!(backend.observed.load(Ordering::SeqCst), 1);
+        assert!(backend.clicks.lock().unwrap().is_empty());
+        assert!(backend.launches.lock().unwrap().is_empty());
+        let again = owner.call("desktop_observe", request);
+        assert_eq!(again["ok"], true, "{again}");
+        assert_eq!(again["control_epoch"], seen["control_epoch"]);
+        assert_eq!(
+            owner.call("desktop_control", json!({"action":"release"}))["ok"],
+            true
+        );
+        owner
+    });
+}
+
+#[test]
 fn real_pipe_phase1b_lists_eight_tools_and_reads_back_one_conditional_draft() {
     let backend = Arc::new(SimulatedDesktop::new());
     with_simulated_pipe(backend.clone(), |paths, client| {

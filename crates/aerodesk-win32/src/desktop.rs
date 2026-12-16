@@ -62,6 +62,9 @@ struct Snapshot {
 struct Work<Reader> {
     reader: Reader,
     snapshot: Option<Snapshot>,
+    /// Tracks the last window identity that populated `pictures` so cross-window eviction
+    /// never depends on `work.snapshot` surviving an intervening failed observe.
+    last_picture_window: Option<(u64, String, u32, u64)>,
     inspected: Option<intent::Inspection>,
     cooling_down: HashMap<u32, Instant>,
 }
@@ -210,6 +213,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
             work: Mutex::new(Work {
                 reader,
                 snapshot: None,
+                last_picture_window: None,
                 inspected: None,
                 cooling_down: HashMap::new(),
             }),
@@ -405,6 +409,9 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
 
     fn observe(&self, request: &ObserveRequest, epoch: u64) -> ObserveResult {
         let stale = |message: &str| failure(epoch, ErrorCode::StaleRef, message);
+        if request.max_edge.is_some_and(|edge| !(320..=2560).contains(&edge)) {
+            return failure(epoch, ErrorCode::InvalidParams, "max_edge 须在 320 到 2560 之间");
+        }
         if request.ocr {
             return failure(epoch, ErrorCode::InvalidParams, "当前没有文字识别能力");
         }
@@ -434,14 +441,19 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
         let Ok(mut work) = self.work.try_lock() else {
             return failure(epoch, ErrorCode::Busy, "另一项桌面操作正在执行");
         };
-        work.snapshot = None;
-        work.inspected = None;
         let target = match Target::resolve_observe_target(request.window_id.as_deref()) {
             Ok(target) => target,
-            Err(error) if error.starts_with("hard_forbidden:") => {
-                return failure(epoch, ErrorCode::HardForbidden, error)
+            Err(error) => {
+                work.snapshot = None;
+                work.inspected = None;
+                work.last_picture_window = None;
+                self.pictures.forget_window();
+                return if error.starts_with("hard_forbidden:") {
+                    failure(epoch, ErrorCode::HardForbidden, error)
+                } else {
+                    stale(&error)
+                };
             }
-            Err(error) => return stale(&error),
         };
         if request
             .window_id
@@ -453,6 +465,22 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
         let Some(bounds) = crop(target.window.bounds, request.region) else {
             return failure(epoch, ErrorCode::InvalidParams, "裁切范围超出当前窗口");
         };
+        work.snapshot = None;
+        work.inspected = None;
+        let current_win_key = (
+            epoch,
+            target.window.window_id.clone(),
+            target.window.pid,
+            target.window.hwnd,
+        );
+        if work
+            .last_picture_window
+            .as_ref()
+            .is_some_and(|last| last != &current_win_key)
+        {
+            work.last_picture_window = None;
+            self.pictures.forget_window();
+        }
         let stopped = || cancel.load(Ordering::Acquire) || !self.current(epoch);
         let user_control = || {
             let reason = handoff
@@ -524,7 +552,7 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
         let image = if elements.is_empty()
             || (elements.len() <= 2 && !elements.iter().any(|item| item.editable))
         {
-            match self.pictures.get(epoch, &snapshot, bounds, None) {
+            match self.pictures.get(epoch, &snapshot, bounds, None, request.max_edge) {
                 Ok(picture) => Some(picture),
                 Err(error) if elements.is_empty() => {
                     return failure(epoch, ErrorCode::InternalError, error)
@@ -555,7 +583,9 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
             }
         }
         let window = target.window.clone();
-        if image.is_none() {
+        if image.is_some() {
+            work.last_picture_window = Some(current_win_key);
+        } else {
             self.pictures.forget_before(epoch);
         }
         work.snapshot = Some(Snapshot {
@@ -761,7 +791,21 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
                 value
             },
         );
-        let mut verified = completed && current() && known.target.current(true);
+        if let TypingFeedback::Different(prefix) = completed {
+            if current() && known.target.current(true) && !handoff.detected() {
+                return Outcome::EditableMismatch {
+                    evidence: Evidence {
+                        check: Some("value_equals".into()),
+                        matched: Some(false),
+                        verified_prefix_chars: Some(prefix),
+                        ..Evidence::default()
+                    },
+                    reason: "原输入框读回了不同内容，已停止后续按键。先核对自动补全或页面改写，不要重复输入".into(),
+                };
+            }
+            return interrupted();
+        }
+        let mut verified = completed == TypingFeedback::Complete && current() && known.target.current(true);
         if verified
             && expect
                 .and_then(|condition| condition.element_selected)
@@ -864,6 +908,13 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum TypingFeedback {
+    Complete,
+    Different(usize),
+    Unknown,
+}
+
 fn type_with_feedback(
     initial: &str,
     text: &str,
@@ -871,7 +922,7 @@ fn type_with_feedback(
     mut active: impl FnMut() -> bool,
     mut send: impl FnMut(&str) -> Result<(), String>,
     mut read: impl FnMut(Duration) -> Result<String, String>,
-) -> bool {
+) -> TypingFeedback {
     let mut previous = initial.to_owned();
     let mut insertions: Vec<usize> = expected
         .char_indices()
@@ -883,25 +934,25 @@ fn type_with_feedback(
         })
         .collect();
     if text.is_empty() || insertions.is_empty() {
-        return false;
+        return TypingFeedback::Unknown;
     }
     for (offset, scalar) in text.char_indices() {
         let end = offset + scalar.len_utf8();
         if !active() || send(&text[offset..end]).is_err() {
-            return false;
+            return TypingFeedback::Unknown;
         }
         let started = Instant::now();
         let budget = Duration::from_millis(850);
         loop {
             let remaining = budget.saturating_sub(started.elapsed());
             if remaining.is_zero() || !active() {
-                return false;
+                return TypingFeedback::Unknown;
             }
             let Ok(actual) = read(remaining) else {
-                return false;
+                return TypingFeedback::Unknown;
             };
-            if !active() {
-                return false;
+            if !active() || started.elapsed() >= budget {
+                return TypingFeedback::Unknown;
             }
             if actual != previous {
                 insertions.retain(|start| {
@@ -909,7 +960,7 @@ fn type_with_feedback(
                         == Some(&expected[*start + text.len()..])
                 });
                 if insertions.is_empty() {
-                    return false;
+                    return TypingFeedback::Different(text[..offset].chars().count());
                 }
                 previous = actual;
                 break;
@@ -917,7 +968,11 @@ fn type_with_feedback(
             std::thread::sleep(Duration::from_millis(4));
         }
     }
-    previous == expected
+    if previous == expected {
+        TypingFeedback::Complete
+    } else {
+        TypingFeedback::Unknown
+    }
 }
 
 fn interrupted_write(handed_off: bool, disconnected: bool) -> Outcome {
@@ -960,7 +1015,7 @@ mod tests {
                 Ok(value.into())
             },
         );
-        assert!(completed);
+        assert_eq!(completed, TypingFeedback::Complete);
         assert_eq!(sent, ["春", "天", "🌸"]);
     }
 
@@ -983,7 +1038,7 @@ mod tests {
                 Ok("春".into())
             },
         );
-        assert!(!completed);
+        assert_eq!(completed, TypingFeedback::Unknown);
         assert_eq!(writes, "春");
     }
 
@@ -1003,9 +1058,26 @@ mod tests {
                 },
                 |_| Ok(reads.next().unwrap().into()),
             );
-            assert_eq!(success, completed);
+            assert_eq!(completed, if success { TypingFeedback::Complete } else { TypingFeedback::Different(0) });
             assert_eq!(sent, if success { 2 } else { 1 });
         }
+    }
+
+    #[test]
+    fn autocomplete_stops_the_tail_and_does_not_confuse_transport_loss_with_a_difference() {
+        for (reply, expected) in [
+            (Ok("https://other.invalid".into()), TypingFeedback::Different(0)),
+            (Err("stale_ref:页面已换".into()), TypingFeedback::Unknown),
+        ] {
+            let mut sent = String::new();
+            let result = type_with_feedback("", "https://example.org", "https://example.org",
+                || true, |part| { sent.push_str(part); Ok(()) }, |_| reply.clone());
+            assert_eq!(sent, "h");
+            assert_eq!(result, expected);
+        }
+        let mut reads = ["春", "春風"].into_iter();
+        assert_eq!(type_with_feedback("", "春天", "春天", || true, |_| Ok(()),
+            |_| Ok(reads.next().unwrap().to_owned())), TypingFeedback::Different(1));
     }
 
     #[test]
@@ -1066,7 +1138,7 @@ mod tests {
             );
             let mut reads = [format!("春{initial}"), expected.clone()].into_iter();
             let mut entered = String::new();
-            assert!(type_with_feedback(
+            assert_eq!(type_with_feedback(
                 initial,
                 "春天",
                 &expected,
@@ -1076,7 +1148,7 @@ mod tests {
                     Ok(())
                 },
                 |_| reads.next().ok_or_else(|| "多余读取".to_owned())
-            ));
+            ), TypingFeedback::Complete);
             assert_eq!(entered, "春天");
         }
     }

@@ -30,7 +30,7 @@ impl Accessibility for Silent {
         _: &dyn Fn() -> bool,
     ) -> Result<Evidence, String> {
         self.calls.push(action.into());
-        if action == "readback" {
+        if action == "readback_value" {
             assert!(value.is_none() && before.is_none());
             assert_eq!(target.element_id, "e7");
             assert_eq!(expect.unwrap().value_equals.as_deref(), Some("蓝色"));
@@ -81,29 +81,39 @@ fn delayed_editor_checks_the_same_value_without_resubmitting() {
     let mut reader = pending_value();
     reader
         .readbacks
-        .push_back(Err("precondition_failed:内容不符".into()));
+        .push_back(Ok(value_difference()));
     reader.readbacks.push_back(Ok(evidence("uia_target")));
     assert!(matches!(
         change_once(&mut reader, || true),
         ResultStep::Confirmed { .. }
     ));
-    assert_eq!(reader.calls, ["set_value", "readback", "readback"]);
+    assert_eq!(reader.calls, ["set_value", "readback_value", "readback_value"]);
+}
+
+fn value_difference() -> Evidence {
+    Evidence { check: Some("uia_value_differs".into()), matched: Some(false), ..Evidence::default() }
 }
 
 #[test]
-fn missing_confirmation_stays_unknown_and_never_retries_a_write() {
+fn known_difference_is_not_a_disconnect_and_never_retries_a_write() {
     let mut reader = pending_value();
     reader
         .readbacks
-        .resize(4, Err("precondition_failed:内容不符".into()));
+        .resize(4, Ok(value_difference()));
     assert!(matches!(
         change_once(&mut reader, || true),
-        ResultStep::UnknownInFlight { .. }
+        ResultStep::EditableMismatch { evidence, .. } if evidence.matched == Some(false)
     ));
     assert_eq!(
         reader.calls,
-        ["set_value", "readback", "readback", "readback", "readback"]
+        ["set_value", "readback_value", "readback_value", "readback_value", "readback_value"]
     );
+    for error in ["precondition_failed:状态已变", "unknown:读取失败"] {
+        let mut failed = pending_value();
+        failed.readbacks.extend([Ok(value_difference()), Err(error.into())]);
+        assert!(matches!(change_once(&mut failed, || true), ResultStep::UnknownInFlight { .. }));
+        assert_eq!(failed.calls, ["set_value", "readback_value", "readback_value"]);
+    }
     let mut lost = pending_value();
     lost.reply = Err("unknown:失联".into());
     assert!(matches!(
@@ -121,7 +131,7 @@ fn interruption_or_stale_control_ends_delayed_checks() {
         change_once(&mut stale, || true),
         ResultStep::UnknownInFlight { .. }
     ));
-    assert_eq!(stale.calls, ["set_value", "readback"]);
+    assert_eq!(stale.calls, ["set_value", "readback_value"]);
     let mut interrupted = pending_value();
     let permitted = std::cell::Cell::new(true);
     assert!(matches!(

@@ -33,6 +33,7 @@ pub enum ErrorCode {
     Busy,
     UserControl,
     StaleRef,
+    ValueMismatch,
     AmbiguousTarget,
     OutcomeUnknown,
     OperationConflict,
@@ -145,6 +146,9 @@ pub struct ObserveRequest {
     pub detail: DetailLevel,
     #[serde(default)]
     pub ocr: bool,
+    /// Optional overview image max long-edge in pixels (`320..=2560`; `None` uses backend default 1280).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_edge: Option<u32>,
     /// When true (only allowed outside ReadOnly scope and when capturing an image/region),
     /// copies the captured image directly to the Windows clipboard for zero-dialog paste workflows.
     #[serde(default)]
@@ -554,6 +558,7 @@ pub enum OperationTarget {
     },
     ImagePoint(PixelPointTarget),
     Window {
+        #[serde(alias = "item_id")]
         window_id: String,
     },
 }
@@ -614,8 +619,9 @@ pub enum ActStep {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expect: Option<ExpectCondition>,
     },
-    /// Bring a known window to the foreground and verify activation (never steals back after user takeover).
+    /// Bring a known window or tray item to the foreground and verify activation (never steals back after user takeover).
     Focus {
+        #[serde(alias = "item_id")]
         window_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expect: Option<ExpectCondition>,
@@ -718,12 +724,45 @@ impl ActStep {
     }
 }
 
+/// Optional lightweight observation attached directly to an `ActBatchResult` to cut follow-up round-trips.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PostObserveMode {
+    #[default]
+    None,
+    Auto,
+    Tree,
+    Image,
+}
+
+/// Compact live snapshot attached to `ActBatchResult` when `post_observe` is requested.
+/// Always stripped before persisting `ActBatchResult` into the idempotent operation ledger.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct PostObserveSnapshot {
+    pub snapshot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<WindowSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub elements: Vec<UiElementSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<ImagePayload>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_hints: Vec<SkillHint>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActBatchRequest {
     pub operation_id: String,
     pub steps: Vec<ActStep>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<AuthorizationScope>,
+    /// Optional post-action lightweight observation mode (excluded from idempotent request fingerprint).
+    #[serde(default)]
+    pub post_observe: PostObserveMode,
 }
 
 impl ActBatchRequest {
@@ -751,7 +790,7 @@ pub struct Evidence {
     pub note: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActBatchResult {
     pub ok: bool,
     pub operation_id: String,
@@ -778,6 +817,19 @@ pub struct ActBatchResult {
     /// Populated when `code == Some(ErrorCode::ConfirmationRequired)` right before an unauthorized critical step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmation: Option<ConfirmationPrompt>,
+    /// Optional compact post-action snapshot when requested via `ActBatchRequest.post_observe`.
+    /// Never persisted into `ledger.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_observe: Option<PostObserveSnapshot>,
+}
+
+impl ActBatchResult {
+    /// Returns a clone with ephemeral `post_observe` removed for compact ledger persistence.
+    pub fn without_post_observe(&self) -> Self {
+        let mut stripped = self.clone();
+        stripped.post_observe = None;
+        stripped
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -794,7 +846,7 @@ pub struct OperationRecordSummary {
     pub updated_at_utc: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatusResult {
     pub ok: bool,
     pub online: bool,
@@ -894,6 +946,18 @@ mod tests {
         let mut explicit_default = req.clone();
         explicit_default.scope = Some(AuthorizationScope::default());
         assert_eq!(req.request_fingerprint(), explicit_default.request_fingerprint());
+
+        let mut with_post_obs = req.clone();
+        with_post_obs.post_observe = PostObserveMode::Auto;
+        assert_eq!(
+            req.request_fingerprint(),
+            with_post_obs.request_fingerprint(),
+            "post_observe must never alter idempotent request fingerprint"
+        );
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::ValueMismatch).unwrap(),
+            "\"value_mismatch\""
+        );
     }
 
     #[test]
@@ -917,11 +981,19 @@ mod tests {
             owner: None,
             execution_attempts: Some(1),
             confirmation: None,
+            post_observe: Some(PostObserveSnapshot {
+                snapshot_id: "s9".into(),
+                ..Default::default()
+            }),
         };
         let v = serde_json::to_value(&success).unwrap();
         assert_eq!(v["phase"], "succeeded");
         assert_eq!(v["effect"], "confirmed");
         assert_eq!(v["evidence"]["matched"], true);
+        assert_eq!(v["post_observe"]["snapshot_id"], "s9");
+        let stripped = success.without_post_observe();
+        assert!(stripped.post_observe.is_none());
+        assert!(serde_json::to_value(&stripped).unwrap().get("post_observe").is_none());
     }
 
     #[test]
@@ -1054,5 +1126,44 @@ mod tests {
         let v_tray = serde_json::to_value(&with_tray).unwrap();
         assert_eq!(v_tray["tray_items"][0]["area"], "tray");
         assert!(v_tray["tray_items"][0].get("chevron_bounds").is_none());
+    }
+
+    #[test]
+    fn focus_and_window_target_accept_item_id_alias_and_reject_dual_field_conflict() {
+        let focus_via_alias: ActStep =
+            serde_json::from_str(r#"{"action":"focus","item_id":"tray_overflow:0:demo"}"#)
+                .expect("focus accepts item_id alias");
+        assert_eq!(
+            focus_via_alias,
+            ActStep::Focus {
+                window_id: "tray_overflow:0:demo".into(),
+                expect: None,
+            }
+        );
+
+        let dual_focus: Result<ActStep, _> = serde_json::from_str(
+            r#"{"action":"focus","window_id":"w_1","item_id":"tray_overflow:0:demo"}"#,
+        );
+        assert!(
+            dual_focus.is_err(),
+            "focus must reject conflicting window_id + item_id"
+        );
+
+        let target_via_alias: OperationTarget =
+            serde_json::from_str(r#"{"item_id":"tray:user:0:demo"}"#)
+                .expect("window target accepts item_id alias");
+        assert_eq!(
+            target_via_alias,
+            OperationTarget::Window {
+                window_id: "tray:user:0:demo".into()
+            }
+        );
+
+        let dual_target: Result<OperationTarget, _> =
+            serde_json::from_str(r#"{"window_id":"w_1","item_id":"tray:user:0:demo"}"#);
+        assert!(
+            dual_target.is_err(),
+            "OperationTarget::Window must reject conflicting window_id + item_id"
+        );
     }
 }

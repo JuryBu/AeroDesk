@@ -8,7 +8,8 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
     let mut observe_props = json!({
         "view": { "type": "string", "enum": ["auto", "image", "tree"], "default": "auto" },
         "detail": { "type": "string", "enum": ["brief", "normal", "full"], "default": "normal" },
-        "copy_to_clipboard": { "type": "boolean", "default": false, "description": "Needs view=image or region." }
+        "max_edge": { "type": "integer", "minimum": 320, "maximum": 2560 },
+        "copy_to_clipboard": { "type": "boolean", "default": false, "description": "Needs image/region." }
     });
 
     if has_cap("observe_window_id") {
@@ -20,7 +21,7 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
             "items": { "type": "integer" },
             "minItems": 4,
             "maxItems": 4,
-            "description": "Window physical px [l,t,w,h]."
+            "description": "Px [l,t,w,h]."
         });
     }
     if has_cap("observe_root") {
@@ -296,7 +297,7 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
 
     let mut tools = vec![json!({
         "name": "desktop_status",
-        "description": "Check daemon status, capabilities, owner, or operation_id receipt without claiming desktop.",
+        "description": "Check status/owner/operation_id without claiming desktop.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -309,7 +310,7 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
     if has_cap("desktop_windows") {
         tools.push(json!({
             "name": "desktop_windows",
-            "description": "List windows and matching tray/taskbar items with bounds and wakeable ids.",
+            "description": "List windows/tray items (wake tray item_id via focus window_id).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -323,7 +324,7 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
 
     tools.push(json!({
         "name": "desktop_observe",
-        "description": "Observe foreground window via UIA refs (@sN:eM) and/or frame.",
+        "description": "Observe window via UIA refs (@sN:eM) and/or frame.",
         "inputSchema": {
             "type": "object",
             "properties": observe_props,
@@ -339,7 +340,7 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
                 "items": { "type": "integer" },
                 "minItems": 4,
                 "maxItems": 4,
-                "description": "Overview image pixel coords [left,top,w,h]; do not multiply by scale."
+                "description": "Overview px [left,top,w,h]; don't multiply by scale."
             },
             "detail": { "type": "string", "enum": ["brief", "normal", "full"], "default": "normal" },
             "copy_to_clipboard": { "type": "boolean", "default": false }
@@ -362,7 +363,7 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
     let act_desc = if is_phase1a_only {
         "Run verified idempotent type_text steps under operation_id."
     } else {
-        "Run verified idempotent desktop steps (refs, image points, or window/tray ids)."
+        "Run idempotent desktop steps (refs, image points, or window/tray ids)."
     };
 
     tools.push(json!({
@@ -377,7 +378,8 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
                     "type": "array",
                     "minItems": 1,
                     "items": step_schema
-                }
+                },
+                "post_observe": { "type": "string", "enum": ["none", "auto", "tree", "image"], "default": "none" }
             },
             "additionalProperties": false
         }
@@ -386,7 +388,7 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
     if has_cap("desktop_launch_app") {
         tools.push(json!({
             "name": "desktop_launch_app",
-            "description": "Launch, reuse, or wake an app under operation_id and verify its window.",
+            "description": "Launch/reuse/wake an app and verify its window.",
             "inputSchema": {
                 "type": "object",
                 "required": ["operation_id", "app"],
@@ -405,7 +407,7 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
     // Strictly expose only user/agent control actions; internal remote_hold/remote_release are never exposed in MCP.
     tools.push(json!({
         "name": "desktop_control",
-        "description": "Fast-lane pause, resume, stop, or release active desktop control.",
+        "description": "Fast-lane pause/resume/stop/release control.",
         "inputSchema": {
             "type": "object",
             "required": ["action"],
@@ -419,7 +421,7 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
     if has_cap("desktop_skill") {
         tools.push(json!({
             "name": "desktop_skill",
-            "description": "Read/save verified desktop experience hints & checkpoints (hint-only; never executes raw steps).",
+            "description": "Read/save verified experience hints (hint-only).",
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
@@ -517,6 +519,10 @@ mod tests {
             obs_tool["inputSchema"]["properties"]["copy_to_clipboard"]["type"],
             "boolean"
         );
+        assert_eq!(
+            obs_tool["inputSchema"]["properties"]["max_edge"]["type"],
+            "integer"
+        );
         assert!(obs_tool["inputSchema"]["properties"].get("scope").is_none());
         let zoom_tool = tools
             .iter()
@@ -566,6 +572,10 @@ mod tests {
             .find(|t| t["name"] == "desktop_act_batch")
             .unwrap();
         assert!(act_tool["inputSchema"]["properties"].get("scope").is_none());
+        assert_eq!(
+            act_tool["inputSchema"]["properties"]["post_observe"]["enum"],
+            json!(["none", "auto", "tree", "image"])
+        );
         let variants = act_tool["inputSchema"]["properties"]["steps"]["items"]["oneOf"]
             .as_array()
             .unwrap();

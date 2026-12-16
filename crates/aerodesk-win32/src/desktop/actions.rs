@@ -159,7 +159,8 @@ fn verify_delayed_value(
     };
     let mut expected = action.expect.cloned().unwrap_or_default();
     expected.value_equals = Some(value.to_owned());
-    for delay in [12, 24, 48, 80] {
+    let mut delays = [12, 24, 48, 80].into_iter().peekable();
+    while let Some(delay) = delays.next() {
         let wait = Duration::from_millis(delay);
         if !ready() || deadline.saturating_duration_since(Instant::now()) <= wait {
             break;
@@ -171,7 +172,7 @@ fn verify_delayed_value(
         }
         let check = reader.control(
             action.reference,
-            ("readback", None),
+            ("readback_value", None),
             None,
             Some(&expected),
             remaining,
@@ -188,7 +189,20 @@ fn verify_delayed_value(
                     evidence: evidence("uia_value"),
                 };
             }
-            Err(reason) if reason.starts_with("precondition_failed:") => continue,
+            Ok(proof)
+                if proof.check.as_deref() == Some("uia_value_differs")
+                    && proof.matched == Some(false)
+                    && ready()
+                    && Instant::now() < deadline
+                    && window_matches(expected.window_focused.as_deref()) =>
+            {
+                if delays.peek().is_none() {
+                    return ResultStep::EditableMismatch {
+                        evidence: proof,
+                        reason: "同一控件多次读回的内容仍与预期不同，已停在当前步。请核对页面，不要重复写入".into(),
+                    };
+                }
+            }
             _ => {
                 return ResultStep::UnknownInFlight {
                     reason:
@@ -367,6 +381,8 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
                 };
             }
             work.snapshot = None;
+            work.last_picture_window = None;
+            self.pictures.forget_window();
             let result = target::focus(window_id, active);
             return if active() { result } else { stopped(&handoff) };
         }

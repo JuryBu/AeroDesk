@@ -33,7 +33,11 @@ impl NativeUia {
             hit = unsafe { self.walker.GetParentElementBuildCache(&hit, &self.cache) }
                 .map_err(|error| ui_error("核对光标下的控件", error))?;
         }
-        Err(stale("控件中心已被另一控件遮挡"))
+        let reason = match role_name(entry.key.role) {
+            "Button" | "Hyperlink" | "ListItem" => "控件中心命中其他控件，未按下。重新观察确认目标无误后，可对支持调用的控件使用 invoke，不要重复点中心",
+            _ => "无法核实控件中心的归属，未按下。请重新观察，避开遮挡处",
+        };
+        Err(stale(reason))
     }
 
     pub(crate) fn probe(&self, point: Option<[i32; 2]>) -> Result<UiElementSummary, String> {

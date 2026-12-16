@@ -36,13 +36,23 @@ pub(super) fn catlink_composer(window: &WindowSummary, editor: &UiElementSummary
                 > i64::from(window.bounds[1]) + i64::from(window.bounds[3]) / 2)
 }
 
+fn transfer_editor(item: &UiElementSummary) -> bool {
+    item.role == "Edit"
+        && item.editable
+        && item.enabled != Some(false)
+        && item.aria_role.as_deref() != Some("searchbox")
+        && transfer_prompt(&item.name)
+}
+
 fn transfer_header<'tree>(
     window: &WindowSummary,
     elements: &'tree [UiElementSummary],
     draft: &UiElementSummary,
     activated: &UiElementSummary,
 ) -> Option<&'tree UiElementSummary> {
-    if !catlink_composer(window, draft)
+    if !is_catlink(window)
+        || !transfer_editor(draft)
+        || activated.enabled == Some(false)
         || !inside(window.bounds, draft.bounds)
         || !inside(window.bounds, activated.bounds)
     {
@@ -82,8 +92,7 @@ fn transfer_header<'tree>(
             && middle < left + width
     });
     let heading = headings.next()?;
-    if headings.next().is_some() || heading.name != "文件传输助手" || !transfer_prompt(&draft.name)
-    {
+    if headings.next().is_some() || heading.name != "文件传输助手" {
         return None;
     }
     Some(heading)
@@ -157,14 +166,42 @@ pub(super) fn bind(
     window: &WindowSummary,
     elements: &[UiElementSummary],
     activated: &UiElementSummary,
+    step: &Step,
     intent: &mut CriticalActionIntent,
     active: &dyn Fn() -> bool,
 ) -> Result<(), String> {
-    let mut drafts = elements.iter().filter(|item| item.editable && item.focused);
-    let (Some(draft), None) = (drafts.next(), drafts.next()) else {
-        return Ok(());
-    };
     let transfer = is_catlink(window);
+    let direct_button = transfer
+        && matches!(
+            step,
+            Step::Invoke { .. }
+                | Step::Click {
+                    button: MouseButton::Left,
+                    count: 1,
+                    ..
+                }
+        )
+        && activated.role == "Button"
+        && activated.name.trim() == "发送"
+        && intent.recipient_or_target.is_none();
+    let mut drafts = elements.iter().filter(|item| item.editable && item.focused);
+    let mut candidates = elements.iter().filter(|item| transfer_editor(item));
+    let transfer_candidate = if direct_button {
+        candidates.next()
+    } else {
+        None
+    };
+    let draft = if let Some(candidate) = transfer_candidate {
+        if candidates.next().is_some() {
+            return Ok(());
+        }
+        candidate
+    } else {
+        let (Some(focused), None) = (drafts.next(), drafts.next()) else {
+            return Ok(());
+        };
+        focused
+    };
     let matched = if transfer && intent.recipient_or_target.is_none() {
         transfer_header(window, elements, draft, activated)
     } else if intent.recipient_or_target.is_none() {
@@ -173,7 +210,23 @@ pub(super) fn bind(
         None
     };
     let timeout = Duration::from_millis(450);
-    let value = match reader.read(&draft.element_ref, true, timeout) {
+    if !draft.focused {
+        if !direct_button || matched.is_none() || !active() {
+            return Ok(());
+        }
+        let visible = reader.control(
+            &draft.element_ref,
+            ("check_at", None),
+            None,
+            None,
+            timeout,
+            active,
+        )?;
+        if visible.matched != Some(true) || !active() {
+            return Err("stale_ref:未能核对原会话输入框的可见位置".into());
+        }
+    }
+    let value = match reader.read(&draft.element_ref, draft.focused, timeout) {
         Ok(value) => value,
         Err(reason) if matched.is_some() || reason.starts_with("hard_forbidden:") => {
             return Err(reason);
@@ -181,14 +234,17 @@ pub(super) fn bind(
         Err(_) => return Ok(()),
     };
     if let Some(anchor) = matched {
-        reader.control(
+        let verified = reader.control(
             &anchor.element_ref,
-            (if transfer { "check" } else { "check_header" }, None),
+            (if transfer { "check_at" } else { "check_header" }, None),
             None,
             None,
             timeout,
             active,
         )?;
+        if verified.matched != Some(true) || !active() {
+            return Err("stale_ref:原会话标题无法核实".into());
+        }
         intent.recipient_or_target = Some(anchor.name.clone());
     }
     intent

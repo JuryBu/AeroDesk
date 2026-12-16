@@ -93,7 +93,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
         let valid = || {
             self.current(epoch)
                 && work.snapshot.as_ref().is_some_and(|known| {
-                    known.has_image(&request.snapshot_id, epoch) && known.target.current(false)
+                    known.epoch == epoch && known.target.current(false)
                 })
         };
         if !valid() {
@@ -106,7 +106,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
         );
         let result = self
             .pictures
-            .get(epoch, &request.snapshot_id, request.region, Some(id));
+            .get(epoch, &request.snapshot_id, request.region, Some(id), None);
         if !valid() {
             return fail(ErrorCode::StaleRef, "裁切时窗口或控制已经改变");
         }
@@ -192,6 +192,8 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
         let allowed =
             || self.current(epoch) && !cancel.load(Ordering::Acquire) && !disconnect.is_triggered();
         work.snapshot = None;
+        work.last_picture_window = None;
+        self.pictures.forget_window();
         let mut result = target::launch(request, epoch, allowed);
         if !allowed() {
             result.ok = false;

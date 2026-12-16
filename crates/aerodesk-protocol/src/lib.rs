@@ -35,7 +35,8 @@ pub use types::{
     ConfirmationPrompt, ControlAction, ControlRequest, ControlResult, CriticalActionIntent,
     DetailLevel, ElementRef, ErrorCode, Evidence, ExpectCondition, ImagePayload, LaunchAppRequest,
     LaunchAppResult, MouseButton, NextHint, ObserveRequest, ObserveResult, ObserveView,
-    OperationRecordSummary, OperationTarget, PixelPointTarget, ShellTrayItem, StatusRequest,
+    OperationRecordSummary, OperationTarget, PixelPointTarget, PostObserveMode,
+    PostObserveSnapshot, ShellTrayItem, StatusRequest,
     StatusResult, StepTargetInfo, TargetContext, TrayArea, UiElementSummary, WindowSummary,
     WindowsRequest, WindowsResult, ZoomRequest, ZoomResult,
 };

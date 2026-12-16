@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{fmt, slice, thread};
 
@@ -33,6 +35,7 @@ mod overview;
 mod zoom;
 
 pub(crate) const FRAME_LIFETIME: Duration = Duration::from_secs(30);
+const CROP_LIFETIME: Duration = Duration::from_secs(90);
 const FIRST_FRAME_BUDGET: Duration = Duration::from_millis(750);
 const POINTER_RETRY_DELAY: Duration = Duration::from_millis(8);
 const MAX_PIXELS: u64 = 16 * 1024 * 1024;
@@ -44,6 +47,7 @@ pub struct Capture {
     frame: Option<Frame>,
     factory: Option<IDXGIFactory1>,
     original: Option<(String, Instant)>,
+    history: VecDeque<zoom::PastFrame>,
     baseline: Option<matching::Baseline>,
 }
 
@@ -54,13 +58,26 @@ impl Capture {
 
     pub fn reset(&mut self) {
         self.original = None;
+        self.history.clear();
         self.baseline = None;
         self.frame = None;
         self.factory = None;
     }
 
     pub fn grab(&mut self, snapshot_id: &str, bounds: [i32; 4]) -> Result<ImagePayload, String> {
-        self.original = None;
+        self.grab_with_edge(snapshot_id, bounds, overview::DEFAULT_OVERVIEW_EDGE)
+    }
+
+    pub(crate) fn grab_with_edge(
+        &mut self,
+        snapshot_id: &str,
+        bounds: [i32; 4],
+        max_edge: u32,
+    ) -> Result<ImagePayload, String> {
+        if !(320..=2560).contains(&max_edge) {
+            return Err("invalid_params:max_edge 须在 320 到 2560 之间".into());
+        }
+        self.archive_previous();
         self.baseline = None;
         let bounds = Rect::requested(bounds).map_err(|error| error.to_string())?;
         {
@@ -78,7 +95,7 @@ impl Capture {
             }
         }
         let frame = self.frame.as_mut().ok_or("没有可编码的桌面帧")?;
-        let payload = frame.overview(snapshot_id)?;
+        let payload = frame.overview_at(snapshot_id, max_edge)?;
         self.original = Some((snapshot_id.into(), Instant::now()));
         Ok(payload)
     }
@@ -367,8 +384,8 @@ fn outputs_for(factory: &IDXGIFactory1, bounds: Rect) -> GrabResult<Vec<Target>>
 struct Frame {
     bounds: Rect,
     outputs: Vec<OutputCapture>,
-    pixels: Vec<u8>,
-    encoded: Option<(overview::Encoding, String)>,
+    pixels: Arc<Vec<u8>>,
+    encoded: Option<([u32; 2], (overview::Encoding, String))>,
 }
 
 impl Frame {
@@ -399,7 +416,7 @@ impl Frame {
         Ok(Self {
             bounds,
             outputs,
-            pixels,
+            pixels: Arc::new(pixels),
             encoded: None,
         })
     }
@@ -424,6 +441,10 @@ impl Frame {
             };
             {
                 let mapped = output.map_staging(&texture, &tile, &staging)?;
+                if Arc::strong_count(pixels) > 1 {
+                    *pixels = Arc::default();
+                }
+                let pixels = Arc::make_mut(pixels);
                 clear_canvas(pixels, bounds)?;
                 let stride = bounds.size()[0] as usize * PIXEL_BYTES;
                 tile.paint(pixels, stride, |row| mapped.row(row));
@@ -623,7 +644,7 @@ impl OutputCapture {
 
     fn refresh(
         &mut self,
-        canvas: &mut [u8],
+        canvas: &mut Arc<Vec<u8>>,
         stride: usize,
         started_at: Instant,
     ) -> GrabResult<bool> {
@@ -631,7 +652,10 @@ impl OutputCapture {
             .read_update(self.has_pixels, started_at, |resource| {
                 let texture = self.desktop_texture(resource)?;
                 let mapped = self.map_tile(&texture, &self.tile)?;
-                self.tile.paint(canvas, stride, |row| mapped.row(row));
+                self.tile
+                    .paint(Arc::make_mut(canvas).as_mut_slice(), stride, |row| {
+                        mapped.row(row)
+                    });
                 Ok(())
             })?
             .is_some();

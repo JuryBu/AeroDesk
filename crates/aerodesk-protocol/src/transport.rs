@@ -131,6 +131,10 @@ pub enum GlowVisualState {
 pub enum TypeTextExecutionOutcome {
     /// Target verified before and after write; exact text matched.
     Confirmed { matched_text_len: usize },
+    /// Non-sensitive focused edit control remained valid and read back cleanly without leaking sensitive plaintext,
+    /// but the readback value differed from the expected text (e.g. browser address-bar autocomplete).
+    /// Keeps the active session alive without pausing or bumping `control_epoch`.
+    EditableMismatch { evidence: Evidence, reason: String },
     /// Precondition failed before any input was emitted.
     PreconditionFailed { actual_preview: String },
     /// Target reference is stale (window destroyed, recreated, or layout invalidated).
@@ -340,6 +344,11 @@ pub enum StepExecutionOutcome {
     /// target-effect proof (e.g. an action without explicit `expect`). Stops the current batch at this
     /// step WITHOUT marking the session lost, WITHOUT bumping `control_epoch`, and WITHOUT replaying.
     SubmittedUnverified { evidence: Evidence, reason: String },
+    /// Non-sensitive editable control remained valid and read back cleanly without leaking sensitive plaintext,
+    /// but its value differed from expected (e.g. address-bar autocomplete or async search readback).
+    /// Stops the batch as Failed/Partial with `ErrorCode::ValueMismatch` WITHOUT pausing the session,
+    /// hiding glow, or bumping `control_epoch`.
+    EditableMismatch { evidence: Evidence, reason: String },
     PreconditionFailed { actual_preview: String },
     StaleRef { reason: String },
     AmbiguousTarget { reason: String },
@@ -377,6 +386,9 @@ impl StepExecutionOutcome {
                     }
                 };
                 StepExecutionOutcome::Confirmed { evidence }
+            }
+            TypeTextExecutionOutcome::EditableMismatch { evidence, reason } => {
+                StepExecutionOutcome::EditableMismatch { evidence, reason }
             }
             TypeTextExecutionOutcome::PreconditionFailed { actual_preview } => {
                 StepExecutionOutcome::PreconditionFailed { actual_preview }

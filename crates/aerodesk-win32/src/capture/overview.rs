@@ -20,18 +20,27 @@ use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0
 
 use super::{mapped_span, Frame, PIXEL_BYTES};
 
-const MAX_OVERVIEW_EDGE: u32 = 1_280;
+pub(super) const DEFAULT_OVERVIEW_EDGE: u32 = 1_280;
 const JPEG_QUALITY: f32 = 0.82;
 const BGR_BYTES: usize = 3;
 const MAX_ENCODED_BYTES: u64 = ((MAX_JSONL_LINE_BYTES - 64 * 1024) / 4 * 3) as u64;
 
 impl Frame {
+    #[cfg(test)]
     pub(super) fn overview(&mut self, snapshot_id: &str) -> Result<ImagePayload, String> {
+        self.overview_at(snapshot_id, DEFAULT_OVERVIEW_EDGE)
+    }
+
+    pub(super) fn displayed(&self) -> [u32; 2] {
+        self.encoded.as_ref().map_or_else(|| overview_size(self.bounds.size()), |(size, _)| *size)
+    }
+
+    pub(super) fn overview_at(&mut self, snapshot_id: &str, max_edge: u32) -> Result<ImagePayload, String> {
         let original = self.bounds.size();
-        let [width, height] = overview_size(original);
+        let [width, height] = size_at(original, max_edge);
         let (format, data_base64) = match &self.encoded {
-            Some(cached) => cached.clone(),
-            None => {
+            Some((size, cached)) if *size == [width, height] => cached.clone(),
+            _ => {
                 let result = if [width, height] == original {
                     (
                         Encoding::Png,
@@ -49,7 +58,7 @@ impl Frame {
                         encode_image(format, width, height, &reduced, width as usize * BGR_BYTES)?,
                     )
                 };
-                self.encoded = Some(result.clone());
+                self.encoded = Some(([width, height], result.clone()));
                 result
             }
         };
@@ -69,12 +78,16 @@ impl Frame {
 }
 
 pub(super) fn overview_size(original: [u32; 2]) -> [u32; 2] {
+    size_at(original, DEFAULT_OVERVIEW_EDGE)
+}
+
+fn size_at(original: [u32; 2], max_edge: u32) -> [u32; 2] {
     let longest = u64::from(original[0].max(original[1]));
-    if longest <= u64::from(MAX_OVERVIEW_EDGE) {
+    if longest <= u64::from(max_edge) {
         return original;
     }
     original.map(|extent| {
-        ((u64::from(extent) * u64::from(MAX_OVERVIEW_EDGE) + longest / 2) / longest).max(1) as u32
+        ((u64::from(extent) * u64::from(max_edge) + longest / 2) / longest).max(1) as u32
     })
 }
 
@@ -426,7 +439,7 @@ mod tests {
         }
         Frame {
             bounds,
-            pixels,
+            pixels: pixels.into(),
             outputs: Vec::new(),
             encoded: None,
         }
@@ -509,18 +522,18 @@ mod tests {
         assert_eq!(container, GUID_ContainerFormatPng);
         assert_eq!(size, [first.width, first.height]);
         assert_eq!(size, [4, 2]);
-        assert_eq!(pixels, frame.pixels);
+        assert_eq!(pixels, *frame.pixels);
 
         let raw = mem::take(&mut frame.pixels);
         let reused = frame.overview("reused").unwrap();
         assert_ne!(reused.image_id, first.image_id);
         assert_eq!(reused.data_base64, first.data_base64);
         frame.pixels = raw;
-        frame.pixels[4] = 179;
+        std::sync::Arc::make_mut(&mut frame.pixels)[4] = 179;
         frame.encoded = None;
         let updated = frame.overview("updated").unwrap();
         assert_ne!(updated.data_base64, first.data_base64);
-        assert_eq!(decode_image(&updated).2, frame.pixels);
+        assert_eq!(decode_image(&updated).2, *frame.pixels);
     }
 
     #[test]

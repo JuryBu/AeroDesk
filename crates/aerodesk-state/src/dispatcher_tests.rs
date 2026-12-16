@@ -10,6 +10,42 @@ use aerodesk_protocol::{
 };
 use crate::session::LocalTestMutexProvider;
 
+#[test]
+fn adjacent_editor_hotkey_binds_only_its_own_value_and_preserves_explicit_checks() {
+    let editor = ElementRef::parse("@s1:e1").unwrap();
+    for (reference, explicit, expected) in [
+        ("@s1:e1", None, Some("new value")),
+        ("@s1:e1", Some("explicit"), Some("explicit")),
+        ("@s1:e2", None, None),
+        ("@s2:e1", None, None),
+    ] {
+        let mut steps = [
+            ResolvedActStep::SetValue {
+                target: editor.clone(),
+                value: "new value".into(),
+                before: None,
+                expect: None,
+            },
+            ResolvedActStep::Hotkey {
+                keys: vec!["Enter".into()],
+                target: Some(ResolvedTarget::Element(ElementRef::parse(reference).unwrap())),
+                before: Some(aerodesk_protocol::BeforeCondition {
+                    value_equals: explicit.map(String::from),
+                    value_contains: Some("value".into()),
+                    ..Default::default()
+                }),
+                expect: None,
+            },
+        ];
+        bind_followup_value(&mut steps);
+        let ResolvedActStep::Hotkey { before: Some(check), .. } = &steps[1] else {
+            panic!("missing precondition");
+        };
+        assert_eq!(check.value_equals.as_deref(), expected);
+        assert_eq!(check.value_contains.as_deref(), Some("value"));
+    }
+}
+
 struct FakeBackend {
     written_count: AtomicUsize,
     epoch_ref: Mutex<Option<Arc<AtomicU64>>>,
@@ -1946,5 +1982,994 @@ fn editable_browser_address_bar_surfaces_set_value_hint_once_and_respects_scope_
     );
 
     let _ = std::fs::remove_file(&skill_path);
+    let _ = std::fs::remove_file(&ledger_path);
+}
+
+#[test]
+fn editable_mismatch_keeps_session_active_glow_lit_and_records_non_replayable_ledger() {
+    let ledger_path = test_ledger("editable_mismatch_active");
+    let backend = Arc::new(FakeBackend::new());
+    let dispatcher = DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        Arc::new(LocalTestMutexProvider::new()),
+        OperationLedger::load_or_new(&ledger_path),
+        backend.clone(),
+    );
+    let caller = CallerCard::new("antigravity", "conv-mismatch", Some("AGY".into()), true);
+    let disc = DisconnectSignal::new();
+
+    // 1. Initial observe establishes active session + snapshot s8
+    let obs: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request(make_req(1, "desktop_observe", json!({}), Some(caller.clone())), &disc)
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(obs.ok);
+    let epoch_before = dispatcher.epoch_handle().load(Ordering::SeqCst);
+
+    // 2. TypeText returns EditableMismatch (e.g. Chrome address-bar autocomplete):
+    //    MUST NOT pause session, bump epoch, or hide glow; MUST attach post_observe when Auto!
+    backend.set_next_outcome(TypeTextExecutionOutcome::EditableMismatch {
+        evidence: Evidence {
+            check: Some("readback_mismatch".into()),
+            matched: Some(false),
+            verified_prefix_chars: Some(1),
+            note: Some("address bar autocompleted to history entry".into()),
+        },
+        reason: "编辑框读回值与预期不符（自动补全），会话保持活跃。".into(),
+    });
+    backend.set_next_observe(ObserveResult {
+        ok: true,
+        snapshot_id: Some("s9_post".into()),
+        control_epoch: Some(epoch_before),
+        window: Some(WindowSummary {
+            window_id: "w7".into(),
+            hwnd: 777,
+            pid: 4242,
+            app: "chrome.exe".into(),
+            title: "新标签页 - Google Chrome".into(),
+            focused: true,
+            bounds: [0, 0, 1280, 800],
+        }),
+        elements: vec![UiElementSummary {
+            element_ref: ElementRef::parse("@s9_post:e1").unwrap(),
+            role: "Edit".into(),
+            name: "地址和搜索栏".into(),
+            value_preview: Some("https://example.org/".into()),
+            editable: true,
+            focused: true,
+            enabled: None,
+            selected: None,
+            checked: None,
+            expanded: None,
+            aria_role: None,
+            bounds: [160, 52, 720, 32],
+        }],
+        ..Default::default()
+    });
+
+    let res: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    2,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-addr-mismatch",
+                        "post_observe": "auto",
+                        "steps": [{
+                            "action": "type_text",
+                            "target": {"ref": "@s8:e2"},
+                            "text": "h"
+                        }]
+                    }),
+                    Some(caller.clone()),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!res.ok);
+    assert_eq!(res.phase, ActionPhase::Failed);
+    assert_eq!(res.effect, ActionEffect::Partial);
+    assert_eq!(res.code, Some(ErrorCode::ValueMismatch));
+    assert_eq!(res.next, Some(NextHint::InspectTarget));
+    assert_eq!(res.stopped_at, Some(1));
+    assert_eq!(
+        dispatcher.epoch_handle().load(Ordering::SeqCst),
+        epoch_before,
+        "EditableMismatch must NOT bump control_epoch"
+    );
+    assert_eq!(
+        backend.stops.load(Ordering::SeqCst),
+        0,
+        "EditableMismatch must NOT trigger emergency stop"
+    );
+    assert_eq!(
+        backend.glow_history.lock().unwrap().last().copied(),
+        Some(GlowVisualState::ActiveMonochrome),
+        "EditableMismatch must keep glow lit"
+    );
+    let po = res.post_observe.as_ref().expect("auto post_observe on EditableMismatch");
+    assert_eq!(po.snapshot_id, "s9_post");
+    assert_eq!(po.page_url.as_deref(), Some("https://example.org/"));
+
+    // 3. Session remains Active (no status->resume ceremony needed) and new snapshot ref works immediately!
+    let status: StatusResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    3,
+                    "desktop_status",
+                    json!({"operation_id": "op-addr-mismatch"}),
+                    Some(caller.clone()),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(status.owner.as_ref().unwrap().state, "active");
+    let ledger_op = status.operation.expect("mismatch recorded in ledger");
+    assert_eq!(ledger_op.code, Some(ErrorCode::ValueMismatch));
+    assert!(
+        ledger_op.post_observe.is_none(),
+        "ledger MUST strip ephemeral post_observe payload"
+    );
+
+    // 4. Replaying same operation_id never re-executes; new operation_id using @s9_post:e1 succeeds directly
+    let writes_before_replay = backend.written_count.load(Ordering::SeqCst);
+    let replay: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    4,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-addr-mismatch",
+                        "post_observe": "none",
+                        "steps": [{
+                            "action": "type_text",
+                            "target": {"ref": "@s8:e2"},
+                            "text": "h"
+                        }]
+                    }),
+                    Some(caller.clone()),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(replay.code, Some(ErrorCode::ValueMismatch));
+    assert_eq!(backend.written_count.load(Ordering::SeqCst), writes_before_replay);
+
+    let follow_up: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    5,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-follow-up-ok",
+                        "post_observe": "auto",
+                        "steps": [{
+                            "action": "type_text",
+                            "target": {"ref": "@s9_post:e1"},
+                            "text": "ok"
+                        }]
+                    }),
+                    Some(caller),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(follow_up.ok);
+    assert!(
+        follow_up.post_observe.is_none(),
+        "Auto post_observe skips confirmed plain type_text to avoid context bloat"
+    );
+
+    let _ = std::fs::remove_file(&ledger_path);
+}
+
+#[test]
+fn post_observe_preserves_submitted_phase_and_drops_snapshot_on_mid_takeover() {
+    struct PostObsBackend {
+        observe_reqs: Mutex<Vec<ObserveRequest>>,
+        next_step: Mutex<Option<StepExecutionOutcome>>,
+        trigger_takeover_on_observe: Arc<std::sync::atomic::AtomicBool>,
+        pending_takeover: Mutex<Option<Arc<AtomicU64>>>,
+    }
+    impl DesktopBackend for PostObsBackend {
+        fn ocr_available(&self) -> bool {
+            false
+        }
+        fn observe(&self, req: &ObserveRequest, control_epoch: u64) -> ObserveResult {
+            self.observe_reqs.lock().unwrap().push(req.clone());
+            let idx = self.observe_reqs.lock().unwrap().len();
+            if idx >= 2 && self.trigger_takeover_on_observe.load(Ordering::SeqCst) {
+                if let Some(p) = self.pending_takeover.lock().unwrap().as_ref() {
+                    p.store(control_epoch, Ordering::SeqCst);
+                }
+            }
+            ObserveResult {
+                ok: true,
+                snapshot_id: Some(format!("s_po_{idx}")),
+                control_epoch: Some(control_epoch),
+                window: Some(WindowSummary {
+                    window_id: "w_po".into(),
+                    hwnd: 123,
+                    pid: 1234,
+                    app: "demo.exe".into(),
+                    title: "Demo".into(),
+                    focused: true,
+                    bounds: [0, 0, 1280, 800],
+                }),
+                ..Default::default()
+            }
+        }
+        fn check_hard_forbidden(&self, _: &OperationTarget) -> Option<String> {
+            None
+        }
+        fn execute_type_text(
+            &self,
+            _: &ElementRef,
+            _: &str,
+            _: Option<&aerodesk_protocol::BeforeCondition>,
+            _: Option<&aerodesk_protocol::ExpectCondition>,
+            _: u64,
+            _: &DisconnectSignal,
+        ) -> TypeTextExecutionOutcome {
+            TypeTextExecutionOutcome::Confirmed { matched_text_len: 1 }
+        }
+        fn execute_step(
+            &self,
+            _: &ResolvedActStep,
+            _: u64,
+            _: &DisconnectSignal,
+        ) -> StepExecutionOutcome {
+            self.next_step
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or(StepExecutionOutcome::Confirmed {
+                    evidence: Evidence::default(),
+                })
+        }
+        fn emergency_stop_and_release_keys(&self, _: u64) {}
+        fn set_glow_state(&self, _: GlowVisualState) {}
+    }
+
+    let ledger_path = test_ledger("post_observe_guards");
+    let trigger = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let backend = Arc::new(PostObsBackend {
+        observe_reqs: Mutex::new(Vec::new()),
+        next_step: Mutex::new(None),
+        trigger_takeover_on_observe: Arc::clone(&trigger),
+        pending_takeover: Mutex::new(None),
+    });
+    let dispatcher = DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        Arc::new(LocalTestMutexProvider::new()),
+        OperationLedger::load_or_new(&ledger_path),
+        backend.clone(),
+    );
+    *backend.pending_takeover.lock().unwrap() = Some(dispatcher.pending_takeover_epoch_handle());
+    let caller = CallerCard::new("antigravity", "conv-po", Some("AGY".into()), true);
+    let disc = DisconnectSignal::new();
+
+    let obs: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request(make_req(1, "desktop_observe", json!({}), Some(caller.clone())), &disc)
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(obs.snapshot_id.as_deref(), Some("s_po_1"));
+
+    // 1. SubmittedUnverified + post_observe="auto": attaches Brief tree snapshot WITHOUT turning Submitted into Succeeded
+    *backend.next_step.lock().unwrap() = Some(StepExecutionOutcome::SubmittedUnverified {
+        evidence: Evidence {
+            check: Some("gesture_submitted".into()),
+            ..Default::default()
+        },
+        reason: "已提交但未证明目标变化".into(),
+    });
+    let sub: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    2,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-sub-po",
+                        "post_observe": "auto",
+                        "steps": [{"action": "scroll", "delta_y": -120}]
+                    }),
+                    Some(caller.clone()),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!sub.ok);
+    assert_eq!(sub.phase, ActionPhase::Submitted);
+    assert_eq!(sub.effect, ActionEffect::Unverified);
+    assert_eq!(sub.post_observe.as_ref().unwrap().snapshot_id, "s_po_2");
+    {
+        let reqs = backend.observe_reqs.lock().unwrap();
+        assert_eq!(reqs.last().unwrap().view, ObserveView::Tree);
+        assert_eq!(reqs.last().unwrap().detail, DetailLevel::Brief);
+    }
+
+    // 2. If physical takeover happens mid-post_observe, stale snapshot MUST be dropped (never leaked)
+    trigger.store(true, Ordering::SeqCst);
+    let takeover_res: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    3,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-takeover-po",
+                        "post_observe": "image",
+                        "steps": [{"action": "click", "target": {"ref": "@s_po_2:e1"}}]
+                    }),
+                    Some(caller),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(takeover_res.ok);
+    assert!(
+        takeover_res.post_observe.is_none(),
+        "post_observe captured across takeover MUST be dropped"
+    );
+
+    let _ = std::fs::remove_file(&ledger_path);
+}
+
+#[test]
+fn recent_image_snapshots_allow_tree_interleave_readonly_older_zoom_and_evict_on_window_switch_or_release() {
+    use aerodesk_protocol::ImagePayload;
+
+    struct MultiFrameBackend {
+        next_obs: Mutex<Option<ObserveResult>>,
+        seen_zoom_snaps: Mutex<Vec<String>>,
+        seen_max_edges: Mutex<Vec<Option<u32>>>,
+    }
+    impl DesktopBackend for MultiFrameBackend {
+        fn ocr_available(&self) -> bool {
+            false
+        }
+        fn observe(&self, req: &ObserveRequest, control_epoch: u64) -> ObserveResult {
+            self.seen_max_edges.lock().unwrap().push(req.max_edge);
+            let mut obs = self.next_obs.lock().unwrap().take().unwrap();
+            obs.control_epoch = Some(control_epoch);
+            obs
+        }
+        fn zoom(&self, req: &ZoomRequest, control_epoch: u64) -> ZoomResult {
+            self.seen_zoom_snaps
+                .lock()
+                .unwrap()
+                .push(req.snapshot_id.clone());
+            ZoomResult {
+                ok: true,
+                snapshot_id: Some(req.snapshot_id.clone()),
+                control_epoch: Some(control_epoch),
+                image: Some(ImagePayload {
+                    image_id: format!("crop_{}", req.snapshot_id),
+                    mime_type: "image/png".into(),
+                    width: req.region[2] as u32,
+                    height: req.region[3] as u32,
+                    virtual_origin: [req.region[0], req.region[1]],
+                    scale: [1.0, 1.0],
+                    data_base64: String::new(),
+                }),
+                ocr_text: None,
+                copied_to_clipboard: req.copy_to_clipboard,
+                code: None,
+                message: None,
+                next: None,
+                owner: None,
+            }
+        }
+        fn check_hard_forbidden(&self, _: &OperationTarget) -> Option<String> {
+            None
+        }
+        fn execute_type_text(
+            &self,
+            _: &ElementRef,
+            _: &str,
+            _: Option<&aerodesk_protocol::BeforeCondition>,
+            _: Option<&aerodesk_protocol::ExpectCondition>,
+            _: u64,
+            _: &DisconnectSignal,
+        ) -> TypeTextExecutionOutcome {
+            TypeTextExecutionOutcome::Confirmed { matched_text_len: 1 }
+        }
+        fn execute_step(
+            &self,
+            _: &ResolvedActStep,
+            _: u64,
+            _: &DisconnectSignal,
+        ) -> StepExecutionOutcome {
+            StepExecutionOutcome::Confirmed {
+                evidence: Evidence::default(),
+            }
+        }
+        fn emergency_stop_and_release_keys(&self, _: u64) {}
+        fn set_glow_state(&self, _: GlowVisualState) {}
+    }
+
+    let make_obs = |snap: &str, win_id: &str, with_image: bool| ObserveResult {
+        ok: true,
+        snapshot_id: Some(snap.into()),
+        window: Some(WindowSummary {
+            window_id: win_id.into(),
+            hwnd: 10,
+            pid: 100,
+            app: "chrome.exe".into(),
+            title: win_id.into(),
+            focused: true,
+            bounds: [0, 0, 1280, 800],
+        }),
+        image: with_image.then(|| ImagePayload {
+            image_id: format!("img_{snap}"),
+            mime_type: "image/jpeg".into(),
+            width: 960,
+            height: 600,
+            virtual_origin: [0, 0],
+            scale: [1.0, 1.0],
+            data_base64: String::new(),
+        }),
+        ..Default::default()
+    };
+
+    let ledger_path = test_ledger("recent_image_lru");
+    let backend = Arc::new(MultiFrameBackend {
+        next_obs: Mutex::new(None),
+        seen_zoom_snaps: Mutex::new(Vec::new()),
+        seen_max_edges: Mutex::new(Vec::new()),
+    });
+    let dispatcher = DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        Arc::new(LocalTestMutexProvider::new()),
+        OperationLedger::load_or_new(&ledger_path),
+        backend.clone(),
+    );
+    let caller = CallerCard::new("antigravity", "conv-lru", Some("AGY".into()), true);
+    let disc = DisconnectSignal::new();
+
+    // 0. Invalid max_edge rejected before claiming desktop
+    let bad_edge: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(1, "desktop_observe", json!({"view": "image", "max_edge": 200}), Some(caller.clone())),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!bad_edge.ok);
+    assert_eq!(bad_edge.code, Some(ErrorCode::InvalidParams));
+    assert!(backend.seen_max_edges.lock().unwrap().is_empty());
+
+    // 1. Observe s1 (image, w1, max_edge=960) -> Observe s2 (image, w1) -> Observe s3 (tree-only, w1)
+    *backend.next_obs.lock().unwrap() = Some(make_obs("s1", "w1", true));
+    let o1: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(2, "desktop_observe", json!({"view": "image", "max_edge": 960}), Some(caller.clone())),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(o1.ok);
+    assert_eq!(*backend.seen_max_edges.lock().unwrap(), vec![Some(960)]);
+
+    *backend.next_obs.lock().unwrap() = Some(make_obs("s2", "w1", true));
+    let _ = dispatcher.handle_request(
+        make_req(3, "desktop_observe", json!({"view": "image"}), Some(caller.clone())),
+        &disc,
+    );
+    *backend.next_obs.lock().unwrap() = Some(make_obs("s3", "w1", false));
+    let _ = dispatcher.handle_request(
+        make_req(4, "desktop_observe", json!({"view": "tree"}), Some(caller.clone())),
+        &disc,
+    );
+
+    // 2. Latest image frame s2 STILL supports zoom + copy_to_clipboard even after tree-only s3!
+    let z_s2_clip: ZoomResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    5,
+                    "desktop_zoom",
+                    json!({"snapshot_id": "s2", "region": [0, 0, 100, 100], "copy_to_clipboard": true}),
+                    Some(caller.clone()),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(z_s2_clip.ok);
+    assert!(z_s2_clip.copied_to_clipboard);
+    assert_eq!(z_s2_clip.snapshot_id.as_deref(), Some("s2"));
+
+    // 3. Earlier cached frame s1 supports read-only zoom, passes exact snapshot_id="s1",
+    //    rejects copy_to_clipboard=true, and NEVER registers clickable image coordinates!
+    let z_s1_ro: ZoomResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    6,
+                    "desktop_zoom",
+                    json!({"snapshot_id": "s1", "region": [10, 10, 80, 80], "copy_to_clipboard": false}),
+                    Some(caller.clone()),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(z_s1_ro.ok);
+    assert_eq!(z_s1_ro.snapshot_id.as_deref(), Some("s1"));
+
+    let z_s1_clip: ZoomResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    7,
+                    "desktop_zoom",
+                    json!({"snapshot_id": "s1", "region": [10, 10, 80, 80], "copy_to_clipboard": true}),
+                    Some(caller.clone()),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!z_s1_clip.ok);
+    assert_eq!(z_s1_clip.code, Some(ErrorCode::StaleRef));
+
+    // Trying to click coordinates from older cached zoom crop_s1 MUST fail with StaleRef!
+    let click_old_crop: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    8,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-click-old-crop",
+                        "steps": [{"action": "click", "target": {"image_id": "crop_s1", "x": 10, "y": 10}}]
+                    }),
+                    Some(caller.clone()),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!click_old_crop.ok);
+    assert_eq!(click_old_crop.code, Some(ErrorCode::StaleRef));
+
+    assert_eq!(*backend.seen_zoom_snaps.lock().unwrap(), vec!["s2", "s1"]);
+
+    // 4. Switching to another window w2 immediately evicts w1's cached frames s1/s2!
+    *backend.next_obs.lock().unwrap() = Some(make_obs("s4", "w2", true));
+    let _ = dispatcher.handle_request(
+        make_req(9, "desktop_observe", json!({"view": "image"}), Some(caller.clone())),
+        &disc,
+    );
+    let z_evicted: ZoomResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    10,
+                    "desktop_zoom",
+                    json!({"snapshot_id": "s2", "region": [0, 0, 50, 50]}),
+                    Some(caller),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!z_evicted.ok);
+    assert_eq!(z_evicted.code, Some(ErrorCode::StaleRef));
+
+    // 5. Clicking a prior window's image_id after switching windows explains the cross-window replacement clearly
+    let click_evicted_win: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    11,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-click-evicted-win",
+                        "steps": [{"action": "click", "target": {"image_id": "img_s2", "x": 10, "y": 10}}]
+                    }),
+                    Some(CallerCard::new("antigravity", "conv-lru", Some("AGY".into()), true)),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!click_evicted_win.ok);
+    assert_eq!(click_evicted_win.code, Some(ErrorCode::StaleRef));
+    assert!(
+        click_evicted_win
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("先前观察的窗口"),
+        "expected cross-window replacement guidance, got {:?}",
+        click_evicted_win.message
+    );
+
+    // 6. Negative check: an unrelated unknown image_id MUST NOT claim cross-window replacement
+    let click_unrelated: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    12,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-click-unrelated-img",
+                        "steps": [{"action": "click", "target": {"image_id": "img_never_seen_999", "x": 10, "y": 10}}]
+                    }),
+                    Some(CallerCard::new("antigravity", "conv-lru", Some("AGY".into()), true)),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!click_unrelated.ok);
+    assert_eq!(click_unrelated.code, Some(ErrorCode::StaleRef));
+    assert!(
+        !click_unrelated
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("先前观察的窗口"),
+        "unrelated unknown image_id must not be mislabeled as evicted prior window: {:?}",
+        click_unrelated.message
+    );
+
+    let _ = std::fs::remove_file(&ledger_path);
+}
+
+#[test]
+fn unbound_tray_focus_returns_launch_app_guidance_instead_of_stale_ref() {
+    use aerodesk_protocol::{ShellTrayItem, TrayArea};
+
+    struct TrayListBackend;
+    impl DesktopBackend for TrayListBackend {
+        fn ocr_available(&self) -> bool {
+            false
+        }
+        fn capabilities(&self) -> Vec<String> {
+            vec!["desktop_windows".into(), "focus".into()]
+        }
+        fn list_windows(&self, _req: &WindowsRequest, control_epoch: u64) -> WindowsResult {
+            WindowsResult {
+                ok: true,
+                windows: Vec::new(),
+                tray_items: vec![
+                    ShellTrayItem {
+                        item_id: "tray:overflow:3:unbound".into(),
+                        area: TrayArea::TrayOverflow,
+                        name: "CatLink".into(),
+                        bounds: [0, 0, 0, 0],
+                        chevron_bounds: Some([2200, 1540, 32, 60]),
+                        app: None,
+                        hidden_window_id: None,
+                    },
+                    ShellTrayItem {
+                        item_id: "tray:user:0:bound".into(),
+                        area: TrayArea::Tray,
+                        name: "Demo".into(),
+                        bounds: [2240, 1540, 32, 60],
+                        chevron_bounds: None,
+                        app: Some("Demo.exe".into()),
+                        hidden_window_id: None,
+                    },
+                ],
+                skill_hints: Vec::new(),
+                control_epoch: Some(control_epoch),
+                code: None,
+                message: None,
+                next: None,
+                owner: None,
+            }
+        }
+        fn observe(&self, _: &ObserveRequest, _: u64) -> ObserveResult {
+            unreachable!()
+        }
+        fn check_hard_forbidden(&self, _: &OperationTarget) -> Option<String> {
+            None
+        }
+        fn execute_type_text(
+            &self,
+            _: &aerodesk_protocol::ElementRef,
+            _: &str,
+            _: Option<&aerodesk_protocol::BeforeCondition>,
+            _: Option<&aerodesk_protocol::ExpectCondition>,
+            _: u64,
+            _: &DisconnectSignal,
+        ) -> TypeTextExecutionOutcome {
+            TypeTextExecutionOutcome::Confirmed { matched_text_len: 1 }
+        }
+        fn execute_step(
+            &self,
+            _: &ResolvedActStep,
+            _: u64,
+            _: &DisconnectSignal,
+        ) -> StepExecutionOutcome {
+            StepExecutionOutcome::Confirmed {
+                evidence: Evidence {
+                    check: Some("focus".into()),
+                    matched: Some(true),
+                    note: None,
+                    verified_prefix_chars: None,
+                },
+            }
+        }
+        fn emergency_stop_and_release_keys(&self, _: u64) {}
+        fn set_glow_state(&self, _: GlowVisualState) {}
+    }
+
+    let ledger_path = test_ledger("unbound_tray_focus");
+    let dispatcher = DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        Arc::new(LocalTestMutexProvider::new()),
+        OperationLedger::load_or_new(&ledger_path),
+        Arc::new(TrayListBackend),
+    )
+    .with_post_observe_settle_delay(Duration::ZERO);
+    let caller = CallerCard::new("antigravity", "conv-tray", None, true);
+    let disc = DisconnectSignal::new();
+
+    let listed: WindowsResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    1,
+                    "desktop_windows",
+                    json!({"include_tray": true}),
+                    Some(caller.clone()),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(listed.ok);
+
+    // 1. Focusing an unbound tray item returns ProtocolError + desktop_launch_app guidance (never misleading StaleRef)
+    let unbound_res: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    2,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-focus-unbound",
+                        "steps": [{"action": "focus", "window_id": "tray:overflow:3:unbound"}]
+                    }),
+                    Some(caller.clone()),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!unbound_res.ok);
+    assert_eq!(unbound_res.code, Some(ErrorCode::ProtocolError));
+    assert_eq!(unbound_res.next, Some(NextHint::FixRequest));
+    assert!(
+        unbound_res
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("desktop_launch_app"),
+        "expected desktop_launch_app guidance, got {:?}",
+        unbound_res.message
+    );
+
+    // 2. Focusing a bound tray item still succeeds normally
+    let bound_res: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    3,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-focus-bound",
+                        "steps": [{"action": "focus", "window_id": "tray:user:0:bound"}]
+                    }),
+                    Some(caller),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(bound_res.ok);
+    let _ = std::fs::remove_file(&ledger_path);
+}
+
+#[test]
+fn post_observe_settle_wait_aborts_immediately_on_disconnect_without_calling_observe() {
+    struct SettleAbortBackend {
+        observe_calls: AtomicUsize,
+        trigger_disconnect: DisconnectSignal,
+    }
+    impl DesktopBackend for SettleAbortBackend {
+        fn ocr_available(&self) -> bool {
+            false
+        }
+        fn capabilities(&self) -> Vec<String> {
+            vec!["click".into()]
+        }
+        fn observe(&self, _: &ObserveRequest, control_epoch: u64) -> ObserveResult {
+            let n = self.observe_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            ObserveResult {
+                ok: true,
+                snapshot_id: Some(format!("s_settle_{n}")),
+                control_epoch: Some(control_epoch),
+                window: Some(WindowSummary {
+                    window_id: "w_settle".into(),
+                    hwnd: 42,
+                    pid: 420,
+                    title: "Demo".into(),
+                    app: "Demo.exe".into(),
+                    focused: true,
+                    bounds: [0, 0, 800, 600],
+                }),
+                elements: Vec::new(),
+                ..Default::default()
+            }
+        }
+        fn check_hard_forbidden(&self, _: &OperationTarget) -> Option<String> {
+            None
+        }
+        fn execute_type_text(
+            &self,
+            _: &aerodesk_protocol::ElementRef,
+            _: &str,
+            _: Option<&aerodesk_protocol::BeforeCondition>,
+            _: Option<&aerodesk_protocol::ExpectCondition>,
+            _: u64,
+            _: &DisconnectSignal,
+        ) -> TypeTextExecutionOutcome {
+            TypeTextExecutionOutcome::Confirmed { matched_text_len: 1 }
+        }
+        fn execute_step(
+            &self,
+            _: &ResolvedActStep,
+            _: u64,
+            _: &DisconnectSignal,
+        ) -> StepExecutionOutcome {
+            // Simulate client disconnect right after step submits (before post_observe settle finishes)
+            let sig = self.trigger_disconnect.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(25));
+                sig.trigger();
+            });
+            StepExecutionOutcome::SubmittedUnverified {
+                evidence: Evidence {
+                    check: Some("click".into()),
+                    matched: None,
+                    note: None,
+                    verified_prefix_chars: None,
+                },
+                reason: "submitted".into(),
+            }
+        }
+        fn emergency_stop_and_release_keys(&self, _: u64) {}
+        fn set_glow_state(&self, _: GlowVisualState) {}
+    }
+
+    let ledger_path = test_ledger("post_observe_settle_abort");
+    let disc = DisconnectSignal::new();
+    let backend = Arc::new(SettleAbortBackend {
+        observe_calls: AtomicUsize::new(0),
+        trigger_disconnect: disc.clone(),
+    });
+    let dispatcher = DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        Arc::new(LocalTestMutexProvider::new()),
+        OperationLedger::load_or_new(&ledger_path),
+        backend.clone(),
+    )
+    .with_post_observe_settle_delay(Duration::from_millis(400));
+    let caller = CallerCard::new("antigravity", "conv-settle", None, true);
+
+    let obs: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(1, "desktop_observe", json!({"view": "tree"}), Some(caller.clone())),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(obs.ok);
+    assert_eq!(backend.observe_calls.load(Ordering::SeqCst), 1);
+
+    let started = std::time::Instant::now();
+    let res: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    2,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-settle-abort",
+                        "post_observe": "image",
+                        "steps": [{"action": "click", "target": {"ref": "@s_settle_1:e1"}}]
+                    }),
+                    Some(caller),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(res.phase, ActionPhase::Submitted);
+    assert!(
+        res.post_observe.is_none(),
+        "post_observe must be skipped when disconnect triggers during settle wait"
+    );
+    assert_eq!(
+        backend.observe_calls.load(Ordering::SeqCst),
+        1,
+        "backend.observe must NOT be called after settle wait aborts on disconnect"
+    );
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "settle wait should abort promptly on disconnect instead of waiting full 400ms, took {elapsed:?}"
+    );
     let _ = std::fs::remove_file(&ledger_path);
 }

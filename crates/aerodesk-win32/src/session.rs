@@ -307,6 +307,35 @@ mod tests {
         assert!(capture_interrupted(12, &valid_from, Some(Instant::now())).is_some());
         assert!(capture_interrupted(12, &valid_from, None).is_none());
     }
+
+    #[test]
+    fn forget_window_wake_never_blocks_following_request_in_channel() {
+        let (sender, receiver) = mpsc::sync_channel::<WorkerMsg>(PICTURE_CHANNEL_CAP);
+        let wake_pending = AtomicBool::new(false);
+        for _ in 0..8 {
+            if !wake_pending.swap(true, Ordering::AcqRel) {
+                sender.try_send(WorkerMsg::Wake).expect("first wake fits");
+            }
+        }
+        sender
+            .try_send(WorkerMsg::ForgetWindow)
+            .expect("explicit FIFO ForgetWindow fits alongside Wake");
+        let (answer, _reply) = mpsc::sync_channel(1);
+        sender
+            .try_send(WorkerMsg::Request(PictureRequest {
+                epoch: 7,
+                snapshot: "s1".into(),
+                query: PictureQuery::Match {
+                    points: vec![[1, 1]],
+                    deadline: Instant::now() + MATCH_TIMEOUT,
+                },
+                answer,
+            }))
+            .expect("coalesced wake and ForgetWindow must never block immediate picture request");
+        assert!(matches!(receiver.recv().unwrap(), WorkerMsg::Wake));
+        assert!(matches!(receiver.recv().unwrap(), WorkerMsg::ForgetWindow));
+        assert!(matches!(receiver.recv().unwrap(), WorkerMsg::Request(_)));
+    }
 }
 
 impl Drop for Active {
@@ -322,11 +351,19 @@ impl Drop for Active {
 
 const PICTURE_TIMEOUT: Duration = Duration::from_secs(3);
 const MATCH_TIMEOUT: Duration = Duration::from_millis(500);
+const PICTURE_CHANNEL_CAP: usize = 8;
+
+enum WorkerMsg {
+    Request(PictureRequest),
+    ForgetWindow,
+    Wake,
+}
 
 enum PictureQuery {
     Image {
         bounds: [i32; 4],
         crop_id: Option<String>,
+        max_edge: Option<u32>,
     },
     Match {
         points: Vec<[i32; 2]>,
@@ -375,25 +412,33 @@ fn capture_interrupted(
 }
 
 struct CaptureThread {
-    commands: Option<mpsc::SyncSender<Option<PictureRequest>>>,
+    commands: Option<mpsc::SyncSender<WorkerMsg>>,
+    wake_pending: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl CaptureThread {
     fn start(valid_from: Arc<AtomicU64>, remote: Arc<AtomicBool>) -> Result<Self, String> {
-        let (commands, receiver) = mpsc::sync_channel::<Option<PictureRequest>>(1);
+        let (commands, receiver) = mpsc::sync_channel::<WorkerMsg>(PICTURE_CHANNEL_CAP);
+        let wake_pending = Arc::new(AtomicBool::new(false));
+        let wake_worker = wake_pending.clone();
         let worker = thread::Builder::new()
             .name("desktop-image".into())
             .spawn(move || {
                 let mut capture = Capture::new();
                 let mut last_epoch = None;
                 loop {
-                    if capture.remaining().is_zero() || remote.load(Ordering::Acquire) {
+                    if remote.load(Ordering::Acquire)
+                        || last_epoch
+                            .is_some_and(|epoch| epoch < valid_from.load(Ordering::Acquire))
+                    {
                         capture.reset();
                         last_epoch = None;
+                    } else if capture.remaining().is_zero() {
+                        capture.release_expired();
                     }
                     match receiver.recv_timeout(capture.remaining()) {
-                        Ok(Some(request)) => {
+                        Ok(WorkerMsg::Request(request)) => {
                             let deadline = request.query.deadline();
                             let interrupted = || {
                                 if remote.load(Ordering::Acquire) {
@@ -413,11 +458,20 @@ impl CaptureThread {
                                 last_epoch = Some(request.epoch);
                             }
                             let result = match request.query {
-                                PictureQuery::Image { bounds, crop_id } => match crop_id {
+                                PictureQuery::Image {
+                                    bounds,
+                                    crop_id,
+                                    max_edge,
+                                } => match crop_id {
                                     Some(image_id) => {
                                         capture.zoom(&request.snapshot, image_id, bounds)
                                     }
-                                    None => capture.grab(&request.snapshot, bounds),
+                                    None => match max_edge {
+                                        Some(edge) => {
+                                            capture.grab_with_edge(&request.snapshot, bounds, edge)
+                                        }
+                                        None => capture.grab(&request.snapshot, bounds),
+                                    },
                                 }
                                 .map(PictureReply::Image),
                                 PictureQuery::Match { points, .. } => capture
@@ -435,7 +489,12 @@ impl CaptureThread {
                                 let _ = request.answer.send(result);
                             }
                         }
-                        Ok(None) => {
+                        Ok(WorkerMsg::ForgetWindow) => {
+                            capture.reset();
+                            last_epoch = None;
+                        }
+                        Ok(WorkerMsg::Wake) => {
+                            wake_worker.store(false, Ordering::SeqCst);
                             if remote.load(Ordering::Acquire)
                                 || last_epoch
                                     .is_some_and(|epoch| epoch < valid_from.load(Ordering::Acquire))
@@ -445,8 +504,7 @@ impl CaptureThread {
                             }
                         }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            capture.reset();
-                            last_epoch = None;
+                            capture.release_expired();
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
@@ -455,6 +513,7 @@ impl CaptureThread {
             .map_err(|err| err.to_string())?;
         Ok(Self {
             commands: Some(commands),
+            wake_pending,
             worker: Some(worker),
         })
     }
@@ -486,9 +545,29 @@ impl Pictures {
 
     pub fn forget_before(&self, epoch: u64) {
         self.valid_from.fetch_max(epoch, Ordering::AcqRel);
+        self.wake();
+    }
+
+    pub fn forget_window(&self) {
         if let Ok(worker) = self.worker.lock() {
             if let Some(sender) = worker.as_ref().and_then(|task| task.commands.as_ref()) {
-                let _ = sender.try_send(None);
+                let _ = sender.try_send(WorkerMsg::ForgetWindow);
+            }
+        }
+    }
+
+    fn wake(&self) {
+        if let Ok(worker) = self.worker.lock() {
+            if let Some(task) = worker.as_ref() {
+                if !task.wake_pending.swap(true, Ordering::SeqCst) {
+                    if let Some(sender) = task.commands.as_ref() {
+                        if sender.try_send(WorkerMsg::Wake).is_err() {
+                            task.wake_pending.store(false, Ordering::SeqCst);
+                        }
+                    } else {
+                        task.wake_pending.store(false, Ordering::SeqCst);
+                    }
+                }
             }
         }
     }
@@ -499,8 +578,17 @@ impl Pictures {
         snapshot: &str,
         bounds: [i32; 4],
         crop_id: Option<String>,
+        max_edge: Option<u32>,
     ) -> Result<ImagePayload, String> {
-        match self.request(epoch, snapshot, PictureQuery::Image { bounds, crop_id })? {
+        match self.request(
+            epoch,
+            snapshot,
+            PictureQuery::Image {
+                bounds,
+                crop_id,
+                max_edge,
+            },
+        )? {
             PictureReply::Image(image) => Ok(image),
             _ => Err("抓图线程未返回图像".into()),
         }
@@ -577,7 +665,7 @@ impl Pictures {
                 .and_then(|task| task.commands.as_ref())
                 .ok_or("抓图线程不可用")?;
             channel
-                .try_send(Some(PictureRequest {
+                .try_send(WorkerMsg::Request(PictureRequest {
                     epoch,
                     snapshot: snapshot.into(),
                     query,

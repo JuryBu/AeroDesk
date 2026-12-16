@@ -282,6 +282,7 @@ struct Entry {
     key: NodeKey,
     bounds: [i32; 4],
     anchor_name: Option<BSTR>,
+    address_bar: bool,
     revoked: Cell<bool>,
 }
 
@@ -628,7 +629,14 @@ impl NativeUia {
         let (name, anchor_name) = match current_name(&element) {
             Ok(name) => {
                 let display = label(&name);
-                (display, tracks_name.then_some(name))
+                let is_transfer_edit = editable
+                    && role == "Edit"
+                    && matches!(
+                        display.trim(),
+                        "输入备忘文字，或粘贴图片/拖拽文件实现手机↔电脑双向互传"
+                            | "发文字或文件..."
+                    );
+                (display, (tracks_name || is_transfer_edit).then_some(name))
             }
             Err(error) if tracks_name || !error.starts_with("stale_ref:") => return Err(error),
             Err(_) => (String::new(), None),
@@ -658,6 +666,7 @@ impl NativeUia {
                 key,
                 bounds,
                 anchor_name,
+                address_bar: false,
                 revoked: Cell::default(),
             },
         );

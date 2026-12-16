@@ -9,7 +9,8 @@ use aerodesk_protocol::{
     DisconnectSignal, ElementRef, ErrorCode, Evidence, GlowVisualState, ImagePayload,
     IpcChannelKind, IpcRequest, LaunchAppRequest, LaunchAppResult, MouseButton, NextHint,
     ObserveRequest, ObserveResult, ObserveView, OperationTarget, PixelPointTarget,
-    ResolvedActStep, ResolvedTarget, StatusRequest, StatusResult, StepExecutionOutcome,
+    PostObserveMode, ResolvedActStep, ResolvedTarget, StatusRequest, StatusResult,
+    StepExecutionOutcome,
     StepTargetInfo, TargetContext, TrayArea, TypeTextExecutionOutcome, UiElementSummary,
     WindowSummary, WindowsRequest, WindowsResult, ZoomRequest, ZoomResult, ShellTrayItem,
     PHASE1B_FULL_CAPABILITIES,
@@ -560,6 +561,7 @@ fn mock_inbox_zero_extra_popups_within_authorized_scope_blocks_wrong_recipient_a
                 },
             ],
             scope: Some(authorized_scope.clone()),
+            post_observe: PostObserveMode::None,
         };
         let resp = dispatcher.handle_request(
             IpcRequest {
@@ -604,6 +606,7 @@ fn mock_inbox_zero_extra_popups_within_authorized_scope_blocks_wrong_recipient_a
             },
         ],
         scope: Some(authorized_scope.clone()),
+        post_observe: PostObserveMode::None,
     };
     let bob_resp = dispatcher.handle_request(
         IpcRequest {
@@ -670,6 +673,7 @@ fn mock_inbox_zero_extra_popups_within_authorized_scope_blocks_wrong_recipient_a
             expect: None,
         }],
         scope: Some(authorized_scope),
+        post_observe: PostObserveMode::None,
     };
     let drop_resp = dispatcher.handle_request(
         IpcRequest {
@@ -738,6 +742,7 @@ fn payment_doc_allowed_cashier_hard_forbidden_and_readonly_never_bypassed() {
             expect: None,
         }],
         scope: None,
+        post_observe: PostObserveMode::None,
     };
     let doc_res: ActBatchResult = serde_json::from_value(
         dispatcher
@@ -772,6 +777,7 @@ fn payment_doc_allowed_cashier_hard_forbidden_and_readonly_never_bypassed() {
             expect: None,
         }],
         scope: None,
+        post_observe: PostObserveMode::None,
     };
     let pay_res: ActBatchResult = serde_json::from_value(
         dispatcher
@@ -804,6 +810,7 @@ fn payment_doc_allowed_cashier_hard_forbidden_and_readonly_never_bypassed() {
             expect: None,
         }],
         scope: None,
+        post_observe: PostObserveMode::None,
     };
     let hk_res: ActBatchResult = serde_json::from_value(
         dispatcher
@@ -963,6 +970,7 @@ fn windows_zoom_pixel_mapping_epoch_invalidation_and_no_silent_control_fallback(
             expect: None,
         }],
         scope: None,
+        post_observe: PostObserveMode::None,
     };
     let click_res: ActBatchResult = serde_json::from_value(
         dispatcher
@@ -996,6 +1004,7 @@ fn windows_zoom_pixel_mapping_epoch_invalidation_and_no_silent_control_fallback(
             expect: None,
         }],
         scope: None,
+        post_observe: PostObserveMode::None,
     };
     let invoke_res: ActBatchResult = serde_json::from_value(
         dispatcher
@@ -1096,6 +1105,7 @@ fn windows_zoom_pixel_mapping_epoch_invalidation_and_no_silent_control_fallback(
                             expect: None,
                         }],
                         scope: None,
+                        post_observe: PostObserveMode::None,
                     })
                     .unwrap(),
                     caller: Some(caller_a),
@@ -1341,6 +1351,7 @@ fn idle_stale_zoom_never_claims_desktop_launch_is_idempotent_and_restricted_reje
                             expect: None,
                         }],
                         scope: None,
+                        post_observe: PostObserveMode::None,
                     })
                     .unwrap(),
                     caller: Some(codex.clone()),
@@ -1367,6 +1378,7 @@ fn idle_stale_zoom_never_claims_desktop_launch_is_idempotent_and_restricted_reje
                             expect: None,
                         }],
                         scope: None,
+                        post_observe: PostObserveMode::None,
                     })
                     .unwrap(),
                     caller: Some(codex.clone()),
@@ -1400,6 +1412,7 @@ fn idle_stale_zoom_never_claims_desktop_launch_is_idempotent_and_restricted_reje
                             expect: None,
                         }],
                         scope: Some(restricted),
+                        post_observe: PostObserveMode::None,
                     })
                     .unwrap(),
                     caller: Some(codex),
@@ -1517,6 +1530,7 @@ fn idle_stale_zoom_never_claims_desktop_launch_is_idempotent_and_restricted_reje
                         expect: None,
                     }],
                     scope: None,
+                    post_observe: PostObserveMode::None,
                 })
                 .unwrap(),
                 caller: Some(c2),
@@ -1564,6 +1578,7 @@ fn idle_stale_zoom_never_claims_desktop_launch_is_idempotent_and_restricted_reje
             },
         ],
         scope: None,
+        post_observe: PostObserveMode::None,
     };
     let sub_res: ActBatchResult = serde_json::from_value(
         dispatcher
@@ -1686,6 +1701,7 @@ fn correct_recipient_without_authorization_still_stops_with_zero_sent() {
                             },
                         ],
                         scope: None,
+                        post_observe: PostObserveMode::None,
                     })
                     .unwrap(),
                     caller: Some(caller.clone()),
@@ -1729,6 +1745,7 @@ fn correct_recipient_without_authorization_still_stops_with_zero_sent() {
                             expect: None,
                         }],
                         scope: Some(alice_only),
+                        post_observe: PostObserveMode::None,
                     })
                     .unwrap(),
                     caller: Some(caller),
@@ -1799,6 +1816,7 @@ fn windows_registers_only_bound_tray_items_and_clears_them_on_release() {
                             expect: None,
                         }],
                         scope: None,
+                        post_observe: PostObserveMode::None,
                     })
                     .unwrap(),
                     caller: Some(caller.clone()),
@@ -1827,6 +1845,7 @@ fn windows_registers_only_bound_tray_items_and_clears_them_on_release() {
                             expect: None,
                         }],
                         scope: None,
+                        post_observe: PostObserveMode::None,
                     })
                     .unwrap(),
                     caller: Some(caller.clone()),
@@ -1838,7 +1857,19 @@ fn windows_registers_only_bound_tray_items_and_clears_them_on_release() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(focus_unbound.code, Some(ErrorCode::StaleRef));
+    // Unbound tray item (app=None, hidden_window_id=None) must be rejected with clear desktop_launch_app guidance
+    // (distinct from an expired previously-bound tray item after release, which returns StaleRef below).
+    assert_eq!(focus_unbound.code, Some(ErrorCode::ProtocolError));
+    assert_eq!(focus_unbound.next, Some(NextHint::FixRequest));
+    assert!(
+        focus_unbound
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("desktop_launch_app"),
+        "expected unbound tray focus to guide to desktop_launch_app, got {:?}",
+        focus_unbound.message
+    );
     assert_eq!(backend.execute_calls.load(Ordering::SeqCst), calls_before);
 
     // Release bumps epoch and evicts prior tray item_id.
@@ -1865,6 +1896,7 @@ fn windows_registers_only_bound_tray_items_and_clears_them_on_release() {
                             expect: None,
                         }],
                         scope: None,
+                        post_observe: PostObserveMode::None,
                     })
                     .unwrap(),
                     caller: Some(caller),

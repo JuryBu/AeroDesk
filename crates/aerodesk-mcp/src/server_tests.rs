@@ -1022,6 +1022,7 @@ fn phase1b_mcp_bridge_exposes_seven_tools_strips_zoom_base64_and_enforces_scope_
                             owner: None,
                             execution_attempts: Some(1),
                             confirmation: Some(prompt),
+                            post_observe: None,
                         })
                         .unwrap(),
                     )
@@ -2138,4 +2139,307 @@ fn enforced_scope_overrides_observe_zoom_skill_and_blocks_clipboard_when_readonl
 
     let _ = std::fs::remove_dir_all(&paths_ro.root);
     let _ = std::fs::remove_dir_all(&paths_rest.root);
+}
+
+#[test]
+fn act_batch_post_observe_strips_base64_into_image_block_and_formats_value_mismatch() {
+    use aerodesk_protocol::{
+        ImagePayload, PostObserveSnapshot, WindowSummary, PHASE1B_FULL_CAPABILITIES,
+    };
+
+    struct PostObsPipe {
+        last_resp: Option<String>,
+        seen_post_observe: Arc<Mutex<Vec<Option<String>>>>,
+    }
+    impl PipeConnection for PostObsPipe {
+        fn write_line(&mut self, line: &str) -> Result<(), PipeError> {
+            let req: IpcRequest = decode_jsonl_line(line).unwrap();
+            let resp = match req.method.as_str() {
+                "hello" => IpcResponse::ok(
+                    req.id,
+                    serde_json::to_value(HelloResult {
+                        version: PROTOCOL_VERSION,
+                        ocr_available: false,
+                        capabilities: PHASE1B_FULL_CAPABILITIES
+                            .iter()
+                            .map(|s| (*s).to_string())
+                            .collect(),
+                        session_id: Some(1),
+                    })
+                    .unwrap(),
+                ),
+                "desktop_act_batch" => {
+                    let po_mode = req
+                        .params
+                        .get("post_observe")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    self.seen_post_observe.lock().unwrap().push(po_mode.clone());
+                    let op_id = req.params["operation_id"].as_str().unwrap().to_string();
+                    let result = if op_id == "op-mismatch" {
+                        ActBatchResult {
+                            ok: false,
+                            operation_id: op_id,
+                            phase: ActionPhase::Failed,
+                            effect: ActionEffect::Partial,
+                            completed: 0,
+                            stopped_at: Some(1),
+                            code: Some(ErrorCode::ValueMismatch),
+                            evidence: None,
+                            next: Some(NextHint::InspectTarget),
+                            message: Some("地址栏自动补全导致读回值与预期不同".into()),
+                            owner: None,
+                            execution_attempts: Some(1),
+                            confirmation: None,
+                            post_observe: Some(PostObserveSnapshot {
+                                snapshot_id: "s_post_1".into(),
+                                window: Some(WindowSummary {
+                                    window_id: "w_chrome".into(),
+                                    hwnd: 100,
+                                    pid: 1000,
+                                    app: "chrome.exe".into(),
+                                    title: "新标签页 - Google Chrome".into(),
+                                    focused: true,
+                                    bounds: [0, 0, 1280, 800],
+                                }),
+                                page_url: Some("https://example.org/".into()),
+                                elements: Vec::new(),
+                                image: None,
+                                skill_hints: Vec::new(),
+                                truncated: false,
+                            }),
+                        }
+                    } else {
+                        ActBatchResult {
+                            ok: true,
+                            operation_id: op_id,
+                            phase: ActionPhase::Succeeded,
+                            effect: ActionEffect::Confirmed,
+                            completed: 1,
+                            stopped_at: None,
+                            code: None,
+                            evidence: None,
+                            next: None,
+                            message: None,
+                            owner: None,
+                            execution_attempts: Some(1),
+                            confirmation: None,
+                            post_observe: Some(PostObserveSnapshot {
+                                snapshot_id: "s_post_img".into(),
+                                window: Some(WindowSummary {
+                                    window_id: "w_chrome".into(),
+                                    hwnd: 100,
+                                    pid: 1000,
+                                    app: "chrome.exe".into(),
+                                    title: "Example".into(),
+                                    focused: true,
+                                    bounds: [0, 0, 1280, 800],
+                                }),
+                                page_url: None,
+                                elements: Vec::new(),
+                                image: Some(ImagePayload {
+                                    image_id: "img_post_1".into(),
+                                    mime_type: "image/jpeg".into(),
+                                    width: 960,
+                                    height: 600,
+                                    virtual_origin: [0, 0],
+                                    scale: [1.5, 1.5],
+                                    data_base64: "POST_IMG_B64".into(),
+                                }),
+                                skill_hints: Vec::new(),
+                                truncated: false,
+                            }),
+                        }
+                    };
+                    IpcResponse::ok(req.id, serde_json::to_value(result).unwrap())
+                }
+                _ => IpcResponse::err(req.id, ErrorCode::ProtocolError, "unexpected"),
+            };
+            self.last_resp = Some(encode_jsonl_line(&resp).unwrap());
+            Ok(())
+        }
+        fn read_line(&mut self, _t: Duration) -> Result<String, PipeError> {
+            Ok(self.last_resp.take().unwrap())
+        }
+        fn disconnect_signal(&self) -> DisconnectSignal {
+            DisconnectSignal::new()
+        }
+        fn close(&mut self) {}
+    }
+
+    struct PostObsFactory {
+        seen_post_observe: Arc<Mutex<Vec<Option<String>>>>,
+    }
+    impl PipeClientFactory for PostObsFactory {
+        fn connect_business(&self, _t: Duration) -> Result<Box<dyn PipeConnection>, PipeError> {
+            Ok(Box::new(PostObsPipe {
+                last_resp: None,
+                seen_post_observe: Arc::clone(&self.seen_post_observe),
+            }))
+        }
+        fn connect_control(&self, _t: Duration) -> Result<Box<dyn PipeConnection>, PipeError> {
+            Err(PipeError::Offline("unused".into()))
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let paths = temp_paths("post_observe_mcp");
+    let mut server = McpStdioServer::new(
+        McpBridgeConfig {
+            caller: CallerCard::new("antigravity", "conv-post-obs", None, true),
+            data_paths: paths.clone(),
+            enforced_scope: None,
+            connect_timeout: Duration::from_secs(1),
+            rpc_timeout: Duration::from_secs(2),
+        },
+        Arc::new(PostObsFactory {
+            seen_post_observe: Arc::clone(&seen),
+        }),
+    );
+
+    // 1. post_observe="image" moves data_base64 into MCP image content block without duplicating it in structuredContent
+    let img_reply = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"desktop_act_batch","arguments":{"operation_id":"op-img","post_observe":"image","steps":[{"action":"focus","window_id":"w_chrome"}]}}}"#,
+        )
+        .unwrap();
+    assert_eq!(img_reply["result"]["isError"], false);
+    let content = img_reply["result"]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2);
+    assert_eq!(content[1]["type"], "image");
+    assert_eq!(content[1]["data"], "POST_IMG_B64");
+    assert_eq!(content[1]["mimeType"], "image/jpeg");
+    assert!(
+        img_reply["result"]["structuredContent"]["post_observe"]["image"]
+            .get("data_base64")
+            .is_none(),
+        "post_observe base64 must never be duplicated in structuredContent"
+    );
+    assert!(content[0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("附带终态快照 `s_post_img`"));
+
+    // 2. ValueMismatch + post_observe="auto" stays isError=false, mentions active session, includes snapshot & page_url
+    let mm_reply = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_act_batch","arguments":{"operation_id":"op-mismatch","post_observe":"auto","steps":[{"action":"set_value","target":{"ref":"@s1:e1"},"value":"https://example.org/"}]}}}"#,
+        )
+        .unwrap();
+    assert_eq!(mm_reply["result"]["isError"], false);
+    assert_eq!(
+        mm_reply["result"]["structuredContent"]["code"],
+        "value_mismatch"
+    );
+    let mm_text = mm_reply["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(mm_text.contains("会话保持活跃"));
+    assert!(mm_text.contains("附带终态快照 `s_post_1`"));
+    assert!(mm_text.contains("https://example.org/"));
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![Some("image".into()), Some("auto".into())]
+    );
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn mcp_act_batch_invalid_target_includes_focus_tray_guidance_without_connecting_daemon() {
+    let factory = Arc::new(MockFactory::new());
+    let paths = temp_paths("bad_target_hint");
+    let mut server = McpStdioServer::new(
+        McpBridgeConfig {
+            caller: CallerCard::new("antigravity", "conv-hint", None, true),
+            data_paths: paths.clone(),
+            enforced_scope: None,
+            connect_timeout: Duration::from_secs(1),
+            rpc_timeout: Duration::from_secs(1),
+        },
+        factory.clone(),
+    );
+
+    let tray_click_reply = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"desktop_act_batch","arguments":{"operation_id":"op-bad","steps":[{"action":"click","target":{"item_id":"tray_overflow:0:demo"}}]}}}"#,
+        )
+        .unwrap();
+    assert_eq!(tray_click_reply["result"]["isError"], false);
+    assert_eq!(
+        tray_click_reply["result"]["structuredContent"]["code"],
+        "invalid_params"
+    );
+    let tray_text = tray_click_reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        tray_text.contains(r#"{"action":"focus","window_id":"tray_overflow:0:demo"}"#),
+        "tray click should guide weak model directly to focus window_id, got: {tray_text}"
+    );
+    assert_eq!(factory.business_connects.load(Ordering::SeqCst), 0);
+
+    let bad_shape = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_act_batch","arguments":{"operation_id":"op-bad-2","steps":[{"action":"click","target":{"bad_key":"x"}}]}}}"#,
+        )
+        .unwrap();
+    assert_eq!(bad_shape["result"]["isError"], false);
+    assert_eq!(
+        bad_shape["result"]["structuredContent"]["code"],
+        "invalid_params"
+    );
+    let text = bad_shape["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains(r#"{"action":"focus","window_id":"..."}"#),
+        "malformed OperationTarget error should guide weak models to focus window_id, got: {text}"
+    );
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn mcp_windows_summary_guides_unbound_tray_items_to_launch_app_only_when_present() {
+    let factory = Arc::new(MockFactory::new());
+    factory.push_hello(2);
+    factory.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":1,"result":{"ok":true,"windows":[],"tray_items":[{"item_id":"tray:overflow:3:demo","area":"tray_overflow","name":"DemoApp","bounds":[0,0,0,0]}],"control_epoch":2}}"#
+            .into(),
+    ));
+    factory.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":3,"result":{"ok":true,"windows":[],"tray_items":[{"item_id":"tray:user:0:demo","area":"tray","name":"DemoApp","bounds":[10,10,20,20],"app":"DemoApp.exe"}],"control_epoch":2}}"#
+            .into(),
+    ));
+
+    let paths = temp_paths("win_tray_note");
+    let mut server = McpStdioServer::new(
+        McpBridgeConfig {
+            caller: CallerCard::new("antigravity", "conv-win-note", None, true),
+            data_paths: paths.clone(),
+            enforced_scope: None,
+            connect_timeout: Duration::from_secs(1),
+            rpc_timeout: Duration::from_secs(1),
+        },
+        factory,
+    );
+
+    let unbound = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"desktop_windows","arguments":{"include_tray":true}}}"#,
+        )
+        .unwrap();
+    let unbound_text = unbound["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        unbound_text.contains("desktop_launch_app"),
+        "expected unbound tray summary to guide to desktop_launch_app, got: {unbound_text}"
+    );
+
+    let bound = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_windows","arguments":{"include_tray":true}}}"#,
+        )
+        .unwrap();
+    let bound_text = bound["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !bound_text.contains("desktop_launch_app"),
+        "bound-only tray summary must stay concise without extra note, got: {bound_text}"
+    );
+    let _ = std::fs::remove_dir_all(&paths.root);
 }

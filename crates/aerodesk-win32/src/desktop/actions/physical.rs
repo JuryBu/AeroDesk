@@ -28,6 +28,14 @@ fn resolve(known: &Snapshot, target: &ResolvedTarget) -> Result<[i32; 2], Result
         .ok_or_else(stale)
 }
 
+fn element_check(require_focus: bool, before_press: bool) -> &'static str {
+    match (require_focus, before_press) {
+        (true, _) => "check_focused",
+        (false, true) => "check_at",
+        (false, false) => "check",
+    }
+}
+
 fn validate(
     reader: &mut impl Accessibility,
     known: &Snapshot,
@@ -56,7 +64,7 @@ fn validate(
         reader
             .control(
                 reference,
-                ("check", None),
+                (element_check(require_focus, false), None),
                 before,
                 None,
                 CONTROL_BUDGET,
@@ -92,13 +100,14 @@ fn verify_result(
         step,
         Step::Click {
             button: MouseButton::Left,
+            count: 1,
             ..
         }
     ) && reference.is_some_and(|reference| {
         known
             .elements
             .iter()
-            .any(|item| item.element_ref == *reference && item.editable && !item.focused)
+            .any(|item| item.element_ref == *reference && item.editable)
     });
     let deadline = Instant::now() + Duration::from_millis(660);
     while active() && Instant::now() < deadline {
@@ -343,11 +352,7 @@ pub(super) fn perform(
             return Err("stale_ref:复核期间控制已结束".into());
         }
         if let Some(ResolvedTarget::Element(reference)) = primary.as_ref() {
-            let verification = if keyboard {
-                "check_focused"
-            } else {
-                "check_at"
-            };
+            let verification = element_check(keyboard, true);
             reader.control(
                 reference,
                 (verification, None),
@@ -410,6 +415,14 @@ pub(super) fn perform(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_checks_focus_both_times_while_pointer_requires_a_fresh_hit() {
+        assert_eq!(element_check(true, false), "check_focused");
+        assert_eq!(element_check(true, true), "check_focused");
+        assert_eq!(element_check(false, false), "check");
+        assert_eq!(element_check(false, true), "check_at");
+    }
 
     #[test]
     fn center_is_physical_and_rejects_bad_geometry() {

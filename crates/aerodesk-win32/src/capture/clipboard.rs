@@ -1,5 +1,5 @@
 use super::{
-    overview::clipboard_png, zoom::physical_region, Capture, Rect, FRAME_LIFETIME, PIXEL_BYTES,
+    overview::clipboard_png, zoom::physical_region_at, Capture, Rect, CROP_LIFETIME, PIXEL_BYTES,
 };
 
 pub(crate) struct ClipboardImage {
@@ -13,29 +13,28 @@ impl Capture {
         snapshot: &str,
         region: Option<[i32; 4]>,
     ) -> Result<ClipboardImage, String> {
-        let stamp = self
-            .original
-            .as_ref()
-            .filter(|(key, stamp)| key == snapshot && stamp.elapsed() < FRAME_LIFETIME)
-            .map(|(_, stamp)| *stamp)
-            .ok_or("stale_ref:复制前原图已过期")?;
-        let frame = self.frame.as_ref().ok_or("stale_ref:原图已释放")?;
-        let image = prepare(frame.bounds, &frame.pixels, region)?;
-        if stamp.elapsed() >= FRAME_LIFETIME {
+        if !self.is_latest(snapshot) {
+            return Err("stale_ref:只能复制本窗最新的有效图像".into());
+        }
+        let (bounds, displayed, pixels, stamp) = self.for_crop(snapshot)?;
+        let image = prepare_at(bounds, displayed, pixels, region)?;
+        if stamp.elapsed() >= CROP_LIFETIME {
             return Err("stale_ref:准备剪贴板期间原图已过期".into());
         }
         Ok(image)
     }
 }
 
-fn prepare(
+fn prepare_at(
     bounds: Rect,
+    displayed: [u32; 2],
     pixels: &[u8],
     region: Option<[i32; 4]>,
 ) -> Result<ClipboardImage, String> {
     let [source_width, source_height] = bounds.size();
     let [left, top, width, height] = match region {
-        Some(area) => physical_region(bounds, area).ok_or("invalid_params:复制区域不在概览图内")?,
+        Some(area) => physical_region_at(bounds, displayed, area)
+            .ok_or("invalid_params:复制区域不在概览图内")?,
         None => [0, 0, source_width as i32, source_height as i32],
     };
     let stride = source_width as usize * PIXEL_BYTES;
@@ -70,6 +69,19 @@ fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn prepare(
+        bounds: Rect,
+        pixels: &[u8],
+        region: Option<[i32; 4]>,
+    ) -> Result<ClipboardImage, String> {
+        prepare_at(
+            bounds,
+            super::super::overview::overview_size(bounds.size()),
+            pixels,
+            region,
+        )
+    }
 
     #[test]
     fn clipboard_dib_and_png_use_identical_lossless_crop_not_preview() {

@@ -41,6 +41,11 @@ impl ImageRegistry {
         self.order.clear();
     }
 
+    /// Returns all currently registered `image_id`s (for diagnostics when evicted by a window switch).
+    pub fn image_ids(&self) -> Vec<String> {
+        self.order.iter().cloned().collect()
+    }
+
     /// Evicts any registered images belonging to earlier snapshots within the same control epoch
     /// so stale images from superseded `desktop_observe` calls fail pre-check before touching ledger.
     pub fn retain_only_snapshot(&mut self, keep_snapshot_id: &str) {

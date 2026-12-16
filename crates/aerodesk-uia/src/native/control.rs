@@ -23,7 +23,9 @@ enum Action<'a> {
 impl<'a> Action<'a> {
     fn parse(action: &str, value: Option<&'a str>) -> Result<Self, String> {
         match (action, value) {
-            ("check" | "check_at" | "check_focused" | "readback", None) => Ok(Self::Check),
+            ("check" | "check_at" | "check_focused" | "readback" | "readback_value", None) => {
+                Ok(Self::Check)
+            }
             ("invoke", None) => Ok(Self::Invoke),
             ("select", None) => Ok(Self::Select),
             ("set_value", Some(value))
@@ -162,6 +164,23 @@ impl Observed {
     }
 }
 
+fn needs_original_bounds(action: &str, address_bar: bool, exact_value: bool) -> bool {
+    match action {
+        "readback" | "readback_value" => false,
+        "check_focused" if address_bar && exact_value => false,
+        _ => true,
+    }
+}
+
+fn same_address_row(original: [i32; 4], current: [i32; 4]) -> bool {
+    original[1] == current[1]
+        && original[3] == current[3]
+        && original[2] > 0
+        && current[2] > 0
+        && original[0].max(current[0])
+            < original[0].saturating_add(original[2]).min(current[0].saturating_add(current[2]))
+}
+
 impl NativeUia {
     pub(crate) fn control(
         &self,
@@ -176,10 +195,24 @@ impl NativeUia {
         let action = if header_check { "check" } else { action };
         let check_at = action == "check_at";
         let check_focused = action == "check_focused";
-        let same_bounds = action != "readback";
-        let action = Action::parse(action, value)?;
+        let value_readback = action == "readback_value";
+        let parsed = Action::parse(action, value)?;
         let (snapshot, entry) = self.resolve(target)?;
-        let current = self.verify_target(snapshot, entry, check_focused, same_bounds)?;
+        let same_bounds = needs_original_bounds(
+            action,
+            entry.address_bar,
+            before.is_some_and(|condition| condition.value_equals.is_some()),
+        );
+        let action = parsed;
+        let verify = || {
+            let current = self.verify_target(snapshot, entry, check_focused, same_bounds)?;
+            if check_focused && !same_bounds && !same_address_row(entry.bounds, super::element_bounds(&current)?) {
+                entry.revoked.set(true);
+                return Err(stale("地址栏位置已改变，请重新观察"));
+            }
+            Ok(current)
+        };
+        let current = verify()?;
         if header_check {
             self.check_header(snapshot, target)?;
         }
@@ -199,16 +232,31 @@ impl NativeUia {
         let needs_value = before.needs_value() || (reads_expectation && expected.needs_value());
         let needs_selection =
             before.selected.is_some() || (reads_expectation && expected.selected.is_some());
-        let initial = Observed::read(&current, needs_value, needs_selection, false)?;
+        let initial = Observed::read(&current, needs_value, needs_selection, value_readback)?;
         if let Some(reason) = before.mismatch(&initial) {
             return Err(precondition_failed(reason));
         }
         if check_only {
             if let Some(reason) = expected.mismatch(&initial) {
+                if value_readback
+                    && expected.equals.is_some()
+                    && initial.value.is_some()
+                    && initial.value.as_deref() != expected.equals
+                    && expected
+                        .selected
+                        .is_none_or(|selected| initial.selected == Some(selected))
+                {
+                    verify()?;
+                    return Ok(Evidence {
+                        check: Some("uia_value_differs".into()),
+                        matched: Some(false),
+                        ..Evidence::default()
+                    });
+                }
                 return Err(precondition_failed(reason));
             }
             if needs_value || needs_selection {
-                self.verify_target(snapshot, entry, check_focused, same_bounds)?;
+                verify()?;
             }
             if check_at {
                 self.verify_center_hit(snapshot, entry)?;
@@ -353,6 +401,25 @@ fn after_write(reason: impl AsRef<str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_focused_address_bar_with_exact_value_can_resize_before_a_key() {
+        assert!(!needs_original_bounds("check_focused", true, true));
+        assert!(needs_original_bounds("check_focused", true, false));
+        assert!(needs_original_bounds("check_focused", false, true));
+        for action in ["check_at", "check", "set_value", "select", "invoke"] {
+            assert!(needs_original_bounds(action, true, true));
+        }
+    }
+
+    #[test]
+    fn address_bar_must_remain_on_the_same_row_and_overlap() {
+        let original = [90, 70, 1923, 40];
+        assert!(same_address_row(original, [90, 70, 2012, 40]));
+        assert!(!same_address_row(original, [90, 71, 2012, 40]));
+        assert!(!same_address_row(original, [90, 70, 2012, 41]));
+        assert!(!same_address_row(original, [2013, 70, 30, 40]));
+    }
 
     #[test]
     fn conditions_require_each_requested_property_and_preserve_text_exactly() {
