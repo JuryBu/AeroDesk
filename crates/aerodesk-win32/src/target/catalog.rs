@@ -7,7 +7,7 @@ use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetClassNameW, GetForegroundWindow, GetShellWindow,
     GetWindowLongW, GetWindowTextW, IsIconic, IsWindowVisible, GWL_EXSTYLE, WS_EX_APPWINDOW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
 const MAX_LISTED_WINDOWS: usize = 48;
@@ -36,7 +36,7 @@ fn enumerate() -> Result<Vec<HWND>, String> {
     Ok(windows)
 }
 
-fn offered(handle: HWND) -> bool {
+pub(super) fn offered(handle: HWND) -> bool {
     if !visible(handle) || unsafe { GetShellWindow() } == handle {
         return false;
     }
@@ -71,7 +71,7 @@ fn offered(handle: HWND) -> bool {
 /// Identifies visible, interactive (non-click-through), titled floating tool windows
 /// (such as topmost non-activating monitor capsules/panels) while strictly excluding
 /// transparent overlays and tiny untitled event targets.
-fn offered_floating_tool(handle: HWND) -> bool {
+pub(super) fn offered_floating_tool(handle: HWND) -> bool {
     if !visible(handle) || unsafe { GetShellWindow() } == handle {
         return false;
     }
@@ -115,6 +115,41 @@ fn scan_floating_tools(allowed: &impl Fn() -> bool) -> Result<Vec<Target>, ScanE
             return Err(ScanError::Stopped);
         }
         if offered_floating_tool(handle) {
+            if let Ok(target) = Target::from_handle(handle) {
+                targets.push(target);
+            }
+        }
+    }
+    Ok(targets)
+}
+
+/// Scans standard visible/minimized windows plus strictly qualified non-activating topmost tool
+/// windows (e.g. floating status monitors) so `desktop_launch_app` shares one unified catalog with
+/// `desktop_windows` and never loses sight of an already-running floating tool window.
+pub(super) fn scan_launchable(allowed: &impl Fn() -> bool) -> Result<Vec<Target>, ScanError> {
+    if !allowed() {
+        return Err(ScanError::Stopped);
+    }
+    let enumerated = enumerate();
+    if !allowed() {
+        return Err(ScanError::Stopped);
+    }
+    let mut targets = Vec::new();
+    for handle in enumerated.map_err(ScanError::Windows)? {
+        if !allowed() {
+            return Err(ScanError::Stopped);
+        }
+        let standard = offered(handle);
+        let strict_tool = !standard
+            && offered_floating_tool(handle)
+            && {
+                let ex = unsafe { GetWindowLongW(handle, GWL_EXSTYLE) } as u32;
+                (ex & WS_EX_NOACTIVATE.0) != 0
+                    && (ex & WS_EX_TOOLWINDOW.0) != 0
+                    && (ex & WS_EX_TOPMOST.0) != 0
+                    && (ex & WS_EX_TRANSPARENT.0) == 0
+            };
+        if standard || strict_tool {
             if let Ok(target) = Target::from_handle(handle) {
                 targets.push(target);
             }
@@ -200,14 +235,8 @@ pub(crate) fn list_windows(
         .to_lowercase();
     let mut result = WindowsResult {
         ok: false,
-        windows: Vec::new(),
-        tray_items: Vec::new(),
-        skill_hints: Vec::new(),
         control_epoch: Some(epoch),
-        code: None,
-        message: None,
-        next: None,
-        owner: None,
+        ..Default::default()
     };
     match scan(&allowed, |_| true) {
         Ok(targets) => {
@@ -250,12 +279,16 @@ pub(crate) fn list_windows(
                 }
             }
             if listed.len() > MAX_LISTED_WINDOWS {
+                result.windows_omitted = (listed.len() - MAX_LISTED_WINDOWS) as u32;
                 listed.truncate(MAX_LISTED_WINDOWS);
             }
             result.windows = listed;
             if request.include_tray || !query.is_empty() {
                 match super::shell::list_tray_items(&query, request.include_tray, &allowed) {
-                    Ok(items) => result.tray_items = items,
+                    Ok(items) => {
+                        result.tray_total = items.len() as u32;
+                        result.tray_items = items;
+                    }
                     Err(ScanError::Stopped) => {
                         result.windows.clear();
                         result.code = Some(ErrorCode::UserControl);
@@ -330,6 +363,7 @@ mod tests {
             app: "Editor.exe".into(),
             title: "支付功能说明".into(),
             focused: true,
+            non_activating: false,
             bounds: [0, 0, 100, 100],
         };
         let second = WindowSummary {

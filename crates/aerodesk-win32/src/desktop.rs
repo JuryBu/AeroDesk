@@ -1,5 +1,6 @@
 mod actions;
 mod intent;
+mod observation;
 mod views;
 
 use crate::capsule::{OverlayHost, VisualOptions};
@@ -364,6 +365,7 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
                 effect: aerodesk_protocol::ActionEffect::None,
                 code: Some(ErrorCode::StaleRef),
                 message: Some("手动输入中，未启动或切换窗口".into()),
+                post_observe: None,
                 next: Some(NextHint::Reobserve),
                 control_epoch: Some(epoch),
                 window: None,
@@ -418,14 +420,11 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
         if request.root.is_some() {
             return failure(epoch, ErrorCode::InvalidParams, "暂不支持指定子树");
         }
-        if request.copy_to_clipboard
-            && request.view != ObserveView::Image
-            && request.region.is_none()
-        {
+        if request.copy_to_clipboard && !observation::includes_image(request) {
             return failure(
                 epoch,
                 ErrorCode::InvalidParams,
-                "复制图片需要指定图片模式或局部范围",
+                "复制图片需要 image、both 或局部范围",
             );
         }
         let (cancel, handoff) = match self.activate(epoch) {
@@ -500,16 +499,9 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
             return stale("窗口已改变");
         }
         let snapshot = format!("s{}", self.snapshots.fetch_add(1, Ordering::Relaxed));
-        let limit = match request.detail {
-            DetailLevel::Brief => 8,
-            DetailLevel::Normal => 24,
-            DetailLevel::Full => 96,
-        };
-        let mut note = None;
-        let (elements, truncated) = if request.view != ObserveView::Image
-            && request.region.is_none()
-            && !target.is_non_activating_tool()
-        {
+        let plan = observation::Plan::new(request, target.is_non_activating_tool());
+        let mut note = plan.image_only_reason.map(str::to_owned);
+        let (elements, truncated) = if let Some(limit) = plan.element_limit {
             let pid = target.window.pid;
             let now = Instant::now();
             work.cooling_down.retain(|_, until| *until > now);
@@ -549,16 +541,15 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
         if !target.current(false) {
             return stale("窗口已改变");
         }
-        let image = if elements.is_empty()
-            || (elements.len() <= 2 && !elements.iter().any(|item| item.editable))
-        {
-            match self.pictures.get(epoch, &snapshot, bounds, None, request.max_edge) {
+        let sparse = elements.len() <= 2 && !elements.iter().any(|item| item.editable);
+        let image = if plan.force_image || sparse {
+            match self.pictures.get(epoch, &snapshot, bounds, None, plan.max_edge) {
                 Ok(picture) => Some(picture),
-                Err(error) if elements.is_empty() => {
+                Err(error) if elements.is_empty() || request.copy_to_clipboard => {
                     return failure(epoch, ErrorCode::InternalError, error)
                 }
                 Err(error) => {
-                    note = Some(error);
+                    note = Some(format!("未能抓图，仅返回控件：{error}"));
                     None
                 }
             }
@@ -841,6 +832,33 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
         self.overlay.mark_release(epoch);
     }
 
+    fn rebind_epoch(&self, old: u64, new: u64) -> bool {
+        let Some(control) = self.control.get() else {
+            return false;
+        };
+        self.overlay.try_rebind(old, new, || {
+            let Ok(mut active) = self.active.try_lock() else {
+                return false;
+            };
+            let Some(session) = active.as_mut() else {
+                return false;
+            };
+            let Ok(mut work) = self.work.try_lock() else {
+                return false;
+            };
+            if session.epoch != old || !self.current(new) || !self.pictures.try_forget_before(new) {
+                return false;
+            }
+            if !session.rebind(control, old, new) {
+                return false;
+            }
+            work.snapshot = None;
+            work.inspected = None;
+            work.last_picture_window = None;
+            true
+        })
+    }
+
     fn set_remote_control_hold(&self, active: bool, _reason: Option<&str>) {
         self.overlay.set_hold(active);
         if let Some(control) = self.control.get() {
@@ -890,20 +908,12 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
     }
 
     fn set_glow_state(&self, state: GlowVisualState) {
-        self.light.store(
-            match state {
-                GlowVisualState::Hidden => 0,
-                GlowVisualState::ActiveMonochrome => 1,
-                GlowVisualState::ActiveFlowing => 2,
-            },
-            Ordering::Release,
-        );
-        if state == GlowVisualState::Hidden {
-            if let Ok(active) = self.active.lock() {
-                if let Some(active) = active.as_ref() {
-                    active.hide();
-                }
-            }
+        match state {
+            GlowVisualState::ActiveMonochrome => self.light.store(1, Ordering::Release),
+            GlowVisualState::ActiveFlowing => self.light.store(2, Ordering::Release),
+            GlowVisualState::Hidden => self.overlay.clear_light_if_idle(|| {
+                self.light.store(0, Ordering::Release);
+            }),
         }
     }
 }

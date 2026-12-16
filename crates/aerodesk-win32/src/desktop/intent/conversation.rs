@@ -161,6 +161,16 @@ fn header<'tree>(
     matches.next().is_none().then_some(candidate)
 }
 
+fn anchor_failure(label: &str, reason: String) -> String {
+    match reason.strip_prefix("stale_ref:") {
+        Some(detail) if detail.contains("中心") => {
+            format!("stale_ref:未能核实{label}的可见位置，尚未发送。请检查会话画面，不要反复点击发送")
+        }
+        Some(detail) => format!("stale_ref:{label}复核失败：{detail}"),
+        None => reason,
+    }
+}
+
 pub(super) fn bind(
     reader: &mut impl Accessibility,
     window: &WindowSummary,
@@ -214,14 +224,16 @@ pub(super) fn bind(
         if !direct_button || matched.is_none() || !active() {
             return Ok(());
         }
-        let visible = reader.control(
-            &draft.element_ref,
-            ("check_at", None),
-            None,
-            None,
-            timeout,
-            active,
-        )?;
+        let visible = reader
+            .control(
+                &draft.element_ref,
+                ("check_at", None),
+                None,
+                None,
+                timeout,
+                active,
+            )
+            .map_err(|reason| anchor_failure("原会话输入框", reason))?;
         if visible.matched != Some(true) || !active() {
             return Err("stale_ref:未能核对原会话输入框的可见位置".into());
         }
@@ -234,14 +246,16 @@ pub(super) fn bind(
         Err(_) => return Ok(()),
     };
     if let Some(anchor) = matched {
-        let verified = reader.control(
-            &anchor.element_ref,
-            (if transfer { "check_at" } else { "check_header" }, None),
-            None,
-            None,
-            timeout,
-            active,
-        )?;
+        let verified = reader
+            .control(
+                &anchor.element_ref,
+                (if transfer { "check_heading" } else { "check_header" }, None),
+                None,
+                None,
+                timeout,
+                active,
+            )
+            .map_err(|reason| anchor_failure("原会话标题", reason))?;
         if verified.matched != Some(true) || !active() {
             return Err("stale_ref:原会话标题无法核实".into());
         }

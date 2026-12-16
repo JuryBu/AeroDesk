@@ -150,6 +150,7 @@ impl DesktopBackend for Phase1BMockBackend {
                 app: "mock_inbox.exe".into(),
                 title: "模拟收件箱".into(),
                 focused: true,
+                non_activating: false,
                 bounds: [-400, 0, 1200, 800],
             }),
             elements: vec![
@@ -165,6 +166,7 @@ impl DesktopBackend for Phase1BMockBackend {
                     checked: None,
                     expanded: None,
                     aria_role: None,
+                    invokable: None,
                     bounds: [10, 50, 400, 120],
                 },
                 UiElementSummary {
@@ -179,6 +181,7 @@ impl DesktopBackend for Phase1BMockBackend {
                     checked: None,
                     expanded: None,
                     aria_role: None,
+                    invokable: None,
                     bounds: [420, 50, 80, 32],
                 },
             ],
@@ -211,6 +214,7 @@ impl DesktopBackend for Phase1BMockBackend {
                 app: "notepad.exe".into(),
                 title: "草稿".into(),
                 focused: false,
+                non_activating: false,
                 bounds: [0, 0, 800, 600],
             },
             WindowSummary {
@@ -220,6 +224,7 @@ impl DesktopBackend for Phase1BMockBackend {
                 app: "editor.exe".into(),
                 title: "草稿".into(),
                 focused: true,
+                non_activating: false,
                 bounds: [100, 100, 900, 700],
             },
             WindowSummary {
@@ -229,6 +234,7 @@ impl DesktopBackend for Phase1BMockBackend {
                 app: "mock_inbox.exe".into(),
                 title: "模拟收件箱".into(),
                 focused: false,
+                non_activating: false,
                 bounds: [-400, 0, 1200, 800],
             },
         ];
@@ -248,6 +254,7 @@ impl DesktopBackend for Phase1BMockBackend {
                 chevron_bounds: None,
                 app: Some("QQ.exe".into()),
                 hidden_window_id: Some("w_qq_hidden".into()),
+                wakeable: false,
             },
             ShellTrayItem {
                 item_id: "tray:user:1:volume".into(),
@@ -257,6 +264,7 @@ impl DesktopBackend for Phase1BMockBackend {
                 chevron_bounds: None,
                 app: None,
                 hidden_window_id: None,
+                wakeable: false,
             },
         ];
         let query = req.query.as_deref().map(str::trim).unwrap_or_default();
@@ -284,6 +292,9 @@ impl DesktopBackend for Phase1BMockBackend {
             ok: true,
             windows,
             tray_items,
+            tray_total: 0,
+            tray_omitted: 0,
+            windows_omitted: 0,
             skill_hints: Vec::new(),
             control_epoch: Some(control_epoch),
             code: None,
@@ -336,6 +347,7 @@ impl DesktopBackend for Phase1BMockBackend {
                 app: req.app.clone(),
                 title: format!("{} - ready", req.app),
                 focused: true,
+                non_activating: false,
                 bounds: [0, 0, 1000, 700],
             }),
             reused: req.reuse_existing,
@@ -345,6 +357,7 @@ impl DesktopBackend for Phase1BMockBackend {
             message: None,
             next: None,
             owner: None,
+            post_observe: None,
         }
     }
 
@@ -845,6 +858,7 @@ fn payment_doc_allowed_cashier_hard_forbidden_and_readonly_never_bypassed() {
                         reuse_existing: true,
                         timeout_ms: None,
                         scope: Some(AuthorizationScope::ReadOnly),
+                        post_observe: PostObserveMode::None,
                     })
                     .unwrap(),
                     caller: Some(caller),
@@ -1192,6 +1206,7 @@ fn idle_stale_zoom_never_claims_desktop_launch_is_idempotent_and_restricted_reje
                         reuse_existing: true,
                         timeout_ms: None,
                         scope: None,
+                        post_observe: PostObserveMode::None,
                     })
                     .unwrap(),
                     caller: Some(codex.clone()),
@@ -1218,6 +1233,7 @@ fn idle_stale_zoom_never_claims_desktop_launch_is_idempotent_and_restricted_reje
                         reuse_existing: true,
                         timeout_ms: None,
                         scope: None,
+                        post_observe: PostObserveMode::None,
                     })
                     .unwrap(),
                     caller: Some(codex.clone()),
@@ -1245,6 +1261,7 @@ fn idle_stale_zoom_never_claims_desktop_launch_is_idempotent_and_restricted_reje
                             reuse_existing: true,
                             timeout_ms: None,
                             scope: None,
+                            post_observe: PostObserveMode::None,
                         })
                         .unwrap(),
                         caller: Some(codex.clone()),
@@ -1272,6 +1289,7 @@ fn idle_stale_zoom_never_claims_desktop_launch_is_idempotent_and_restricted_reje
         reuse_existing: true,
         timeout_ms: None,
         scope: None,
+        post_observe: PostObserveMode::None,
     };
     let l1: LaunchAppResult = serde_json::from_value(
         dispatcher

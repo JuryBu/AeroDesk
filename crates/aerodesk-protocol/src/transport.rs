@@ -49,6 +49,12 @@ impl DisconnectSignal {
         self.triggered.store(true, Ordering::SeqCst);
     }
 
+    /// Lock-free atomic read of whether disconnect has already been latched, WITHOUT invoking
+    /// any potentially blocking OS liveness probe. Safe to call while holding state locks.
+    pub fn is_latched(&self) -> bool {
+        self.triggered.load(Ordering::SeqCst)
+    }
+
     pub fn is_triggered(&self) -> bool {
         if self.triggered.load(Ordering::SeqCst) {
             return true;
@@ -436,14 +442,11 @@ pub trait DesktopBackend: Send + Sync {
     fn list_windows(&self, _req: &WindowsRequest, control_epoch: u64) -> WindowsResult {
         WindowsResult {
             ok: false,
-            windows: Vec::new(),
-            tray_items: Vec::new(),
-            skill_hints: Vec::new(),
             control_epoch: Some(control_epoch),
             code: Some(ErrorCode::ProtocolError),
             message: Some("desktop_windows is not implemented by this backend.".into()),
             next: Some(NextHint::FixRequest),
-            owner: None,
+            ..Default::default()
         }
     }
 
@@ -484,6 +487,7 @@ pub trait DesktopBackend: Send + Sync {
             message: Some("desktop_launch_app is not implemented by this backend.".into()),
             next: Some(NextHint::FixRequest),
             owner: None,
+            post_observe: None,
         }
     }
 
@@ -569,6 +573,15 @@ pub trait DesktopBackend: Send + Sync {
 
     /// Immediately aborts any in-flight input and releases only keys/buttons pressed by AeroDesk.
     fn emergency_stop_and_release_keys(&self, new_epoch: u64);
+
+    /// Attempts an in-place epoch transition (`old_epoch -> new_epoch`) for an already-approved live session
+    /// without destroying the active input guard / glow overlay or re-prompting the user.
+    /// Implementations MUST use non-blocking `try_lock`, release any AeroDesk-held keys, invalidate old
+    /// snapshots/images, migrate input/fault callbacks to `new_epoch`, and return `true` ONLY when the live
+    /// session was still active on `old_epoch` with zero takeover/fault/remote-hold. Defaults to `false`.
+    fn rebind_epoch(&self, _old_epoch: u64, _new_epoch: u64) -> bool {
+        false
+    }
 
     /// Updates the lightweight edge glow indicator (must never block input/stop paths).
     fn set_glow_state(&self, state: GlowVisualState);

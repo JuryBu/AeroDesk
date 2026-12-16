@@ -1,16 +1,52 @@
 use super::{
-    current_name, editability, element_bounds, label, name_anchored, read_element_states,
-    role_name, stale, ui_error, usable, NativeUia, NodeKey, RuntimeId, WindowKey,
+    cached_invokable, current_name, editability, element_bounds, label, name_anchored,
+    read_cached_bool, read_element_states, role_name, stale, ui_error, usable, NativeUia, NodeKey,
+    RuntimeId, WindowKey,
 };
 use aerodesk_protocol::{ElementRef, UiElementSummary};
 use windows::Win32::Foundation::POINT;
-use windows::Win32::UI::Accessibility::IUIAutomationElement;
+use windows::Win32::UI::Accessibility::{
+    IUIAutomationElement, UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId,
+};
+
+fn passive_child(role: &str, same_process: bool, actionable: bool, aria: Option<&str>) -> bool {
+    same_process
+        && matches!(role, "Text" | "Image")
+        && !actionable
+        && !aria.is_some_and(super::web::is_interactive_aria_role)
+}
+
+fn covered_message(invokable: bool) -> &'static str {
+    if invokable {
+        "中心被其他控件遮挡，未按下。原控件支持 invoke，核对目标后可直接调用它"
+    } else {
+        "无法核实控件中心，未按下。请用 both 重看控件和画面，选择可见位置"
+    }
+}
+
+fn verify_probe_identity(
+    same_runtime: bool,
+    same_node: impl FnOnce() -> Result<bool, String>,
+    same_bounds: impl FnOnce() -> Result<bool, String>,
+) -> Result<(), String> {
+    if !same_runtime {
+        return Err(stale("复核时目标控件已换代，请重新观察目标窗口"));
+    }
+    if !same_node()? {
+        return Err(stale("复核时控件所属窗口、类型或标识已改变，请重新观察目标窗口"));
+    }
+    if !same_bounds()? {
+        return Err(stale("复核时控件位置或大小已改变，待界面稳定后重新观察"));
+    }
+    Ok(())
+}
 
 impl NativeUia {
     pub(super) fn verify_center_hit(
         &self,
         snapshot: &super::Snapshot,
         entry: &super::Entry,
+        current: &IUIAutomationElement,
     ) -> Result<(), String> {
         let [left, top, width, height] = entry.bounds;
         let point = [
@@ -26,18 +62,27 @@ impl NativeUia {
             if self.matches_saved(&hit, &entry.runtime)? {
                 return snapshot.window.foreground();
             }
-            let role = role_name(NodeKey::cached(&hit)?.role);
-            if !matches!(role, "Text" | "Image") || self.same_element(&hit, &root)? {
+            let key = NodeKey::cached(&hit)?;
+            if self.same_element(&hit, &root)?
+                || !passive_child(
+                    role_name(key.role),
+                    key.pid == entry.key.pid,
+                    super::web::has_web_action_pattern(&hit)
+                        || super::property_flag(&hit, UIA_IsKeyboardFocusablePropertyId),
+                    super::cached_aria_role_lower(&hit).as_deref(),
+                )
+            {
                 break;
             }
+            hit_bounds(&hit, Some(point))?;
             hit = unsafe { self.walker.GetParentElementBuildCache(&hit, &self.cache) }
                 .map_err(|error| ui_error("核对光标下的控件", error))?;
         }
-        let reason = match role_name(entry.key.role) {
-            "Button" | "Hyperlink" | "ListItem" => "控件中心命中其他控件，未按下。重新观察确认目标无误后，可对支持调用的控件使用 invoke，不要重复点中心",
-            _ => "无法核实控件中心的归属，未按下。请重新观察，避开遮挡处",
-        };
-        Err(stale(reason))
+        let enabled = read_cached_bool(current, UIA_IsEnabledPropertyId)
+            .ok()
+            .flatten();
+        let invokable = cached_invokable(current, enabled) == Ok(Some(true));
+        Err(stale(covered_message(invokable)))
     }
 
     pub(crate) fn probe(&self, point: Option<[i32; 2]>) -> Result<UiElementSummary, String> {
@@ -66,12 +111,11 @@ impl NativeUia {
             return Err(stale("探测期间前台窗口 UIA 根节点已换代"));
         }
         let (current, _) = self.hit_target(point, &root, &window)?;
-        if !self.matches_saved(&current, &runtime)?
-            || NodeKey::cached(&current)? != key
-            || hit_bounds(&current, point)? != bounds
-        {
-            return Err(stale("坐标或焦点对应的控件已改变"));
-        }
+        verify_probe_identity(
+            self.matches_saved(&current, &runtime)?,
+            || Ok(NodeKey::cached(&current)? == key),
+            || Ok(hit_bounds(&current, point)? == bounds),
+        )?;
         if let Some(saved_name) = name
             .as_ref()
             .filter(|_| name_anchored(key.role) || (role == "Group" && editable))
@@ -97,6 +141,7 @@ impl NativeUia {
             checked: states.checked,
             expanded: states.expanded,
             aria_role: states.aria_role,
+            invokable: states.invokable,
             bounds,
         })
     }
@@ -175,7 +220,39 @@ fn inside([left, top, width, height]: [i32; 4], [horizontal, vertical]: [i32; 2]
 
 #[cfg(test)]
 mod tests {
-    use super::inside;
+    use super::{covered_message, inside, passive_child, verify_probe_identity};
+
+    #[test]
+    fn probe_drift_distinguishes_identity_from_layout_and_keeps_read_errors() {
+        let unexpected = || -> Result<bool, String> { panic!("must stop at first difference") };
+        let runtime = verify_probe_identity(false, unexpected, unexpected).unwrap_err();
+        let node = verify_probe_identity(true, || Ok(false), unexpected).unwrap_err();
+        let bounds = verify_probe_identity(true, || Ok(true), || Ok(false)).unwrap_err();
+        for (error, reason) in [(runtime, "换代"), (node, "标识"), (bounds, "位置或大小")] {
+            assert!(error.starts_with("stale_ref:") && error.contains(reason));
+        }
+        assert_eq!(
+            verify_probe_identity(true, || Err("unavailable".into()), unexpected),
+            Err("unavailable".to_string())
+        );
+        assert!(verify_probe_identity(true, || Ok(true), || Ok(true)).is_ok());
+    }
+
+    #[test]
+    fn card_hit_cannot_be_inherited_through_an_interactive_or_foreign_child() {
+        for role in ["Image", "Text"] {
+            assert!(passive_child(role, true, false, None));
+            assert!(!passive_child(role, false, false, None));
+            assert!(!passive_child(role, true, true, None));
+            assert!(!passive_child(role, true, false, Some("link")));
+            assert!(!passive_child(role, true, false, Some("button")));
+        }
+        for role in ["Button", "Custom", "Pane", "MenuItem", "Hyperlink"] {
+            assert!(!passive_child(role, true, false, None));
+        }
+        assert!(covered_message(true).contains("invoke"));
+        assert!(!covered_message(false).contains("invoke"));
+    }
 
     #[test]
     fn point_matching_uses_physical_bounds_with_exclusive_far_edge() {

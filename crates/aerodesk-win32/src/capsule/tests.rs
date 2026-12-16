@@ -26,6 +26,89 @@ fn banner_updates_preserve_the_hosts_actual_key_for_the_whole_session() {
 }
 
 #[test]
+fn explicit_regrant_overrides_preauthorization_and_stays_manual() {
+    let host = OverlayHost::default();
+    let mut request = ticket(8);
+    request.preauthorized = true;
+    host.update(request.clone());
+    request.require_approval = Some(true);
+    host.update(request.clone());
+    request.require_approval = None;
+    host.update(request);
+    let actual = host.ticket(8).unwrap();
+    assert!(actual.ask);
+    assert_eq!(actual.view.countdown, None);
+}
+
+#[test]
+fn only_live_connected_ticket_migrates_twice_without_showing_another_request() {
+    let host = OverlayHost::default();
+    let mut request = ticket(3);
+    request.disconnect = DisconnectSignal::with_probe(|| panic!("不应在迁移时请求管道 IO"));
+    let disconnected = request.disconnect.clone();
+    host.update(request);
+    assert!(!host.try_rebind(3, 4, || panic!()));
+    {
+        let mut state = host.current.lock().unwrap();
+        assert!(!host.try_rebind(3, 4, || panic!()));
+        state.live = Some(Arc::new(|| panic!()));
+        state.ticket.as_mut().unwrap().view.phase = Phase::Active;
+    }
+    assert!(!host.try_rebind(3, 4, || false));
+    assert!(!host.try_rebind(3, 5, || panic!()));
+    assert!(host.try_rebind(3, 4, || true));
+    host.update(ticket(3));
+    assert!(host.ticket(3).is_err());
+    assert!(host.try_rebind(4, 5, || true));
+    assert_eq!(host.ticket(5).unwrap().view.phase, Phase::Active);
+    assert!(!host.try_rebind(4, 5, || panic!()));
+    disconnected.trigger();
+    assert!(!host.try_rebind(5, 6, || panic!()));
+}
+
+#[test]
+fn late_hide_cannot_darken_a_new_request_or_a_rebound_live_session() {
+    let host = OverlayHost::default();
+    let style = std::cell::Cell::new(2);
+    let hide = || host.clear_light_if_idle(|| style.set(0));
+    host.update(ticket(7));
+    hide();
+    assert_eq!(style.get(), 2);
+    {
+        let mut current = host.current.lock().unwrap();
+        hide();
+        current.ticket.as_mut().unwrap().view.phase = Phase::Active;
+        current.live = Some(Arc::new(|| panic!()));
+    }
+    assert!(host.try_rebind(7, 8, || true));
+    hide();
+    assert_eq!(style.get(), 2);
+    let view = host.current.lock().unwrap().finish_before(9, true).unwrap();
+    assert_eq!(view.phase, Phase::Stopped);
+    hide();
+    assert_eq!(style.get(), 0);
+}
+
+#[test]
+fn release_takeover_and_remote_hold_disallow_migration() {
+    for reason in ["release", "takeover", "remote"] {
+        let host = OverlayHost::default();
+        host.update(ticket(9));
+        {
+            let mut state = host.current.lock().unwrap();
+            state.live = Some(Arc::new(|| panic!()));
+            state.ticket.as_mut().unwrap().view.phase = Phase::Active;
+        }
+        match reason {
+            "release" => host.mark_release(9),
+            "takeover" => host.takeover_signal(Arc::new(AtomicU64::new(9)), |_| {})(9),
+            _ => host.set_hold(true),
+        }
+        assert!(!host.try_rebind(9, 10, || panic!()));
+    }
+}
+
+#[test]
 fn start_policy_is_evaluated_once_per_existing_session() {
     let mut request = ticket(3);
     let options = VisualOptions::default();

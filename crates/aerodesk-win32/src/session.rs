@@ -19,11 +19,35 @@ pub(crate) struct Control {
 
 #[derive(Default)]
 pub(crate) struct Handoff {
+    live_epoch: AtomicU64,
+    stopped_epoch: AtomicU64,
     cause: OnceLock<StopCause>,
     worker: OnceLock<thread::Thread>,
 }
 
 impl Handoff {
+    fn armed(epoch: u64) -> Self {
+        Self {
+            live_epoch: AtomicU64::new(epoch),
+            ..Self::default()
+        }
+    }
+
+    fn migrate(&self, old: u64, new: u64) -> bool {
+        old != 0
+            && old.checked_add(1) == Some(new)
+            && self.live_epoch.compare_exchange(old, new, Ordering::AcqRel, Ordering::Acquire).is_ok()
+    }
+
+    fn interrupt(&self, cause: StopCause, report: impl FnOnce(u64)) {
+        let epoch = self.live_epoch.swap(0, Ordering::AcqRel);
+        if epoch != 0 {
+            self.stopped_epoch.store(epoch, Ordering::Release);
+            report(epoch);
+            self.notify(cause);
+        }
+    }
+
     fn notify(&self, cause: StopCause) {
         let _ = self.cause.set(cause);
         if let Some(worker) = self.worker.get() {
@@ -84,6 +108,22 @@ fn arm_and_approve<Guard>(
 }
 
 impl Active {
+    pub fn rebind(&mut self, control: &Control, old: u64, new: u64) -> bool {
+        if self.epoch != old || self.ended.load(Ordering::Acquire) {
+            return false;
+        }
+        let migrated = self._guard.while_quiet(|| {
+            control.epoch.load(Ordering::SeqCst) == new
+                && control.fault_epoch.load(Ordering::Acquire) < old
+                && !self.cancel.load(Ordering::Acquire)
+                && self.handoff.migrate(old, new)
+        });
+        if migrated {
+            self.epoch = new;
+        }
+        migrated
+    }
+
     pub fn start(
         control: &Control,
         epoch: u64,
@@ -92,17 +132,18 @@ impl Active {
         approve: impl FnOnce(&AtomicBool) -> Result<Option<Approval>, String>,
     ) -> Result<(Self, bool), String> {
         let cancel = Arc::new(AtomicBool::new(false));
-        let handoff = Arc::new(Handoff::default());
+        let handoff = Arc::new(Handoff::armed(epoch));
         let notice = handoff.clone();
         let signal = control.signal.clone();
         let fault_epoch = control.fault_epoch.clone();
         let notify = move |cause: StopCause| {
-            if cause.is_takeover() {
-                signal(epoch);
-            } else {
-                fault_epoch.fetch_max(epoch, Ordering::Release);
-            }
-            notice.notify(cause);
+            notice.interrupt(cause, |current| {
+                if cause.is_takeover() {
+                    signal(current);
+                } else {
+                    fault_epoch.fetch_max(current, Ordering::Release);
+                }
+            });
         };
         let (mut guard, confirmed) = arm_and_approve(
             takeover,
@@ -138,8 +179,9 @@ impl Active {
                 state == GlowVisualState::ActiveFlowing,
                 move || {
                     if !interrupted.swap(true, Ordering::AcqRel) {
-                        fault_epoch.fetch_max(epoch, Ordering::Release);
-                        notice.notify(StopCause::GlowFault);
+                        notice.interrupt(StopCause::GlowFault, |current| {
+                            fault_epoch.fetch_max(current, Ordering::Release);
+                        });
                     }
                 },
             )
@@ -152,6 +194,7 @@ impl Active {
             .name("desktop-handoff".into())
             .spawn(move || {
                 pending.wait(&closed);
+                let epoch = pending.stopped_epoch.load(Ordering::Acquire);
                 let elapsed_ms = running_since.elapsed().as_millis();
                 if pending.detected() {
                     flush();
@@ -181,13 +224,13 @@ impl Active {
 
     pub fn panel_fault(&self, control: &Control) -> Arc<dyn Fn() + Send + Sync> {
         let cancel = self.cancel.clone();
-        let epoch = self.epoch;
         let notice = self.handoff.clone();
         let fault = control.fault_epoch.clone();
         Arc::new(move || {
             if !cancel.swap(true, Ordering::AcqRel) {
-                fault.fetch_max(epoch, Ordering::Release);
-                notice.notify(StopCause::GlowFault);
+                notice.interrupt(StopCause::GlowFault, |current| {
+                    fault.fetch_max(current, Ordering::Release);
+                });
             }
         })
     }
@@ -204,6 +247,50 @@ impl Active {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_and_fault_are_linearized_on_both_sides_of_each_soft_rebind() {
+        for old in [17, 18] {
+            for cause in [StopCause::MouseHook, StopCause::MonitorFault, StopCause::GlowFault] {
+                for before_commit in [true, false] {
+                    let lease = Handoff::armed(17);
+                    if old == 18 {
+                        assert!(lease.migrate(17, 18));
+                    }
+                    let shared = AtomicU64::new(old + 1);
+                    let pending = AtomicU64::new(0);
+                    let interrupt = || lease.interrupt(cause, |reported| {
+                        if shared.load(Ordering::SeqCst) == reported {
+                            pending.store(reported, Ordering::SeqCst);
+                        }
+                    });
+                    if before_commit {
+                        interrupt();
+                    }
+                    let rebound = lease.migrate(old, old + 1);
+                    interrupt();
+                    assert_eq!(rebound, !before_commit);
+                    assert!(pending.load(Ordering::Acquire) == old + 1 || !rebound);
+                    assert_eq!(lease.stopped_epoch.load(Ordering::Acquire), old + u64::from(rebound));
+                    assert_eq!(lease.detected(), cause.is_takeover());
+                    assert_eq!(lease.failed(), !cause.is_takeover());
+                    assert!(!lease.migrate(old + 1, old + 2));
+                    assert!(!lease.migrate(0, 1));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn soft_rebind_invalidates_old_images_without_waiting_for_a_busy_worker() {
+        let pictures = Pictures::default();
+        let guard = pictures.worker.lock().unwrap();
+        assert!(!pictures.try_forget_before(12));
+        drop(guard);
+        assert!(pictures.try_forget_before(12));
+        assert!(pictures.matches_original(11, "old", &[[1, 1]]).unwrap_err().contains("本次控制已结束"));
+        assert!(pictures.worker.lock().unwrap().is_none());
+    }
 
     #[test]
     fn hotkey_registration_must_succeed_before_the_start_button_is_available() {
@@ -357,6 +444,8 @@ enum WorkerMsg {
     Request(PictureRequest),
     ForgetWindow,
     Wake,
+    #[cfg(test)]
+    Fixture(u64, fn() -> Capture),
 }
 
 enum PictureQuery {
@@ -438,6 +527,11 @@ impl CaptureThread {
                         capture.release_expired();
                     }
                     match receiver.recv_timeout(capture.remaining()) {
+                        #[cfg(test)]
+                        Ok(WorkerMsg::Fixture(epoch, fixture)) => {
+                            capture = fixture();
+                            last_epoch = Some(epoch);
+                        }
                         Ok(WorkerMsg::Request(request)) => {
                             let deadline = request.query.deadline();
                             let interrupted = || {
@@ -536,6 +630,19 @@ pub(crate) struct Pictures {
 }
 
 impl Pictures {
+    #[cfg(test)]
+    pub(crate) fn with_fixture(epoch: u64, fixture: fn() -> Capture) -> Self {
+        let pictures = Self::default();
+        let task = CaptureThread::start(pictures.valid_from.clone(), pictures.remote.clone()).unwrap();
+        task.commands
+            .as_ref()
+            .unwrap()
+            .send(WorkerMsg::Fixture(epoch, fixture))
+            .unwrap();
+        *pictures.worker.lock().unwrap() = Some(task);
+        pictures
+    }
+
     pub fn set_remote_hold(&self, active: bool, epoch: u64) {
         self.remote.store(active, Ordering::Release);
         if active {
@@ -545,7 +652,18 @@ impl Pictures {
 
     pub fn forget_before(&self, epoch: u64) {
         self.valid_from.fetch_max(epoch, Ordering::AcqRel);
-        self.wake();
+        if let Ok(worker) = self.worker.lock() {
+            Self::wake(worker.as_ref());
+        }
+    }
+
+    pub fn try_forget_before(&self, epoch: u64) -> bool {
+        let Ok(worker) = self.worker.try_lock() else {
+            return false;
+        };
+        self.valid_from.fetch_max(epoch, Ordering::AcqRel);
+        Self::wake(worker.as_ref());
+        true
     }
 
     pub fn forget_window(&self) {
@@ -556,19 +674,14 @@ impl Pictures {
         }
     }
 
-    fn wake(&self) {
-        if let Ok(worker) = self.worker.lock() {
-            if let Some(task) = worker.as_ref() {
-                if !task.wake_pending.swap(true, Ordering::SeqCst) {
-                    if let Some(sender) = task.commands.as_ref() {
-                        if sender.try_send(WorkerMsg::Wake).is_err() {
-                            task.wake_pending.store(false, Ordering::SeqCst);
-                        }
-                    } else {
-                        task.wake_pending.store(false, Ordering::SeqCst);
-                    }
-                }
-            }
+    fn wake(worker: Option<&CaptureThread>) {
+        let Some(task) = worker else {
+            return;
+        };
+        if !task.wake_pending.swap(true, Ordering::SeqCst)
+            && task.commands.as_ref().is_none_or(|sender| sender.try_send(WorkerMsg::Wake).is_err())
+        {
+            task.wake_pending.store(false, Ordering::SeqCst);
         }
     }
 

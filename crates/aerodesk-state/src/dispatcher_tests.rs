@@ -1,12 +1,13 @@
 use super::*;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::thread;
 use std::time::Duration;
 
 use aerodesk_protocol::{
-    DesktopSkill, ElementRef, SkillScopeTag, SkillStats, SkillStatus, TargetContext,
-    TypeTextExecutionOutcome, UiElementSummary, WindowSummary,
+    BeforeCondition, DesktopSkill, ElementRef, ExpectCondition, ImagePayload, SkillScopeTag,
+    SkillStats, SkillStatus, TargetContext, TypeTextExecutionOutcome, UiElementSummary,
+    WindowSummary,
 };
 use crate::session::LocalTestMutexProvider;
 
@@ -122,6 +123,7 @@ impl DesktopBackend for FakeBackend {
                 app: "notepad.exe".into(),
                 title: "无标题 - 记事本".into(),
                 focused: true,
+                non_activating: false,
                 bounds: [100, 100, 800, 600],
             }),
             page_url: None,
@@ -137,6 +139,7 @@ impl DesktopBackend for FakeBackend {
                 checked: None,
                 expanded: None,
                 aria_role: None,
+                invokable: None,
                 bounds: [110, 150, 780, 540],
             }],
             image: None,
@@ -1266,9 +1269,13 @@ fn read_endpoints_discard_payload_on_midflight_remote_preemption_while_preservin
                     app: "notepad.exe".into(),
                     title: "敏感标题".into(),
                     focused: true,
+                    non_activating: false,
                     bounds: [0, 0, 400, 300],
                 }],
                 tray_items: Vec::new(),
+                tray_total: 0,
+                tray_omitted: 0,
+                windows_omitted: 0,
                 skill_hints: Vec::new(),
                 control_epoch: Some(control_epoch),
                 code: None,
@@ -1293,6 +1300,7 @@ fn read_endpoints_discard_payload_on_midflight_remote_preemption_while_preservin
                     app: "notepad.exe".into(),
                     title: "敏感标题".into(),
                     focused: true,
+                    non_activating: false,
                     bounds: [0, 0, 400, 300],
                 }),
                 page_url: Some("https://example.invalid/private".into()),
@@ -1308,6 +1316,7 @@ fn read_endpoints_discard_payload_on_midflight_remote_preemption_while_preservin
                     checked: None,
                     expanded: None,
                     aria_role: None,
+                    invokable: None,
                     bounds: [0, 0, 100, 30],
                 }],
                 image: Some(aerodesk_protocol::ImagePayload {
@@ -1576,6 +1585,7 @@ fn idle_act_batch_never_claims_lock_and_browser_observe_populates_page_url() {
             app: "chrome.exe".into(),
             title: "Example - Google Chrome".into(),
             focused: true,
+            non_activating: false,
             bounds: [0, 0, 1280, 800],
         }),
         page_url: None,
@@ -1591,6 +1601,7 @@ fn idle_act_batch_never_claims_lock_and_browser_observe_populates_page_url() {
             checked: None,
             expanded: None,
             aria_role: None,
+            invokable: None,
             bounds: [160, 52, 720, 32],
         }],
         ..Default::default()
@@ -1635,6 +1646,7 @@ fn browser_page_url_rejects_non_address_edits_accounts_and_excludes_lookalike_ch
             app: "chrome.exe".into(),
             title: "Settings - Google Chrome".into(),
             focused: true,
+            non_activating: false,
             bounds: [0, 0, 1280, 800],
         }),
         page_url: None,
@@ -1651,6 +1663,7 @@ fn browser_page_url_rejects_non_address_edits_accounts_and_excludes_lookalike_ch
                 checked: None,
                 expanded: None,
                 aria_role: None,
+                invokable: None,
                 bounds: [100, 80, 300, 32],
             },
             UiElementSummary {
@@ -1665,6 +1678,7 @@ fn browser_page_url_rejects_non_address_edits_accounts_and_excludes_lookalike_ch
                 checked: None,
                 expanded: None,
                 aria_role: Some("searchbox".into()),
+                invokable: None,
                 bounds: [120, 110, 300, 32],
             },
             UiElementSummary {
@@ -1679,6 +1693,7 @@ fn browser_page_url_rejects_non_address_edits_accounts_and_excludes_lookalike_ch
                 checked: None,
                 expanded: None,
                 aria_role: None,
+                invokable: None,
                 bounds: [160, 52, 720, 32],
             },
             UiElementSummary {
@@ -1693,6 +1708,7 @@ fn browser_page_url_rejects_non_address_edits_accounts_and_excludes_lookalike_ch
                 checked: None,
                 expanded: None,
                 aria_role: None,
+                invokable: None,
                 bounds: [160, 52, 720, 32],
             },
         ],
@@ -1723,6 +1739,7 @@ fn browser_page_url_rejects_non_address_edits_accounts_and_excludes_lookalike_ch
             app: "chrome.exe".into(),
             title: "ChatGPT 笔记 - Google Chrome".into(),
             focused: true,
+            non_activating: false,
             bounds: [0, 0, 1280, 800],
         }),
         page_url: None,
@@ -1738,6 +1755,7 @@ fn browser_page_url_rejects_non_address_edits_accounts_and_excludes_lookalike_ch
             checked: None,
             expanded: None,
             aria_role: None,
+            invokable: None,
             bounds: [160, 52, 720, 32],
         }],
         ..Default::default()
@@ -1771,6 +1789,7 @@ fn browser_page_url_rejects_non_address_edits_accounts_and_excludes_lookalike_ch
             app: "chrome.exe".into(),
             title: "ChatGPT - Google Chrome".into(),
             focused: true,
+            non_activating: false,
             bounds: [0, 0, 1280, 800],
         }),
         page_url: None,
@@ -1786,6 +1805,7 @@ fn browser_page_url_rejects_non_address_edits_accounts_and_excludes_lookalike_ch
             checked: None,
             expanded: None,
             aria_role: None,
+            invokable: None,
             bounds: [160, 52, 720, 32],
         }],
         ..Default::default()
@@ -1833,6 +1853,7 @@ fn editable_browser_address_bar_surfaces_set_value_hint_once_and_respects_scope_
         app: "chrome.exe".into(),
         title: "新标签页 - Google Chrome".into(),
         focused: true,
+        non_activating: false,
         bounds: [0, 0, 1280, 800],
     };
 
@@ -1855,6 +1876,7 @@ fn editable_browser_address_bar_surfaces_set_value_hint_once_and_respects_scope_
                 checked: None,
                 expanded: None,
                 aria_role: None,
+                invokable: None,
                 bounds: [160, 52, 720, 32],
             },
             UiElementSummary {
@@ -1869,6 +1891,7 @@ fn editable_browser_address_bar_surfaces_set_value_hint_once_and_respects_scope_
                 checked: None,
                 expanded: None,
                 aria_role: Some("searchbox".into()),
+                invokable: None,
                 bounds: [160, 52, 720, 32],
             },
         ],
@@ -1911,6 +1934,7 @@ fn editable_browser_address_bar_surfaces_set_value_hint_once_and_respects_scope_
             checked: None,
             expanded: None,
             aria_role: None,
+            invokable: None,
             bounds: [160, 52, 720, 32],
         }],
         ..Default::default()
@@ -2032,6 +2056,7 @@ fn editable_mismatch_keeps_session_active_glow_lit_and_records_non_replayable_le
             app: "chrome.exe".into(),
             title: "新标签页 - Google Chrome".into(),
             focused: true,
+            non_activating: false,
             bounds: [0, 0, 1280, 800],
         }),
         elements: vec![UiElementSummary {
@@ -2046,6 +2071,7 @@ fn editable_mismatch_keeps_session_active_glow_lit_and_records_non_replayable_le
             checked: None,
             expanded: None,
             aria_role: None,
+            invokable: None,
             bounds: [160, 52, 720, 32],
         }],
         ..Default::default()
@@ -2214,6 +2240,7 @@ fn post_observe_preserves_submitted_phase_and_drops_snapshot_on_mid_takeover() {
                     app: "demo.exe".into(),
                     title: "Demo".into(),
                     focused: true,
+                    non_activating: false,
                     bounds: [0, 0, 1280, 800],
                 }),
                 ..Default::default()
@@ -2348,7 +2375,6 @@ fn post_observe_preserves_submitted_phase_and_drops_snapshot_on_mid_takeover() {
 
 #[test]
 fn recent_image_snapshots_allow_tree_interleave_readonly_older_zoom_and_evict_on_window_switch_or_release() {
-    use aerodesk_protocol::ImagePayload;
 
     struct MultiFrameBackend {
         next_obs: Mutex<Option<ObserveResult>>,
@@ -2429,6 +2455,7 @@ fn recent_image_snapshots_allow_tree_interleave_readonly_older_zoom_and_evict_on
             app: "chrome.exe".into(),
             title: win_id.into(),
             focused: true,
+            non_activating: false,
             bounds: [0, 0, 1280, 800],
         }),
         image: with_image.then(|| ImagePayload {
@@ -2696,6 +2723,7 @@ fn unbound_tray_focus_returns_launch_app_guidance_instead_of_stale_ref() {
                         chevron_bounds: Some([2200, 1540, 32, 60]),
                         app: None,
                         hidden_window_id: None,
+                        wakeable: false,
                     },
                     ShellTrayItem {
                         item_id: "tray:user:0:bound".into(),
@@ -2705,8 +2733,12 @@ fn unbound_tray_focus_returns_launch_app_guidance_instead_of_stale_ref() {
                         chevron_bounds: None,
                         app: Some("Demo.exe".into()),
                         hidden_window_id: None,
+                        wakeable: false,
                     },
                 ],
+                tray_total: 0,
+                tray_omitted: 0,
+                windows_omitted: 0,
                 skill_hints: Vec::new(),
                 control_epoch: Some(control_epoch),
                 code: None,
@@ -2861,6 +2893,7 @@ fn post_observe_settle_wait_aborts_immediately_on_disconnect_without_calling_obs
                     title: "Demo".into(),
                     app: "Demo.exe".into(),
                     focused: true,
+                    non_activating: false,
                     bounds: [0, 0, 800, 600],
                 }),
                 elements: Vec::new(),
@@ -2971,5 +3004,2308 @@ fn post_observe_settle_wait_aborts_immediately_on_disconnect_without_calling_obs
         elapsed < Duration::from_millis(250),
         "settle wait should abort promptly on disconnect instead of waiting full 400ms, took {elapsed:?}"
     );
+    let _ = std::fs::remove_file(&ledger_path);
+}
+
+#[test]
+fn observe_view_both_allows_copy_to_clipboard_while_tree_still_denies() {
+    struct BothObsBackend {
+        last_view: Mutex<Option<ObserveView>>,
+    }
+    impl DesktopBackend for BothObsBackend {
+        fn ocr_available(&self) -> bool {
+            false
+        }
+        fn capabilities(&self) -> Vec<String> {
+            vec!["click".into()]
+        }
+        fn observe(&self, req: &ObserveRequest, control_epoch: u64) -> ObserveResult {
+            *self.last_view.lock().unwrap() = Some(req.view);
+            ObserveResult {
+                ok: true,
+                snapshot_id: Some("s_both_1".into()),
+                control_epoch: Some(control_epoch),
+                window: Some(WindowSummary {
+                    window_id: "w_both".into(),
+                    hwnd: 77,
+                    pid: 770,
+                    title: "BothWin".into(),
+                    app: "Demo.exe".into(),
+                    focused: true,
+                    non_activating: false,
+                    bounds: [0, 0, 1200, 800],
+                }),
+                elements: vec![UiElementSummary {
+                    element_ref: ElementRef::parse("@s_both_1:e1").unwrap(),
+                    role: "Edit".into(),
+                    name: "草稿".into(),
+                    value_preview: None,
+                    editable: true,
+                    focused: true,
+                    enabled: None,
+                    selected: None,
+                    checked: None,
+                    expanded: None,
+                    aria_role: None,
+                    invokable: None,
+                    bounds: [20, 40, 300, 60],
+                }],
+                image: Some(ImagePayload {
+                    image_id: "img_both_1".into(),
+                    mime_type: "image/png".into(),
+                    width: 960,
+                    height: 640,
+                    virtual_origin: [0, 0],
+                    scale: [1.25, 1.25],
+                    data_base64: "AAAA".into(),
+                }),
+                copied_to_clipboard: req.copy_to_clipboard,
+                ..Default::default()
+            }
+        }
+        fn check_hard_forbidden(&self, _: &OperationTarget) -> Option<String> {
+            None
+        }
+        fn execute_type_text(
+            &self,
+            _: &ElementRef,
+            _: &str,
+            _: Option<&aerodesk_protocol::BeforeCondition>,
+            _: Option<&aerodesk_protocol::ExpectCondition>,
+            _: u64,
+            _: &DisconnectSignal,
+        ) -> TypeTextExecutionOutcome {
+            TypeTextExecutionOutcome::Confirmed {
+                matched_text_len: 1,
+            }
+        }
+        fn execute_step(
+            &self,
+            _: &ResolvedActStep,
+            _: u64,
+            _: &DisconnectSignal,
+        ) -> StepExecutionOutcome {
+            StepExecutionOutcome::Confirmed {
+                evidence: Evidence::default(),
+            }
+        }
+        fn emergency_stop_and_release_keys(&self, _: u64) {}
+        fn set_glow_state(&self, _: GlowVisualState) {}
+    }
+
+    let ledger_path = test_ledger("observe_both_clipboard");
+    let backend = Arc::new(BothObsBackend {
+        last_view: Mutex::new(None),
+    });
+    let dispatcher = DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        Arc::new(LocalTestMutexProvider::new()),
+        OperationLedger::load_or_new(&ledger_path),
+        backend.clone(),
+    );
+    let caller = CallerCard::new("antigravity", "conv-both-cb", None, true);
+    let disc = DisconnectSignal::new();
+
+    // 1. view=tree + copy_to_clipboard=true MUST still be rejected.
+    let tree_err: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    1,
+                    "desktop_observe",
+                    json!({"view": "tree", "copy_to_clipboard": true}),
+                    Some(caller.clone()),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!tree_err.ok);
+    assert_eq!(tree_err.code, Some(ErrorCode::InvalidParams));
+
+    // 2. view=both + copy_to_clipboard=true MUST succeed and return both elements and image.
+    let both_ok: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    2,
+                    "desktop_observe",
+                    json!({"view": "both", "copy_to_clipboard": true}),
+                    Some(caller),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(both_ok.ok);
+    assert_eq!(*backend.last_view.lock().unwrap(), Some(ObserveView::Both));
+    assert!(both_ok.copied_to_clipboard);
+    assert_eq!(both_ok.elements.len(), 1);
+    assert_eq!(both_ok.image.as_ref().unwrap().image_id, "img_both_1");
+    let _ = std::fs::remove_file(&ledger_path);
+}
+
+#[test]
+fn launch_app_post_observe_both_binds_target_window_drops_mismatch_and_strips_ledger() {
+    struct LaunchPostBackend {
+        observe_reqs: Mutex<Vec<ObserveRequest>>,
+        return_wrong_window: AtomicBool,
+        launch_calls: AtomicUsize,
+    }
+    impl DesktopBackend for LaunchPostBackend {
+        fn ocr_available(&self) -> bool {
+            false
+        }
+        fn capabilities(&self) -> Vec<String> {
+            vec!["click".into()]
+        }
+        fn launch_app(
+            &self,
+            req: &LaunchAppRequest,
+            control_epoch: u64,
+            _: &DisconnectSignal,
+        ) -> LaunchAppResult {
+            self.launch_calls.fetch_add(1, Ordering::SeqCst);
+            LaunchAppResult {
+                ok: true,
+                phase: ActionPhase::Succeeded,
+                effect: ActionEffect::Confirmed,
+                window: Some(WindowSummary {
+                    window_id: "w_target_app".into(),
+                    hwnd: 0x555,
+                    pid: 5550,
+                    app: req.app.clone(),
+                    title: "TargetApp".into(),
+                    focused: true,
+                    non_activating: false,
+                    bounds: [0, 0, 1200, 800],
+                }),
+                reused: false,
+                skill_hints: Vec::new(),
+                control_epoch: Some(control_epoch),
+                code: None,
+                message: None,
+                next: None,
+                owner: None,
+                post_observe: None,
+            }
+        }
+        fn observe(&self, req: &ObserveRequest, control_epoch: u64) -> ObserveResult {
+            self.observe_reqs.lock().unwrap().push(req.clone());
+            let wid = if self.return_wrong_window.load(Ordering::SeqCst) {
+                "w_other_popup"
+            } else {
+                "w_target_app"
+            };
+            ObserveResult {
+                ok: true,
+                snapshot_id: Some(format!("s_lp_{}", self.observe_reqs.lock().unwrap().len())),
+                control_epoch: Some(control_epoch),
+                window: Some(WindowSummary {
+                    window_id: wid.into(),
+                    hwnd: 0x555,
+                    pid: 5550,
+                    app: "demo.exe".into(),
+                    title: "TargetApp".into(),
+                    focused: true,
+                    non_activating: false,
+                    bounds: [0, 0, 1200, 800],
+                }),
+                elements: vec![UiElementSummary {
+                    element_ref: ElementRef::parse("@s_lp_1:e1").unwrap(),
+                    role: "Button".into(),
+                    name: "确认".into(),
+                    value_preview: None,
+                    editable: false,
+                    focused: false,
+                    enabled: None,
+                    selected: None,
+                    checked: None,
+                    expanded: None,
+                    aria_role: None,
+                    invokable: None,
+                    bounds: [10, 10, 80, 32],
+                }],
+                image: Some(ImagePayload {
+                    image_id: "img_lp_1".into(),
+                    mime_type: "image/png".into(),
+                    width: 960,
+                    height: 600,
+                    virtual_origin: [0, 0],
+                    scale: [1.0, 1.0],
+                    data_base64: "BBBB".into(),
+                }),
+                ..Default::default()
+            }
+        }
+        fn check_hard_forbidden(&self, _: &OperationTarget) -> Option<String> {
+            None
+        }
+        fn execute_type_text(
+            &self,
+            _: &ElementRef,
+            _: &str,
+            _: Option<&aerodesk_protocol::BeforeCondition>,
+            _: Option<&aerodesk_protocol::ExpectCondition>,
+            _: u64,
+            _: &DisconnectSignal,
+        ) -> TypeTextExecutionOutcome {
+            TypeTextExecutionOutcome::Confirmed {
+                matched_text_len: 1,
+            }
+        }
+        fn execute_step(
+            &self,
+            _: &ResolvedActStep,
+            _: u64,
+            _: &DisconnectSignal,
+        ) -> StepExecutionOutcome {
+            StepExecutionOutcome::Confirmed {
+                evidence: Evidence::default(),
+            }
+        }
+        fn emergency_stop_and_release_keys(&self, _: u64) {}
+        fn set_glow_state(&self, _: GlowVisualState) {}
+    }
+
+    let ledger_path = test_ledger("launch_post_both");
+    let backend = Arc::new(LaunchPostBackend {
+        observe_reqs: Mutex::new(Vec::new()),
+        return_wrong_window: AtomicBool::new(false),
+        launch_calls: AtomicUsize::new(0),
+    });
+    let dispatcher = DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        Arc::new(LocalTestMutexProvider::new()),
+        OperationLedger::load_or_new(&ledger_path),
+        backend.clone(),
+    )
+    .with_post_observe_settle_delay(Duration::ZERO);
+    let caller = CallerCard::new("antigravity", "conv-launch-post", None, true);
+    let disc = DisconnectSignal::new();
+
+    // 1. Launch with post_observe="both" binds target window_id, uses Brief+960, returns snapshot.
+    let res: LaunchAppResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    1,
+                    "desktop_launch_app",
+                    json!({
+                        "operation_id": "op-lp-1",
+                        "app": "demo.exe",
+                        "post_observe": "both"
+                    }),
+                    Some(caller.clone()),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(res.ok);
+    let po = res.post_observe.expect("launch post_observe should attach");
+    assert_eq!(po.snapshot_id, "s_lp_1");
+    assert_eq!(po.elements.len(), 1);
+    assert_eq!(po.image.as_ref().unwrap().image_id, "img_lp_1");
+    {
+        let reqs = backend.observe_reqs.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].view, ObserveView::Both);
+        assert_eq!(reqs[0].detail, DetailLevel::Normal);
+        assert_eq!(reqs[0].max_edge, None);
+        assert_eq!(reqs[0].window_id.as_deref(), Some("w_target_app"));
+        assert!(!reqs[0].copy_to_clipboard);
+    }
+
+    // 2. Idempotent replay with same operation_id (even changing post_observe) MUST NOT re-launch or re-observe.
+    let replay: LaunchAppResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    2,
+                    "desktop_launch_app",
+                    json!({
+                        "operation_id": "op-lp-1",
+                        "app": "demo.exe",
+                        "post_observe": "image"
+                    }),
+                    Some(caller.clone()),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(replay.ok);
+    assert!(replay.post_observe.is_none());
+    assert_eq!(backend.launch_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.observe_reqs.lock().unwrap().len(), 1);
+
+    // 3. If backend returns a different window_id (mid-launch focus drift), post_observe MUST be dropped!
+    backend.return_wrong_window.store(true, Ordering::SeqCst);
+    let drift: LaunchAppResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    3,
+                    "desktop_launch_app",
+                    json!({
+                        "operation_id": "op-lp-2",
+                        "app": "demo.exe",
+                        "post_observe": "both"
+                    }),
+                    Some(caller),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(drift.ok);
+    assert!(
+        drift.post_observe.is_none(),
+        "post_observe must be dropped when observed window_id mismatches launched target window"
+    );
+    let _ = std::fs::remove_file(&ledger_path);
+}
+
+#[test]
+fn act_batch_post_observe_both_passes_view_both_brief_960_and_blocks_stale_surface_seq() {
+    struct SurfaceRaceBackend {
+        observe_reqs: Mutex<Vec<ObserveRequest>>,
+        entered_post_observe: std::sync::Barrier,
+        release_post_observe: std::sync::Barrier,
+        slow_on_both: AtomicBool,
+    }
+    impl DesktopBackend for SurfaceRaceBackend {
+        fn ocr_available(&self) -> bool {
+            false
+        }
+        fn capabilities(&self) -> Vec<String> {
+            vec!["click".into()]
+        }
+        fn observe(&self, req: &ObserveRequest, control_epoch: u64) -> ObserveResult {
+            let idx = {
+                let mut g = self.observe_reqs.lock().unwrap();
+                g.push(req.clone());
+                g.len()
+            };
+            if req.view == ObserveView::Both && self.slow_on_both.load(Ordering::SeqCst) {
+                self.entered_post_observe.wait();
+                self.release_post_observe.wait();
+            }
+            ObserveResult {
+                ok: true,
+                snapshot_id: Some(format!("s_race_{idx}")),
+                control_epoch: Some(control_epoch),
+                window: Some(WindowSummary {
+                    window_id: "w_race".into(),
+                    hwnd: 88,
+                    pid: 880,
+                    app: "demo.exe".into(),
+                    title: "RaceWin".into(),
+                    focused: true,
+                    non_activating: false,
+                    bounds: [0, 0, 1000, 700],
+                }),
+                elements: Vec::new(),
+                ..Default::default()
+            }
+        }
+        fn check_hard_forbidden(&self, _: &OperationTarget) -> Option<String> {
+            None
+        }
+        fn execute_type_text(
+            &self,
+            _: &ElementRef,
+            _: &str,
+            _: Option<&aerodesk_protocol::BeforeCondition>,
+            _: Option<&aerodesk_protocol::ExpectCondition>,
+            _: u64,
+            _: &DisconnectSignal,
+        ) -> TypeTextExecutionOutcome {
+            TypeTextExecutionOutcome::Confirmed {
+                matched_text_len: 1,
+            }
+        }
+        fn execute_step(
+            &self,
+            _: &ResolvedActStep,
+            _: u64,
+            _: &DisconnectSignal,
+        ) -> StepExecutionOutcome {
+            StepExecutionOutcome::SubmittedUnverified {
+                evidence: Evidence {
+                    check: Some("click".into()),
+                    matched: None,
+                    note: None,
+                    verified_prefix_chars: None,
+                },
+                reason: "submitted".into(),
+            }
+        }
+        fn emergency_stop_and_release_keys(&self, _: u64) {}
+        fn set_glow_state(&self, _: GlowVisualState) {}
+    }
+
+    let ledger_path = test_ledger("act_batch_both_surface_race");
+    let backend = Arc::new(SurfaceRaceBackend {
+        observe_reqs: Mutex::new(Vec::new()),
+        entered_post_observe: std::sync::Barrier::new(2),
+        release_post_observe: std::sync::Barrier::new(2),
+        slow_on_both: AtomicBool::new(false),
+    });
+    let dispatcher = Arc::new(
+        DaemonDispatcher::new(
+            DaemonConfig::default(),
+            MinimalPolicy::default(),
+            Arc::new(LocalTestMutexProvider::new()),
+            OperationLedger::load_or_new(&ledger_path),
+            backend.clone(),
+        )
+        .with_post_observe_settle_delay(Duration::ZERO),
+    );
+    let caller = CallerCard::new("antigravity", "conv-surface-race", None, true);
+    let disc = DisconnectSignal::new();
+
+    // Prime snapshot s_race_1
+    let obs1: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(1, "desktop_observe", json!({"view": "tree"}), Some(caller.clone())),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(obs1.snapshot_id.as_deref(), Some("s_race_1"));
+
+    // 1. Normal post_observe="both" passes ObserveView::Both + Brief + max_edge=960
+    let res1: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    2,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-both-normal",
+                        "post_observe": "both",
+                        "steps": [{"action": "click", "target": {"ref": "@s_race_1:e1"}}]
+                    }),
+                    Some(caller.clone()),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(res1.phase, ActionPhase::Submitted);
+    let po1 = res1.post_observe.expect("post_observe both should attach");
+    assert_eq!(po1.snapshot_id, "s_race_2");
+    {
+        let reqs = backend.observe_reqs.lock().unwrap();
+        let last = reqs.last().unwrap();
+        assert_eq!(last.view, ObserveView::Both);
+        assert_eq!(last.detail, DetailLevel::Normal);
+        assert_eq!(last.max_edge, None);
+    }
+
+    // 2. Same-epoch concurrent newer desktop_observe advances surface_seq -> stale post_observe MUST NOT overwrite it!
+    backend.slow_on_both.store(true, Ordering::SeqCst);
+    let d_bg = dispatcher.clone();
+    let c_bg = caller.clone();
+    let disc_bg = disc.clone();
+    let t = thread::spawn(move || {
+        serde_json::from_value::<ActBatchResult>(
+            d_bg.handle_request(
+                make_req(
+                    3,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-both-race",
+                        "post_observe": "both",
+                        "steps": [{"action": "click", "target": {"ref": "@s_race_2:e1"}}]
+                    }),
+                    Some(c_bg),
+                ),
+                &disc_bg,
+            )
+            .result
+            .unwrap(),
+        )
+        .unwrap()
+    });
+
+    // Wait until post_observe is in-flight outside inner lock, then perform a newer desktop_observe.
+    backend.entered_post_observe.wait();
+    let newer_obs: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(4, "desktop_observe", json!({"view": "tree"}), Some(caller.clone())),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(newer_obs.ok);
+    let newer_snap = newer_obs.snapshot_id.clone().unwrap();
+    backend.release_post_observe.wait();
+
+    let race_res = t.join().unwrap();
+    assert!(
+        race_res.post_observe.is_none(),
+        "stale post_observe must be dropped when same-epoch surface_seq advanced"
+    );
+    // Verify newer_snap is STILL the active registered snapshot (was NOT overwritten by stale post_observe).
+    let act_on_newer: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    5,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-use-newer",
+                        "steps": [{"action": "click", "target": {"ref": format!("@{newer_snap}:e1")}}]
+                    }),
+                    Some(caller),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(act_on_newer.phase, ActionPhase::Submitted);
+    let _ = std::fs::remove_file(&ledger_path);
+}
+
+#[test]
+fn post_observe_skips_backend_call_when_newer_observe_runs_during_settle_wait() {
+    struct SettleRaceBackend {
+        observe_calls: AtomicUsize,
+        both_calls: AtomicUsize,
+    }
+    impl DesktopBackend for SettleRaceBackend {
+        fn ocr_available(&self) -> bool {
+            false
+        }
+        fn capabilities(&self) -> Vec<String> {
+            vec!["click".into()]
+        }
+        fn observe(&self, req: &ObserveRequest, control_epoch: u64) -> ObserveResult {
+            let n = self.observe_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if req.view == ObserveView::Both {
+                self.both_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            ObserveResult {
+                ok: true,
+                snapshot_id: Some(format!("s_sr_{n}")),
+                control_epoch: Some(control_epoch),
+                window: Some(WindowSummary {
+                    window_id: "w_sr".into(),
+                    hwnd: 99,
+                    pid: 990,
+                    app: "demo.exe".into(),
+                    title: "SettleRace".into(),
+                    focused: true,
+                    non_activating: false,
+                    bounds: [0, 0, 1000, 700],
+                }),
+                elements: Vec::new(),
+                ..Default::default()
+            }
+        }
+        fn check_hard_forbidden(&self, _: &OperationTarget) -> Option<String> {
+            None
+        }
+        fn execute_type_text(
+            &self,
+            _: &ElementRef,
+            _: &str,
+            _: Option<&aerodesk_protocol::BeforeCondition>,
+            _: Option<&aerodesk_protocol::ExpectCondition>,
+            _: u64,
+            _: &DisconnectSignal,
+        ) -> TypeTextExecutionOutcome {
+            TypeTextExecutionOutcome::Confirmed {
+                matched_text_len: 1,
+            }
+        }
+        fn execute_step(
+            &self,
+            _: &ResolvedActStep,
+            _: u64,
+            _: &DisconnectSignal,
+        ) -> StepExecutionOutcome {
+            StepExecutionOutcome::SubmittedUnverified {
+                evidence: Evidence {
+                    check: Some("click".into()),
+                    matched: None,
+                    note: None,
+                    verified_prefix_chars: None,
+                },
+                reason: "submitted".into(),
+            }
+        }
+        fn emergency_stop_and_release_keys(&self, _: u64) {}
+        fn set_glow_state(&self, _: GlowVisualState) {}
+    }
+
+    let ledger_path = test_ledger("post_observe_precheck_settle_race");
+    let backend = Arc::new(SettleRaceBackend {
+        observe_calls: AtomicUsize::new(0),
+        both_calls: AtomicUsize::new(0),
+    });
+    let dispatcher = Arc::new(
+        DaemonDispatcher::new(
+            DaemonConfig::default(),
+            MinimalPolicy::default(),
+            Arc::new(LocalTestMutexProvider::new()),
+            OperationLedger::load_or_new(&ledger_path),
+            backend.clone(),
+        )
+        .with_post_observe_settle_delay(Duration::from_millis(160)),
+    );
+    let caller = CallerCard::new("antigravity", "conv-sr-precheck", None, true);
+    let disc = DisconnectSignal::new();
+
+    // Prime snapshot s_sr_1
+    let obs1: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(1, "desktop_observe", json!({"view": "tree"}), Some(caller.clone())),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(obs1.snapshot_id.as_deref(), Some("s_sr_1"));
+
+    // Start act_batch with post_observe="both" (will wait 160ms in settle)
+    let d_bg = dispatcher.clone();
+    let c_bg = caller.clone();
+    let disc_bg = disc.clone();
+    let t = thread::spawn(move || {
+        serde_json::from_value::<ActBatchResult>(
+            d_bg.handle_request(
+                make_req(
+                    2,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-sr-both",
+                        "post_observe": "both",
+                        "steps": [{"action": "click", "target": {"ref": "@s_sr_1:e1"}}]
+                    }),
+                    Some(c_bg),
+                ),
+                &disc_bg,
+            )
+            .result
+            .unwrap(),
+        )
+        .unwrap()
+    });
+
+    // While act_batch is inside the 160ms settle wait, issue a newer explicit desktop_observe
+    thread::sleep(Duration::from_millis(40));
+    let newer: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(3, "desktop_observe", json!({"view": "tree"}), Some(caller)),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(newer.ok);
+    let res = t.join().unwrap();
+    assert!(
+        res.post_observe.is_none(),
+        "stale post_observe must be skipped when surface_seq advanced during settle wait"
+    );
+    assert_eq!(
+        backend.both_calls.load(Ordering::SeqCst),
+        0,
+        "backend.observe(Both) must NOT even be invoked after surface_seq advanced during settle wait"
+    );
+    let _ = std::fs::remove_file(&ledger_path);
+}
+
+#[test]
+fn observe_normal_budget_gate_caps_giant_tree_preserves_anchors_and_avoids_fake_uniqueness() {
+    let long_url = "https://example.org/workspace/projects/very-long-address-bar-path?tab=settings&page=2&filter=active";
+    let shared_prefix = "这是一个特别特别特别特别特别特别特别特别特别特别特别特别特别长的按钮名称用于测试前后缀";
+    let mut elements = Vec::new();
+    // 1. Address bar (must stay verbatim in both name and value_preview)
+    elements.push(UiElementSummary {
+        element_ref: ElementRef::parse("@s_big:e1").unwrap(),
+        role: "Edit".into(),
+        name: "地址和搜索栏".into(),
+        value_preview: Some(long_url.into()),
+        editable: true,
+        focused: false,
+        enabled: None,
+        selected: None,
+        checked: None,
+        expanded: None,
+        aria_role: None,
+        invokable: None,
+        bounds: [100, 40, 800, 32],
+    });
+    // 2. Conversation heading (must stay verbatim)
+    elements.push(UiElementSummary {
+        element_ref: ElementRef::parse("@s_big:e2").unwrap(),
+        role: "Heading".into(),
+        name: "文件传输助手 · 重要长会话标题校验不能被截断".into(),
+        value_preview: None,
+        editable: false,
+        focused: false,
+        enabled: None,
+        selected: None,
+        checked: None,
+        expanded: None,
+        aria_role: None,
+        invokable: None,
+        bounds: [200, 80, 400, 28],
+    });
+    // 3. Two distinct long buttons that share the same head/tail prefix+suffix except middle
+    elements.push(UiElementSummary {
+        element_ref: ElementRef::parse("@s_big:e3").unwrap(),
+        role: "Button".into(),
+        name: format!("{shared_prefix}差异Alpha{shared_prefix}"),
+        value_preview: None,
+        editable: false,
+        focused: false,
+        enabled: None,
+        selected: None,
+        checked: None,
+        expanded: None,
+        aria_role: None,
+        invokable: None,
+        bounds: [10, 120, 100, 30],
+    });
+    elements.push(UiElementSummary {
+        element_ref: ElementRef::parse("@s_big:e4").unwrap(),
+        role: "Button".into(),
+        name: format!("{shared_prefix}差异Beta_{shared_prefix}"),
+        value_preview: None,
+        editable: false,
+        focused: false,
+        enabled: None,
+        selected: None,
+        checked: None,
+        expanded: None,
+        aria_role: None,
+        invokable: None,
+        bounds: [120, 120, 100, 30],
+    });
+    // 4. Duplicate-name siblings straddling the budget cutoff + 50 giant filler buttons (~16KB total)
+    elements.push(UiElementSummary {
+        element_ref: ElementRef::parse("@s_big:e5").unwrap(),
+        role: "Button".into(),
+        name: "重名操作".into(),
+        value_preview: None,
+        editable: false,
+        focused: false,
+        enabled: None,
+        selected: None,
+        checked: None,
+        expanded: None,
+        aria_role: None,
+        invokable: None,
+        bounds: [10, 160, 80, 30],
+    });
+    for i in 6..56 {
+        elements.push(UiElementSummary {
+            element_ref: ElementRef::parse(&format!("@s_big:e{i}")).unwrap(),
+            role: "Button".into(),
+            name: format!("冗余条目编号{i:02} {}", "装饰填充文本".repeat(12)),
+            value_preview: Some("忽略冗余值".repeat(10)),
+            editable: false,
+            focused: false,
+            enabled: None,
+            selected: None,
+            checked: None,
+            expanded: None,
+            aria_role: None,
+            invokable: None,
+            bounds: [10, 200 + i as i32 * 20, 200, 18],
+        });
+    }
+    // Second duplicate-name sibling placed at the very end so normal truncation would cut it off
+    elements.push(UiElementSummary {
+        element_ref: ElementRef::parse("@s_big:e56").unwrap(),
+        role: "Button".into(),
+        name: "重名操作".into(),
+        value_preview: None,
+        editable: false,
+        focused: false,
+        enabled: None,
+        selected: None,
+        checked: None,
+        expanded: None,
+        aria_role: None,
+        invokable: None,
+        bounds: [100, 160, 80, 30],
+    });
+
+    let before_bytes = serde_json::to_vec(&elements).unwrap().len();
+    assert!(before_bytes > 14_000, "fixture should simulate giant ~16KB tree, got {before_bytes}");
+
+    let mut truncated = false;
+    compact_observe_elements_for_budget(&mut elements, &mut truncated, DetailLevel::Normal, false, false);
+    assert!(truncated, "compacted giant tree must honestly mark truncated=true");
+    let after_bytes = serde_json::to_vec(&elements).unwrap().len();
+    assert!(
+        after_bytes <= 2_560,
+        "Normal budget must crush 16KB tree strictly within 2560 B (no hidden overflow), got {after_bytes} B"
+    );
+
+    // Address bar and conversation heading preserved verbatim
+    let addr = elements
+        .iter()
+        .find(|item| item.element_ref.format_ref() == "@s_big:e1")
+        .expect("address bar must never be dropped");
+    assert_eq!(addr.value_preview.as_deref(), Some(long_url));
+    let heading = elements
+        .iter()
+        .find(|item| item.element_ref.format_ref() == "@s_big:e2")
+        .expect("conversation heading must never be dropped");
+    assert_eq!(heading.name, "文件传输助手 · 重要长会话标题校验不能被截断");
+
+    // Distinct long buttons must NEVER collide into identical shortened names
+    let e3 = elements.iter().find(|item| item.element_ref.format_ref() == "@s_big:e3");
+    let e4 = elements.iter().find(|item| item.element_ref.format_ref() == "@s_big:e4");
+    if let (Some(a), Some(b)) = (e3, e4) {
+        assert_ne!(a.name, b.name, "shortening must never make distinct controls collide");
+    }
+
+    // Duplicate-name siblings must NOT become a fake-unique single survivor
+    let dup_count = elements.iter().filter(|e| e.name == "重名操作").count();
+    assert_eq!(
+        dup_count, 2,
+        "duplicate-name siblings must stay ambiguous (2), never truncated to fake-unique 1"
+    );
+}
+
+#[test]
+fn windows_tray_budget_prioritizes_bound_items_and_filters_explicit_query() {
+    let mut items: Vec<ShellTrayItem> = (0..17)
+        .map(|i| ShellTrayItem {
+            item_id: format!("tray:sys:{i}"),
+            area: aerodesk_protocol::TrayArea::Tray,
+            name: if i == 16 {
+                "扬声器: 46%".into()
+            } else {
+                format!("系统托盘图标 {i}")
+            },
+            bounds: [0, 0, 24, 24],
+            chevron_bounds: None,
+            app: None,
+            hidden_window_id: None,
+            wakeable: false,
+        })
+        .collect();
+    items.push(ShellTrayItem {
+        item_id: "tray:app:qq".into(),
+        area: aerodesk_protocol::TrayArea::TrayOverflow,
+        name: "QQ".into(),
+        bounds: [0, 0, 24, 24],
+        chevron_bounds: None,
+        app: Some("QQ.exe".into()),
+        hidden_window_id: Some("w_qq".into()),
+        wakeable: false,
+    });
+    items.push(ShellTrayItem {
+        item_id: "tray:app:chat".into(),
+        area: aerodesk_protocol::TrayArea::Tray,
+        name: "CatLink".into(),
+        bounds: [0, 0, 24, 24],
+        chevron_bounds: None,
+        app: Some("catlink.exe".into()),
+        hidden_window_id: None,
+        wakeable: false,
+    });
+
+    // 1. Unfiltered compact cap: bound items rise to front, capped at 10, and omitted count is truthful
+    let mut unfiltered = items.clone();
+    let (total_u, omitted_u) = compact_tray_items_for_budget(&mut unfiltered, None);
+    assert_eq!(total_u, 19);
+    assert_eq!(omitted_u, 9);
+    assert_eq!(unfiltered.len(), 10);
+    assert!(unfiltered[0].app.is_some() && unfiltered[1].app.is_some());
+
+    // 2. Explicit query for system icon at index 16 still hits precisely
+    let mut queried = items.clone();
+    let (total_q, omitted_q) = compact_tray_items_for_budget(&mut queried, Some("扬声器"));
+    assert_eq!(total_q, 1);
+    assert_eq!(omitted_q, 0);
+    assert_eq!(queried.len(), 1);
+    assert_eq!(queried[0].item_id, "tray:sys:16");
+
+    // 3. Exact item_id lookup is NEVER dropped by display compaction
+    let mut by_id = items;
+    let (total_id, omitted_id) = compact_tray_items_for_budget(&mut by_id, Some("tray:sys:16"));
+    assert_eq!(total_id, 1);
+    assert_eq!(omitted_id, 0);
+    assert_eq!(by_id.len(), 1);
+    assert_eq!(by_id[0].item_id, "tray:sys:16");
+}
+
+#[test]
+fn compact_observe_preserves_editable_blank_and_label_values_and_distinct_whitespace_names() {
+    let mut elements = vec![
+        // Empty-name editable box with explicit empty draft Some("")
+        UiElementSummary {
+            element_ref: ElementRef::parse("@s_ed:e1").unwrap(),
+            role: "Edit".into(),
+            name: "".into(),
+            value_preview: Some("".into()),
+            editable: true,
+            focused: true,
+            enabled: None,
+            selected: None,
+            checked: None,
+            expanded: None,
+            aria_role: None,
+            invokable: None,
+            bounds: [10, 10, 200, 30],
+        },
+        // Editable box with real whitespace-only draft Some("   ")
+        UiElementSummary {
+            element_ref: ElementRef::parse("@s_ed:e2").unwrap(),
+            role: "Edit".into(),
+            name: "草稿".into(),
+            value_preview: Some("   ".into()),
+            editable: true,
+            focused: false,
+            enabled: None,
+            selected: None,
+            checked: None,
+            expanded: None,
+            aria_role: None,
+            invokable: None,
+            bounds: [10, 50, 200, 30],
+        },
+        // Editable box whose real value equals its label name
+        UiElementSummary {
+            element_ref: ElementRef::parse("@s_ed:e3").unwrap(),
+            role: "Edit".into(),
+            name: "默认标题".into(),
+            value_preview: Some("默认标题".into()),
+            editable: true,
+            focused: false,
+            enabled: None,
+            selected: None,
+            checked: None,
+            expanded: None,
+            aria_role: None,
+            invokable: None,
+            bounds: [10, 90, 200, 30],
+        },
+        // Two buttons whose names differ ONLY by internal whitespace ("a  b" vs "a b")
+        UiElementSummary {
+            element_ref: ElementRef::parse("@s_ed:e4").unwrap(),
+            role: "Button".into(),
+            name: "a  b".into(),
+            value_preview: None,
+            editable: false,
+            focused: false,
+            enabled: None,
+            selected: None,
+            checked: None,
+            expanded: None,
+            aria_role: None,
+            invokable: None,
+            bounds: [10, 130, 80, 30],
+        },
+        UiElementSummary {
+            element_ref: ElementRef::parse("@s_ed:e5").unwrap(),
+            role: "Button".into(),
+            name: "a b".into(),
+            value_preview: None,
+            editable: false,
+            focused: false,
+            enabled: None,
+            selected: None,
+            checked: None,
+            expanded: None,
+            aria_role: None,
+            invokable: None,
+            bounds: [100, 130, 80, 30],
+        },
+    ];
+    let mut truncated = false;
+    compact_observe_elements_for_budget(&mut elements, &mut truncated, DetailLevel::Normal, false, false);
+    assert!(!truncated);
+    assert_eq!(elements[0].value_preview.as_deref(), Some(""));
+    assert_eq!(elements[1].value_preview.as_deref(), Some("   "));
+    assert_eq!(elements[2].value_preview.as_deref(), Some("默认标题"));
+    assert_eq!(elements[3].name, "a  b");
+    assert_eq!(elements[4].name, "a b");
+}
+
+#[test]
+fn compact_observe_bounds_many_headings_and_never_leaves_lone_non_protected_duplicate() {
+    let mut elements = Vec::new();
+    // 1. Primary heading (protected) + 25 extra headings (must NOT bypass budget unboundedly!)
+    elements.push(UiElementSummary {
+        element_ref: ElementRef::parse("@s_hb:e1").unwrap(),
+        role: "Heading".into(),
+        name: "主会话标题".into(),
+        value_preview: None,
+        editable: false,
+        focused: false,
+        enabled: None,
+        selected: None,
+        checked: None,
+        expanded: None,
+        aria_role: None,
+        invokable: None,
+        bounds: [10, 10, 200, 28],
+    });
+    for i in 2..=26 {
+        elements.push(UiElementSummary {
+            element_ref: ElementRef::parse(&format!("@s_hb:e{i}")).unwrap(),
+            role: "Heading".into(),
+            name: format!("列表子标题编号{i:02}_长度填充内容测试上限"),
+            value_preview: None,
+            editable: false,
+            focused: false,
+            enabled: None,
+            selected: None,
+            checked: None,
+            expanded: None,
+            aria_role: None,
+            invokable: None,
+            bounds: [10, i * 24, 300, 20],
+        });
+    }
+    let mut truncated = false;
+    compact_observe_elements_for_budget(&mut elements, &mut truncated, DetailLevel::Brief, false, false);
+    assert!(truncated);
+    let bytes = serde_json::to_vec(&elements).unwrap().len();
+    assert!(
+        bytes <= 1_280,
+        "extra headings must obey Brief 1280 B budget instead of unbounded Pass A, got {bytes} B"
+    );
+    assert_eq!(elements[0].name, "主会话标题");
+
+    let mut tightly_packed = Vec::new();
+    for i in 1..=6 {
+        tightly_packed.push(UiElementSummary {
+            element_ref: ElementRef::parse(&format!("@s_dup:e{i}")).unwrap(),
+            role: "Button".into(),
+            name: format!("唯一功能按钮{i:02}"),
+            value_preview: None,
+            editable: false,
+            focused: false,
+            enabled: None,
+            selected: None,
+            checked: None,
+            expanded: None,
+            aria_role: None,
+            invokable: None,
+            bounds: [10, i * 30, 140, 24],
+        });
+    }
+    for i in 7..=8 {
+        tightly_packed.push(UiElementSummary {
+            element_ref: ElementRef::parse(&format!("@s_dup:e{i}")).unwrap(),
+            role: "Button".into(),
+            name: "发送给同名联系人测试项".into(),
+            value_preview: None,
+            editable: false,
+            focused: false,
+            enabled: None,
+            selected: None,
+            checked: None,
+            expanded: None,
+            aria_role: None,
+            invokable: None,
+            bounds: [10, i * 30, 140, 24],
+        });
+    }
+    let mut padding = 1_153usize.checked_sub(serde_json::to_vec(&tightly_packed).unwrap().len()).unwrap();
+    for button in &mut tightly_packed[..6] {
+        let amount = padding.min(96 - button.name.len());
+        button.name.push_str(&"x".repeat(amount));
+        padding -= amount;
+    }
+    assert_eq!(padding, 0);
+    assert_eq!(serde_json::to_vec(&tightly_packed).unwrap().len(), 1_153);
+    assert!(serde_json::to_vec(&tightly_packed[..7]).unwrap().len() <= 1_152);
+    let mut exact_fit = tightly_packed.clone();
+    exact_fit[0].name.pop();
+    let mut exact_truncated = false;
+    compact_observe_elements_for_budget(&mut exact_fit, &mut exact_truncated, DetailLevel::Brief, true, false);
+    assert!(!exact_truncated);
+    assert_eq!(serde_json::to_vec(&exact_fit).unwrap().len(), 1_152);
+    let mut oversized_pair = tightly_packed[6..].to_vec();
+    for button in &mut oversized_pair {
+        button.aria_role = Some("x".repeat(520));
+    }
+    let mut oversized_truncated = false;
+    compact_observe_elements_for_budget(&mut oversized_pair, &mut oversized_truncated, DetailLevel::Brief, true, false);
+    assert!(oversized_truncated && oversized_pair.is_empty());
+    let mut dup_truncated = false;
+    compact_observe_elements_for_budget(&mut tightly_packed, &mut dup_truncated, DetailLevel::Brief, true, false);
+    let dup_survivors = tightly_packed
+        .iter()
+        .filter(|e| e.name == "发送给同名联系人测试项")
+        .count();
+    assert!(dup_truncated);
+    assert_eq!(dup_survivors, 0);
+    assert_eq!(tightly_packed.len(), 6);
+    assert!(
+        serde_json::to_vec(&tightly_packed).unwrap().len() <= 1_152,
+        "post_observe packing must strictly stay within 1152 B"
+    );
+}
+
+#[test]
+fn compact_observe_both_view_uses_2048b_16_item_budget_and_preserves_atomic_dup_pairs() {
+    // 1. Byte boundary: 10 unique buttons + 2 duplicate-name buttons packed to exactly 2049 B.
+    let mut both_packed = Vec::new();
+    for i in 1..=10 {
+        both_packed.push(UiElementSummary {
+            element_ref: ElementRef::parse(&format!("@s_b:e{i}")).unwrap(),
+            role: "Button".into(),
+            name: format!("操作按钮{i:02}"),
+            value_preview: None,
+            editable: false,
+            focused: false,
+            enabled: None,
+            selected: None,
+            checked: None,
+            expanded: None,
+            aria_role: None,
+            invokable: None,
+            bounds: [10, i * 24, 120, 22],
+        });
+    }
+    for i in 11..=12 {
+        both_packed.push(UiElementSummary {
+            element_ref: ElementRef::parse(&format!("@s_b:e{i}")).unwrap(),
+            role: "Button".into(),
+            name: "同名目标项".into(),
+            value_preview: None,
+            editable: false,
+            focused: false,
+            enabled: None,
+            selected: None,
+            checked: None,
+            expanded: None,
+            aria_role: None,
+            invokable: None,
+            bounds: [10, i * 24, 120, 22],
+        });
+    }
+    let mut pad = 2_049usize
+        .checked_sub(serde_json::to_vec(&both_packed).unwrap().len())
+        .expect("12 compact buttons should fit under 2049 B before padding");
+    for btn in &mut both_packed[..10] {
+        let add = pad.min(96 - btn.name.len());
+        btn.name.push_str(&"x".repeat(add));
+        pad -= add;
+    }
+    assert_eq!(pad, 0);
+    assert_eq!(serde_json::to_vec(&both_packed).unwrap().len(), 2_049);
+    assert!(serde_json::to_vec(&both_packed[..11]).unwrap().len() <= 2_048);
+
+    // Exact 2048 B fits intact for Both (even when is_post_observe=true).
+    let mut exact = both_packed.clone();
+    exact[0].name.pop();
+    let mut exact_trunc = false;
+    compact_observe_elements_for_budget(&mut exact, &mut exact_trunc, DetailLevel::Brief, true, true);
+    assert!(!exact_trunc);
+    assert_eq!(exact.len(), 12);
+    assert_eq!(serde_json::to_vec(&exact).unwrap().len(), 2_048);
+
+    // 2049 B refuses a lone duplicate survivor and stays strictly <= 2048 B for post_observe=both.
+    let mut dup_trunc = false;
+    compact_observe_elements_for_budget(&mut both_packed, &mut dup_trunc, DetailLevel::Normal, true, true);
+    assert!(dup_trunc);
+    assert_eq!(
+        both_packed.iter().filter(|e| e.name == "同名目标项").count(),
+        0
+    );
+    assert_eq!(both_packed.len(), 10);
+    assert!(serde_json::to_vec(&both_packed).unwrap().len() <= 2_048);
+
+    // 2. Item count boundary: 20 tiny buttons under 2048 B must cap at 16 for Both.
+    let mut twenty_tiny: Vec<UiElementSummary> = (1..=20)
+        .map(|i| UiElementSummary {
+            element_ref: ElementRef::parse(&format!("@s_c:e{i}")).unwrap(),
+            role: "Button".into(),
+            name: format!("b{i}"),
+            value_preview: None,
+            editable: false,
+            focused: i == 1,
+            enabled: None,
+            selected: None,
+            checked: None,
+            expanded: None,
+            aria_role: None,
+            invokable: None,
+            bounds: [1, i, 10, 10],
+        })
+        .collect();
+    // Ensure raw array fits <= 2048 B or compact exercises max_items=16 cleanly.
+    let mut count_trunc = false;
+    compact_observe_elements_for_budget(&mut twenty_tiny, &mut count_trunc, DetailLevel::Brief, true, true);
+    assert!(count_trunc);
+    assert!(twenty_tiny.len() <= 16);
+    assert!(twenty_tiny.len() > 8, "Both budget should exceed legacy Brief 8-item cap");
+    assert!(serde_json::to_vec(&twenty_tiny).unwrap().len() <= 2_048);
+}
+
+#[test]
+fn unknown_in_flight_rebind_requires_same_live_connection_and_fails_closed_on_rejection() {
+    use std::sync::atomic::AtomicBool;
+
+    struct RebindBackend {
+        allow_pause_rebind: AtomicBool,
+        allow_resume_rebind: AtomicBool,
+        rebind_calls: Mutex<Vec<(u64, u64)>>,
+        emergency_stops: Mutex<Vec<u64>>,
+        glow_states: Mutex<Vec<GlowVisualState>>,
+        banner_require_approvals: Mutex<Vec<Option<bool>>>,
+        trigger_disconnect_on_pause_rebind: Mutex<Option<DisconnectSignal>>,
+    }
+
+    impl RebindBackend {
+        fn new(allow_pause: bool, allow_resume: bool) -> Self {
+            Self {
+                allow_pause_rebind: AtomicBool::new(allow_pause),
+                allow_resume_rebind: AtomicBool::new(allow_resume),
+                rebind_calls: Mutex::new(Vec::new()),
+                emergency_stops: Mutex::new(Vec::new()),
+                glow_states: Mutex::new(Vec::new()),
+                banner_require_approvals: Mutex::new(Vec::new()),
+                trigger_disconnect_on_pause_rebind: Mutex::new(None),
+            }
+        }
+    }
+
+    impl DesktopBackend for RebindBackend {
+        fn ocr_available(&self) -> bool {
+            false
+        }
+        fn capabilities(&self) -> Vec<String> {
+            aerodesk_protocol::PHASE1B_FULL_CAPABILITIES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        }
+        fn observe(&self, _req: &ObserveRequest, control_epoch: u64) -> ObserveResult {
+            ObserveResult {
+                ok: true,
+                snapshot_id: Some(format!("s{control_epoch}")),
+                control_epoch: Some(control_epoch),
+                window: Some(WindowSummary {
+                    window_id: "w_demo".into(),
+                    hwnd: 1001,
+                    pid: 2001,
+                    app: "demo.exe".into(),
+                    title: "Demo".into(),
+                    focused: true,
+                    non_activating: false,
+                    bounds: [0, 0, 800, 600],
+                }),
+                elements: vec![UiElementSummary {
+                    element_ref: ElementRef::parse(&format!("@s{control_epoch}:e1")).unwrap(),
+                    role: "Edit".into(),
+                    name: "Input".into(),
+                    value_preview: Some(String::new()),
+                    editable: true,
+                    focused: true,
+                    enabled: None,
+                    selected: None,
+                    checked: None,
+                    expanded: None,
+                    aria_role: None,
+                    invokable: None,
+                    bounds: [10, 10, 200, 30],
+                }],
+                ..Default::default()
+            }
+        }
+        fn check_hard_forbidden(&self, _: &OperationTarget) -> Option<String> {
+            None
+        }
+        fn execute_type_text(
+            &self,
+            _: &ElementRef,
+            _: &str,
+            _: Option<&BeforeCondition>,
+            _: Option<&ExpectCondition>,
+            _: u64,
+            _: &DisconnectSignal,
+        ) -> TypeTextExecutionOutcome {
+            TypeTextExecutionOutcome::UnknownInFlight {
+                reason: "simulated async timeout".into(),
+            }
+        }
+        fn emergency_stop_and_release_keys(&self, new_epoch: u64) {
+            self.emergency_stops.lock().unwrap().push(new_epoch);
+        }
+        fn set_glow_state(&self, state: GlowVisualState) {
+            self.glow_states.lock().unwrap().push(state);
+        }
+        fn update_visual_banner(&self, update: VisualBannerUpdate) {
+            self.banner_require_approvals
+                .lock()
+                .unwrap()
+                .push(update.require_approval);
+        }
+        fn rebind_epoch(&self, old_epoch: u64, new_epoch: u64) -> bool {
+            let mut calls = self.rebind_calls.lock().unwrap();
+            let is_first = calls.len() % 2 == 0;
+            calls.push((old_epoch, new_epoch));
+            if is_first {
+                if let Some(sig) = self.trigger_disconnect_on_pause_rebind.lock().unwrap().take() {
+                    sig.trigger();
+                }
+                self.allow_pause_rebind.load(Ordering::SeqCst)
+            } else {
+                self.allow_resume_rebind.load(Ordering::SeqCst)
+            }
+        }
+    }
+
+    // 1. Happy path: same live business connection (conn_id=42) rebounds E->P and P->R in-place with 0 Hidden / 0 emergency_stop.
+    let backend = Arc::new(RebindBackend::new(true, true));
+    let ledger_path = test_ledger("v4_rebind_happy");
+    let dispatcher = DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        Arc::new(LocalTestMutexProvider::new()),
+        OperationLedger::load_or_new(&ledger_path),
+        backend.clone(),
+    );
+    let caller = CallerCard::new("antigravity", "conv-rebind", None, true);
+    let disc = DisconnectSignal::new();
+
+    let obs: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(1, "desktop_observe", json!({"view": "tree"}), Some(caller.clone())),
+                Some(42),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(obs.ok);
+    let ep_e = obs.control_epoch.unwrap();
+
+    let unk: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(
+                    2,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-rebind-1",
+                        "steps": [{"action": "type_text", "target": {"ref": format!("@s{ep_e}:e1")}, "text": "a"}]
+                    }),
+                    Some(caller.clone()),
+                ),
+                Some(42),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(unk.phase, ActionPhase::Unknown);
+    assert!(backend.emergency_stops.lock().unwrap().is_empty());
+    assert!(!backend.glow_states.lock().unwrap().contains(&GlowVisualState::Hidden));
+
+    let st: StatusResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(3, "desktop_status", json!({"operation_id": "op-rebind-1"}), Some(caller.clone())),
+                Some(42),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(st.can_resume, Some(true));
+    assert_eq!(st.pause_reason.as_deref(), Some("unknown_in_flight"));
+
+    // Interference from a second bridge with the SAME caller identity (conn_id=99) must see
+    // can_resume=false, be rejected on observe/resume, and NEVER wipe conn_id=42's soft-pause slot.
+    let st_other: StatusResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(31, "desktop_status", json!({"operation_id": "op-rebind-1"}), Some(caller.clone())),
+                Some(99),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(st_other.can_resume, Some(false));
+
+    let obs_other: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(32, "desktop_observe", json!({"view": "tree"}), Some(caller.clone())),
+                Some(99),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!obs_other.ok);
+    assert_eq!(obs_other.code, Some(ErrorCode::UserControl));
+
+    let resume_other: ControlResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                IpcRequest {
+                    id: 33,
+                    method: "desktop_control".into(),
+                    params: json!({"action": "resume"}),
+                    caller: Some(caller.clone()),
+                    channel: IpcChannelKind::Business,
+                },
+                Some(99),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!resume_other.ok);
+    assert_eq!(resume_other.code, Some(ErrorCode::Busy));
+
+    // Original live connection (conn_id=42) still resumes in-place cleanly!
+    let resumed: ControlResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                IpcRequest {
+                    id: 4,
+                    method: "desktop_control".into(),
+                    params: json!({"action": "resume"}),
+                    caller: Some(caller.clone()),
+                    channel: IpcChannelKind::Business,
+                },
+                Some(42),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(resumed.ok);
+    assert_eq!(resumed.state, "active");
+    let calls = backend.rebind_calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].0, ep_e);
+    assert_eq!(calls[1].0, calls[0].1);
+    assert_eq!(calls[1].1, resumed.control_epoch);
+    assert!(backend.emergency_stops.lock().unwrap().is_empty());
+    assert!(!backend.glow_states.lock().unwrap().contains(&GlowVisualState::Hidden));
+
+    // Repeated resume on Active must NOT bump epoch or extinguish glow.
+    let resumed_again: ControlResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                IpcRequest {
+                    id: 41,
+                    method: "desktop_control".into(),
+                    params: json!({"action": "resume"}),
+                    caller: Some(caller.clone()),
+                    channel: IpcChannelKind::Business,
+                },
+                Some(42),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(resumed_again.ok);
+    assert_eq!(resumed_again.control_epoch, resumed.control_epoch);
+    assert!(backend.emergency_stops.lock().unwrap().is_empty());
+    assert!(!backend.glow_states.lock().unwrap().contains(&GlowVisualState::Hidden));
+    let _ = std::fs::remove_file(&ledger_path);
+
+    // 2. Fail-closed path: P->R rebind returns false -> aborts resume, bumps R+1, tears down, forces require_approval=Some(true).
+    let backend2 = Arc::new(RebindBackend::new(true, false));
+    let ledger_path2 = test_ledger("v4_rebind_fail");
+    let dispatcher2 = DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        Arc::new(LocalTestMutexProvider::new()),
+        OperationLedger::load_or_new(&ledger_path2),
+        backend2.clone(),
+    );
+    let obs2: ObserveResult = serde_json::from_value(
+        dispatcher2
+            .handle_request_on_connection(
+                make_req(1, "desktop_observe", json!({"view": "tree"}), Some(caller.clone())),
+                Some(77),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    let ep2 = obs2.control_epoch.unwrap();
+    let _ = dispatcher2.handle_request_on_connection(
+        make_req(
+            2,
+            "desktop_act_batch",
+            json!({
+                "operation_id": "op-rebind-fail",
+                "steps": [{"action": "type_text", "target": {"ref": format!("@s{ep2}:e1")}, "text": "a"}]
+            }),
+            Some(caller.clone()),
+        ),
+        Some(77),
+        &disc,
+    );
+    let res_fail: ControlResult = serde_json::from_value(
+        dispatcher2
+            .handle_request_on_connection(
+                IpcRequest {
+                    id: 3,
+                    method: "desktop_control".into(),
+                    params: json!({"action": "resume"}),
+                    caller: Some(caller.clone()),
+                    channel: IpcChannelKind::Business,
+                },
+                Some(77),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!res_fail.ok, "failed backend rebind must NOT auto-resume");
+    assert_eq!(res_fail.code, Some(ErrorCode::UserControl));
+    assert_eq!(
+        backend2.emergency_stops.lock().unwrap().last().copied(),
+        Some(res_fail.control_epoch)
+    );
+    // Release and start fresh -> must pass require_approval=Some(true)
+    let _ = dispatcher2.handle_request_on_connection(
+        IpcRequest {
+            id: 4,
+            method: "desktop_control".into(),
+            params: json!({"action": "release"}),
+            caller: Some(caller.clone()),
+            channel: IpcChannelKind::Control,
+        },
+        None,
+        &disc,
+    );
+    let _ = dispatcher2.handle_request_on_connection(
+        make_req(5, "desktop_observe", json!({"view": "tree"}), Some(caller.clone())),
+        Some(88),
+        &disc,
+    );
+    assert_eq!(
+        backend2.banner_require_approvals.lock().unwrap().last().copied(),
+        Some(Some(true)),
+        "failed rebind must latch explicit human approval on next claim"
+    );
+    let _ = std::fs::remove_file(&ledger_path2);
+
+    // 3. Post-rebind disconnect during E->P bumps P+1 so emergency_stop tears down migrated presence on P.
+    let backend3 = Arc::new(RebindBackend::new(true, true));
+    let disc3 = DisconnectSignal::new();
+    *backend3.trigger_disconnect_on_pause_rebind.lock().unwrap() = Some(disc3.clone());
+    let ledger_path3 = test_ledger("v4_rebind_post_disc");
+    let dispatcher3 = DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        Arc::new(LocalTestMutexProvider::new()),
+        OperationLedger::load_or_new(&ledger_path3),
+        backend3.clone(),
+    );
+    let obs3: ObserveResult = serde_json::from_value(
+        dispatcher3
+            .handle_request_on_connection(
+                make_req(1, "desktop_observe", json!({"view": "tree"}), Some(caller.clone())),
+                Some(91),
+                &DisconnectSignal::new(),
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    let ep3 = obs3.control_epoch.unwrap();
+    let _ = dispatcher3.handle_request_on_connection(
+        make_req(
+            2,
+            "desktop_act_batch",
+            json!({
+                "operation_id": "op-rebind-post-disc",
+                "steps": [{"action": "type_text", "target": {"ref": format!("@s{ep3}:e1")}, "text": "a"}]
+            }),
+            Some(caller.clone()),
+        ),
+        Some(91),
+        &disc3,
+    );
+    let rebind_p = backend3.rebind_calls.lock().unwrap()[0].1;
+    let stop_ep = backend3.emergency_stops.lock().unwrap().last().copied().unwrap();
+    assert!(
+        stop_ep > rebind_p,
+        "post-rebind disconnect must bump above P ({rebind_p}) to clear migrated presence, got {stop_ep}"
+    );
+    let _ = std::fs::remove_file(&ledger_path3);
+}
+
+#[test]
+fn static_incompatible_action_target_combinations_reject_with_zero_execution_attempts() {
+    let ledger_path = test_ledger("v4_static_matrix");
+    let backend = Arc::new(FakeBackend::new());
+    let mut frame = backend.observe(&ObserveRequest::default(), 2);
+    frame.elements.clear();
+    frame.image = Some(ImagePayload {
+        image_id: "matrix-frame".into(),
+        mime_type: "image/png".into(),
+        width: 800,
+        height: 600,
+        virtual_origin: [100, 100],
+        scale: [1.0, 1.0],
+        data_base64: String::new(),
+    });
+    backend.set_next_observe(frame);
+    let dispatcher = DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        Arc::new(LocalTestMutexProvider::new()),
+        OperationLedger::load_or_new(&ledger_path),
+        backend,
+    );
+    let caller = CallerCard::new("antigravity", "conv-matrix", None, true);
+    let disc = DisconnectSignal::new();
+
+    let obs: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(1, "desktop_observe", json!({"view": "image"}), Some(caller.clone())),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    let image_id = obs.image.unwrap().image_id;
+
+    let bad_prefer: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    2,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-bad-prefer",
+                        "steps": [{
+                            "action": "click",
+                            "target": {"image_id": image_id, "x": 10, "y": 10},
+                            "prefer_control": true
+                        }]
+                    }),
+                    Some(caller.clone()),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!bad_prefer.ok);
+    assert_eq!(bad_prefer.code, Some(ErrorCode::InvalidParams));
+    assert_eq!(bad_prefer.execution_attempts, Some(0));
+
+    let bad_selected: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    3,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-bad-sel",
+                        "steps": [{
+                            "action": "click",
+                            "target": {"image_id": image_id, "x": 10, "y": 10},
+                            "expect": {"element_selected": true}
+                        }]
+                    }),
+                    Some(caller),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!bad_selected.ok);
+    assert_eq!(bad_selected.code, Some(ErrorCode::InvalidParams));
+    assert_eq!(bad_selected.execution_attempts, Some(0));
+
+    let _ = std::fs::remove_file(&ledger_path);
+}
+
+#[test]
+fn non_activating_image_click_post_observe_retargets_same_window_and_never_falls_back_to_background() {
+    struct FloatingBackend {
+        observe_window_requests: Mutex<Vec<Option<String>>>,
+        post_observe_missing: AtomicBool,
+    }
+
+    impl DesktopBackend for FloatingBackend {
+        fn ocr_available(&self) -> bool {
+            false
+        }
+        fn execute_type_text(
+            &self,
+            _: &ElementRef,
+            _: &str,
+            _: Option<&BeforeCondition>,
+            _: Option<&ExpectCondition>,
+            _: u64,
+            _: &DisconnectSignal,
+        ) -> TypeTextExecutionOutcome {
+            panic!("悬浮窗点按不应触发文本写入")
+        }
+        fn emergency_stop_and_release_keys(&self, _: u64) {}
+        fn set_glow_state(&self, _: GlowVisualState) {}
+        fn capabilities(&self) -> Vec<String> {
+            aerodesk_protocol::PHASE1B_FULL_CAPABILITIES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        }
+        fn observe(&self, req: &ObserveRequest, control_epoch: u64) -> ObserveResult {
+            let mut reqs = self.observe_window_requests.lock().unwrap();
+            let call_idx = reqs.len();
+            reqs.push(req.window_id.clone());
+            if call_idx > 0 && self.post_observe_missing.load(Ordering::SeqCst) {
+                return ObserveResult {
+                    ok: false,
+                    control_epoch: Some(control_epoch),
+                    code: Some(ErrorCode::StaleRef),
+                    message: Some("target floating window closed".into()),
+                    next: Some(NextHint::Reobserve),
+                    ..Default::default()
+                };
+            }
+            let snap = format!("s_float_{call_idx}");
+            ObserveResult {
+                ok: true,
+                snapshot_id: Some(snap.clone()),
+                control_epoch: Some(control_epoch),
+                window: Some(WindowSummary {
+                    window_id: "w_float".into(),
+                    hwnd: 1009,
+                    pid: 2009,
+                    app: "monitor.exe".into(),
+                    title: "悬浮诊断面板".into(),
+                    focused: false,
+                    non_activating: true,
+                    bounds: [100, 50, 400, 300],
+                }),
+                image: Some(ImagePayload {
+                    image_id: format!("{snap}:image"),
+                    mime_type: "image/jpeg".into(),
+                    width: 400,
+                    height: 300,
+                    virtual_origin: [100, 50],
+                    scale: [1.0, 1.0],
+                    data_base64: "AA==".into(),
+                }),
+                ..Default::default()
+            }
+        }
+        fn check_hard_forbidden(&self, _: &OperationTarget) -> Option<String> {
+            None
+        }
+        fn execute_step(
+            &self,
+            _: &ResolvedActStep,
+            _: u64,
+            _: &DisconnectSignal,
+        ) -> StepExecutionOutcome {
+            StepExecutionOutcome::SubmittedUnverified {
+                evidence: Evidence {
+                    check: Some("click".into()),
+                    matched: None,
+                    verified_prefix_chars: None,
+                    note: None,
+                },
+                reason: "动作已交给目标，但还没核实目标结果".into(),
+            }
+        }
+    }
+
+    let backend = Arc::new(FloatingBackend {
+        observe_window_requests: Mutex::new(Vec::new()),
+        post_observe_missing: AtomicBool::new(false),
+    });
+    let ledger_path = test_ledger("v4_non_activating_post_observe");
+    let dispatcher = DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        Arc::new(LocalTestMutexProvider::new()),
+        OperationLedger::load_or_new(&ledger_path),
+        backend.clone(),
+    )
+    .with_post_observe_settle_delay(Duration::ZERO);
+    let caller = CallerCard::new("antigravity", "conv-float", None, true);
+    let disc = DisconnectSignal::new();
+
+    // 1. Observe non-activating window -> click its image_id -> post_observe MUST target `Some("w_float")`
+    let obs: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    1,
+                    "desktop_observe",
+                    json!({"view": "image", "window_id": "w_float"}),
+                    Some(caller.clone()),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    let img_id = obs.image.unwrap().image_id;
+
+    let act1: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    2,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-float-click-1",
+                        "post_observe": "image",
+                        "steps": [{"action": "click", "target": {"image_id": img_id, "x": 50, "y": 40}}]
+                    }),
+                    Some(caller.clone()),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!act1.ok && act1.phase == ActionPhase::Submitted);
+    let po1 = act1.post_observe.expect("same non_activating window should be attached");
+    assert_eq!(po1.window.as_ref().unwrap().window_id, "w_float");
+    assert_eq!(
+        backend.observe_window_requests.lock().unwrap().last().cloned(),
+        Some(Some("w_float".to_string()))
+    );
+
+    // 2. Next click causes floating window to vanish -> post_observe stays None, never falls back,
+    // keeps `Submitted` phase, and appends clear guidance.
+    backend.post_observe_missing.store(true, Ordering::SeqCst);
+    let img_id2 = po1.image.unwrap().image_id;
+    let act2: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    3,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-float-click-2",
+                        "post_observe": "image",
+                        "steps": [{"action": "click", "target": {"image_id": img_id2, "x": 50, "y": 40}}]
+                    }),
+                    Some(caller),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!act2.ok && act2.phase == ActionPhase::Submitted);
+    assert!(act2.post_observe.is_none());
+    assert!(
+        act2.message
+            .as_deref()
+            .unwrap_or("")
+            .contains("未再观察到目标窗，请调 desktop_windows 确认"),
+        "missing floating window must warn caller clearly instead of falling back to background"
+    );
+
+    let _ = std::fs::remove_file(&ledger_path);
+}
+
+#[test]
+fn occlusion_diagnostic_redacts_third_party_window_for_restricted_and_readonly_scopes() {
+    let raw = "无法核实控件中心，未按下。当前点位被「隐私浮窗」(w_999) 遮挡，请先收起或移开该窗。";
+    let full = AuthorizationScope::FullDesktopBlacklist {
+        allowed_critical_actions: Vec::new(),
+        owner_preauthorized: false,
+    };
+    assert_eq!(sanitize_occlusion_reason_for_scope(raw.into(), &full), raw);
+
+    let restricted = AuthorizationScope::Restricted {
+        allowed_apps: vec!["notepad.exe".into()],
+        allow_write: true,
+        allowed_critical_actions: Vec::new(),
+        owner_preauthorized: false,
+    };
+    let redacted_r = sanitize_occlusion_reason_for_scope(raw.into(), &restricted);
+    assert!(redacted_r.starts_with("无法核实控件中心，未按下。"));
+    assert!(redacted_r.ends_with("当前点位被其它窗口遮挡，请在授权范围核对。"));
+    assert!(!redacted_r.contains("隐私浮窗") && !redacted_r.contains("w_999"));
+
+    let redacted_ro = sanitize_occlusion_reason_for_scope(raw.into(), &AuthorizationScope::ReadOnly);
+    assert!(redacted_ro.ends_with("当前点位被其它窗口遮挡，请在授权范围核对。"));
+    assert!(!redacted_ro.contains("隐私浮窗"));
+
+    let unrelated = "stale_ref:原图中要操作的位置已经改变";
+    assert_eq!(
+        sanitize_occlusion_reason_for_scope(unrelated.into(), &restricted),
+        unrelated
+    );
+}
+
+#[test]
+fn both_detail_matrix_unlocks_full_preserves_post_both_2048_and_tree_post_1152() {
+    let make_items = |count: usize, prefix: &str| -> Vec<UiElementSummary> {
+        (1..=count)
+            .map(|i| UiElementSummary {
+                element_ref: ElementRef::parse(&format!("@s_mat:e{i}")).unwrap(),
+                role: "Button".into(),
+                name: format!("{prefix}{i:02}"),
+                value_preview: None,
+                editable: false,
+                focused: i == 1,
+                enabled: None,
+                selected: None,
+                checked: None,
+                expanded: None,
+                aria_role: None,
+                invokable: Some(true),
+                bounds: [10, (i as i32) * 20, 100, 18],
+            })
+            .collect()
+    };
+
+    // 1. Direct both+brief caps at 8 items (aligns with upstream Brief=8, no inversion vs tree+brief).
+    let mut brief_both = make_items(12, "b");
+    let mut brief_trunc = false;
+    compact_observe_elements_for_budget(&mut brief_both, &mut brief_trunc, DetailLevel::Brief, false, true);
+    assert!(brief_trunc);
+    assert_eq!(brief_both.len(), 8);
+
+    // 2. Direct both+normal allows up to 16 items / 2560 B (does not chop 16 medium items at 2048 B).
+    let mut normal_both = make_items(20, "资料卡按钮");
+    let mut normal_trunc = false;
+    compact_observe_elements_for_budget(&mut normal_both, &mut normal_trunc, DetailLevel::Normal, false, true);
+    assert!(normal_trunc);
+    assert_eq!(normal_both.len(), 16);
+    assert!(serde_json::to_vec(&normal_both).unwrap().len() <= 2_560);
+
+    // 3. Direct both+full unlocks 80 items / 6400 B (matches tree+full, no longer trapped at 16 / 2048 B).
+    let mut full_both = make_items(36, "卡片");
+    let mut full_trunc = false;
+    compact_observe_elements_for_budget(&mut full_both, &mut full_trunc, DetailLevel::Full, false, true);
+    assert!(!full_trunc, "36 compact cards must fit intact under direct both+full 6400 B / 80 cap");
+    assert_eq!(full_both.len(), 36);
+    assert!(serde_json::to_vec(&full_both).unwrap().len() <= 6_400);
+
+    // 4. post_observe=both stays capped at 2048 B / 16 items even if DetailLevel::Full is somehow passed.
+    let mut post_both = make_items(24, "p");
+    let mut post_both_trunc = false;
+    compact_observe_elements_for_budget(&mut post_both, &mut post_both_trunc, DetailLevel::Full, true, true);
+    assert!(post_both_trunc);
+    assert!(post_both.len() <= 16);
+    assert!(serde_json::to_vec(&post_both).unwrap().len() <= 2_048);
+
+    // 5. post_observe=tree stays strictly capped at 1152 B / 8 items.
+    let mut post_tree = make_items(12, "t");
+    let mut post_tree_trunc = false;
+    compact_observe_elements_for_budget(&mut post_tree, &mut post_tree_trunc, DetailLevel::Full, true, false);
+    assert!(post_tree_trunc);
+    assert!(post_tree.len() <= 8);
+    assert!(serde_json::to_vec(&post_tree).unwrap().len() <= 1_152);
+}
+
+#[test]
+fn zoom_validates_authoritative_frame_bounds_diagnoses_scale_and_prevents_stale_coord_revival() {
+    struct ZoomBoundsBackend {
+        zoom_calls: AtomicUsize,
+        obs_calls: AtomicUsize,
+        enter_zoom: Arc<std::sync::Barrier>,
+        release_zoom: Arc<std::sync::Barrier>,
+        block_next_zoom: AtomicBool,
+    }
+
+    impl DesktopBackend for ZoomBoundsBackend {
+        fn ocr_available(&self) -> bool { false }
+        fn capabilities(&self) -> Vec<String> {
+            aerodesk_protocol::PHASE1B_FULL_CAPABILITIES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        }
+        fn observe(&self, _req: &ObserveRequest, control_epoch: u64) -> ObserveResult {
+            let n = self.obs_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            ObserveResult {
+                ok: true,
+                snapshot_id: Some(format!("s_zb_{n}")),
+                control_epoch: Some(control_epoch),
+                window: Some(WindowSummary {
+                    window_id: "w_zb".into(),
+                    hwnd: 1001,
+                    pid: 2001,
+                    app: "chrome.exe".into(),
+                    title: "Mock Browser".into(),
+                    focused: true,
+                    non_activating: false,
+                    bounds: [0, 0, 1920, 1494],
+                }),
+                image: Some(ImagePayload {
+                    image_id: format!("img_zb_{n}"),
+                    mime_type: "image/jpeg".into(),
+                    width: 960,
+                    height: 747,
+                    virtual_origin: [0, 0],
+                    scale: [2.0, 2.0],
+                    data_base64: "AA==".into(),
+                }),
+                ..Default::default()
+            }
+        }
+        fn zoom(&self, req: &ZoomRequest, control_epoch: u64) -> ZoomResult {
+            let n = self.zoom_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.block_next_zoom.swap(false, Ordering::SeqCst) {
+                self.enter_zoom.wait();
+                self.release_zoom.wait();
+            }
+            ZoomResult {
+                ok: true,
+                snapshot_id: Some(req.snapshot_id.clone()),
+                control_epoch: Some(control_epoch),
+                copied_to_clipboard: req.copy_to_clipboard,
+                image: Some(ImagePayload {
+                    image_id: format!("{}:z{n}", req.snapshot_id),
+                    mime_type: "image/png".into(),
+                    width: req.region[2] as u32,
+                    height: req.region[3] as u32,
+                    virtual_origin: [req.region[0] * 2, req.region[1] * 2],
+                    scale: [1.0, 1.0],
+                    data_base64: "AA==".into(),
+                }),
+                ..Default::default()
+            }
+        }
+        fn check_hard_forbidden(&self, _: &OperationTarget) -> Option<String> { None }
+        fn execute_type_text(
+            &self,
+            _: &ElementRef,
+            _: &str,
+            _: Option<&aerodesk_protocol::BeforeCondition>,
+            _: Option<&aerodesk_protocol::ExpectCondition>,
+            _: u64,
+            _: &DisconnectSignal,
+        ) -> TypeTextExecutionOutcome {
+            TypeTextExecutionOutcome::Confirmed {
+                matched_text_len: 0,
+            }
+        }
+        fn emergency_stop_and_release_keys(&self, _: u64) {}
+        fn set_glow_state(&self, _: GlowVisualState) {}
+    }
+
+    let backend = Arc::new(ZoomBoundsBackend {
+        zoom_calls: AtomicUsize::new(0),
+        obs_calls: AtomicUsize::new(0),
+        enter_zoom: Arc::new(std::sync::Barrier::new(2)),
+        release_zoom: Arc::new(std::sync::Barrier::new(2)),
+        block_next_zoom: AtomicBool::new(false),
+    });
+    let ledger_path = test_ledger("zoom_bounds_and_revival");
+    let dispatcher = Arc::new(DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        Arc::new(LocalTestMutexProvider::new()),
+        OperationLedger::load_or_new(&ledger_path),
+        backend.clone(),
+    ));
+    let caller = CallerCard::new("antigravity", "conv-zb", None, true);
+    let other = CallerCard::new("codex", "conv-zb-other", None, true);
+    let disc = DisconnectSignal::new();
+
+    // Idle zoom NEVER leaks frame dimensions
+    let idle_z: ZoomResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(1, "desktop_zoom", json!({"snapshot_id": "s_zb_1", "region": [900, 0, 180, 35]}), Some(caller.clone())),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(idle_z.code, Some(ErrorCode::StaleRef));
+    assert!(!idle_z.message.unwrap_or_default().contains("960"));
+
+    // Prime 960x747 overview (scale 2.0)
+    let obs1: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(2, "desktop_observe", json!({"view": "both"}), Some(caller.clone())),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(obs1.snapshot_id.as_deref(), Some("s_zb_1"));
+
+    // Non-owner busy NEVER leaks frame dimensions
+    let busy_z: ZoomResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(3, "desktop_zoom", json!({"snapshot_id": "s_zb_1", "region": [900, 0, 180, 35]}), Some(other)),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(busy_z.code, Some(ErrorCode::Busy));
+    assert!(!busy_z.message.unwrap_or_default().contains("960"));
+
+    // Out-of-bounds physical-bounds region (850+180=1030 > 960, within 1920) fails fast with 0 backend calls & scale hint
+    let oob_z: ZoomResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    4,
+                    "desktop_zoom",
+                    json!({"snapshot_id": "s_zb_1", "region": [850, 600, 180, 35], "copy_to_clipboard": true}),
+                    Some(caller.clone()),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!oob_z.ok && !oob_z.copied_to_clipboard);
+    assert_eq!(oob_z.code, Some(ErrorCode::InvalidParams));
+    assert_eq!(oob_z.next, Some(NextHint::FixRequest));
+    let oob_msg = oob_z.message.unwrap_or_default();
+    assert!(oob_msg.contains("0..960 x 0..747"), "got: {oob_msg}");
+    assert!(oob_msg.contains("x=0..780"), "got: {oob_msg}");
+    assert!(oob_msg.contains("2.00x"), "got: {oob_msg}");
+    assert_eq!(backend.zoom_calls.load(Ordering::SeqCst), 0);
+
+    // Exact flush right/bottom edge [780, 712, 180, 35] succeeds; 3rd read-only zoom attaches gentle guidance
+    for seq in 1..=3u64 {
+        let z: ZoomResult = serde_json::from_value(
+            dispatcher
+                .handle_request(
+                    make_req(
+                        10 + seq,
+                        "desktop_zoom",
+                        json!({"snapshot_id": "s_zb_1", "region": [780, 712, 180, 35]}),
+                        Some(caller.clone()),
+                    ),
+                    &disc,
+                )
+                .result
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(z.ok);
+        if seq < 3 {
+            assert!(z.message.is_none());
+        } else {
+            assert!(z.message.as_deref().unwrap_or("").contains("同一快照已连续放大多次"));
+        }
+    }
+
+    // Concurrent newer observe during in-flight backend.zoom MUST NOT allow the older crop to register click coords
+    backend.block_next_zoom.store(true, Ordering::SeqCst);
+    let d_bg = dispatcher.clone();
+    let c_bg = caller.clone();
+    let disc_bg = disc.clone();
+    let t = thread::spawn(move || {
+        serde_json::from_value::<ZoomResult>(
+            d_bg.handle_request(
+                make_req(20, "desktop_zoom", json!({"snapshot_id": "s_zb_1", "region": [0, 0, 200, 100]}), Some(c_bg)),
+                &disc_bg,
+            )
+            .result
+            .unwrap(),
+        )
+        .unwrap()
+    });
+    backend.enter_zoom.wait();
+    let obs2: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(21, "desktop_observe", json!({"view": "both"}), Some(caller.clone())),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(obs2.snapshot_id.as_deref(), Some("s_zb_2"));
+    backend.release_zoom.wait();
+
+    let slow_z = t.join().unwrap();
+    assert!(slow_z.ok);
+    let stale_crop_id = slow_z.image.unwrap().image_id;
+    let act_res: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    22,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-stale-crop-after-newer-obs",
+                        "steps": [{"action": "click", "target": {"image_id": stale_crop_id, "x": 10, "y": 10}}]
+                    }),
+                    Some(caller),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!act_res.ok && act_res.code == Some(ErrorCode::StaleRef));
+
     let _ = std::fs::remove_file(&ledger_path);
 }

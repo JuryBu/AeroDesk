@@ -2,7 +2,7 @@ use super::overview::encode_png;
 use super::*;
 
 const MAX_PAST_FRAMES: usize = 3;
-const MAX_PAST_BYTES: usize = 48 * 1024 * 1024;
+const MAX_PIXEL_BYTES: usize = 48 * 1024 * 1024;
 
 pub(super) struct PastFrame {
     id: String,
@@ -12,9 +12,26 @@ pub(super) struct PastFrame {
     pixels: Arc<Vec<u8>>,
 }
 
+pub(super) fn reserve_current(history: &mut VecDeque<PastFrame>, bytes: usize) {
+    trim_distinct(history, MAX_PIXEL_BYTES.saturating_sub(bytes));
+}
+
+fn trim_distinct(history: &mut VecDeque<PastFrame>, mut remaining: usize) {
+    for (index, past) in history.iter().enumerate() {
+        if history.iter().take(index).any(|prior| Arc::ptr_eq(&past.pixels, &prior.pixels)) {
+            continue;
+        }
+        let Some(left) = remaining.checked_sub(past.pixels.capacity()) else {
+            history.truncate(index);
+            break;
+        };
+        remaining = left;
+    }
+}
+
 impl Capture {
     pub(super) fn archive_previous(&mut self) {
-        self.retain_pixels(MAX_PAST_FRAMES, MAX_PAST_BYTES);
+        self.retain_pixels(MAX_PAST_FRAMES, MAX_PIXEL_BYTES);
         self.original = None;
     }
 
@@ -33,24 +50,12 @@ impl Capture {
             }
         }
         self.history.truncate(limit);
-        let mut used = 0usize;
-        for (index, past) in self.history.iter().enumerate() {
-            if !self
-                .history
-                .iter()
-                .take(index)
-                .any(|prior| Arc::ptr_eq(&past.pixels, &prior.pixels))
-            {
-                used += past.pixels.capacity();
-                if used > budget {
-                    self.history.truncate(index);
-                    break;
-                }
-            }
-        }
+        trim_distinct(&mut self.history, budget);
     }
 
     pub(crate) fn remaining(&self) -> Duration {
+        let staging = self.frame.iter().flat_map(|frame| &frame.outputs)
+            .filter_map(|output| output.staging.as_ref().map(Staging::remaining));
         let gpu = self
             .frame
             .as_ref()
@@ -64,11 +69,17 @@ impl Capture {
         gpu.map(|stamp| FRAME_LIFETIME.saturating_sub(stamp.elapsed()))
             .into_iter()
             .chain(crop)
+            .chain(staging)
             .min()
             .unwrap_or(FRAME_LIFETIME)
     }
 
     pub(crate) fn release_expired(&mut self) {
+        if let Some(frame) = &mut self.frame {
+            for output in &mut frame.outputs {
+                Staging::release_expired(&mut output.staging);
+            }
+        }
         self.history
             .retain(|past| past.stamp.elapsed() < CROP_LIFETIME);
         let latest = self
@@ -77,7 +88,7 @@ impl Capture {
             .map(|(_, stamp)| *stamp)
             .or_else(|| self.baseline.as_ref().map(|baseline| baseline.stamp));
         if latest.is_none_or(|stamp| stamp.elapsed() >= FRAME_LIFETIME) {
-            self.retain_pixels(MAX_PAST_FRAMES + 1, MAX_PAST_BYTES);
+            self.retain_pixels(MAX_PAST_FRAMES + 1, MAX_PIXEL_BYTES);
             self.baseline = None;
             self.frame = None;
             self.factory = None;
@@ -298,6 +309,30 @@ mod tests {
     }
 
     #[test]
+    fn worker_rejects_click_after_36_seconds_but_reuses_original_for_crop_and_clipboard() {
+        let area = [1, 1, 2, 1];
+        let original = synthetic();
+        let expected = original.zoom("s42", "expected".into(), area).unwrap();
+        let expected_clipboard = original.clipboard_image("s42", Some(area)).unwrap();
+        let pictures = crate::session::Pictures::with_fixture(7, || {
+            let mut capture = synthetic();
+            capture.original.as_mut().unwrap().1 -= Duration::from_millis(36_260);
+            capture
+        });
+        let refused = pictures.matches_original(7, "s42", &[[-402, 80]]).unwrap_err();
+        assert!(refused.starts_with("stale_ref:"), "{refused}");
+        let crop = pictures.get(7, "s42", area, Some("crop".into()), None).unwrap();
+        assert_eq!(crop.data_base64, expected.data_base64);
+        assert_eq!(crop.virtual_origin, expected.virtual_origin);
+        let clipboard = pictures.clipboard_image(7, "s42", Some(area)).unwrap();
+        assert_eq!(clipboard.png, expected_clipboard.png);
+        assert_eq!(clipboard.dib, expected_clipboard.dib);
+        pictures.forget_window();
+        assert!(pictures.get(7, "s42", area, Some("old".into()), None).is_err());
+        assert!(pictures.clipboard_image(7, "s42", Some(area)).is_err());
+    }
+
+    #[test]
     fn slow_read_keeps_original_pixels_without_extending_click_or_gpu_lifetime() {
         let mut capture = synthetic();
         let area = [1, 1, 2, 1];
@@ -322,6 +357,60 @@ mod tests {
         assert!(capture.history.is_empty() && capture.original.is_none());
         assert!(capture.zoom("s42", "expired".into(), area).is_err());
         assert!(capture.clipboard_image("s42", Some(area)).is_err());
+    }
+
+    #[test]
+    fn desktop_sized_updates_charge_live_and_distinct_pixels_together() {
+        let bounds = Rect::requested([0, 0, 2560, 1549]).unwrap();
+        let stride = 2560 * PIXEL_BYTES;
+        let tile = Tile::new(bounds, bounds, bounds, Rotation::Upright);
+        let mut pixels = Vec::new();
+        clear_canvas(&mut pixels, bounds).unwrap();
+        let mut capture = Capture {
+            frame: Some(Frame {
+                bounds,
+                outputs: Vec::new(),
+                pixels: Arc::new(pixels),
+                encoded: None,
+            }),
+            ..Capture::default()
+        };
+        let mut row = vec![255u8; stride];
+        let mut peak = 0;
+        for step in 0..8 {
+            capture.archive_previous();
+            let frame = capture.frame.as_mut().unwrap();
+            if step >= 4 {
+                row[0] = step;
+            }
+            let changed = tile.update_pixels(
+                &mut frame.pixels, &mut capture.history, stride, step != 0, |_| &row,
+            );
+            assert_eq!(changed, step == 0 || step >= 4);
+            capture.original = Some((format!("s{step}"), Instant::now()));
+            let mut distinct = vec![&frame.pixels];
+            for past in &capture.history {
+                if !distinct.iter().any(|prior| Arc::ptr_eq(prior, &past.pixels)) {
+                    distinct.push(&past.pixels);
+                }
+            }
+            let used: usize = distinct.iter().map(|buffer| buffer.capacity()).sum();
+            peak = peak.max(used);
+            assert!(used <= MAX_PIXEL_BYTES);
+            if step == 3 {
+                assert_eq!(capture.history.len(), 3);
+                assert_eq!(distinct.len(), 1);
+            }
+        }
+        assert_eq!(capture.history.len(), 2);
+        assert!(capture.for_crop("s4").is_err());
+        for step in 5..=7 {
+            assert_eq!(capture.for_crop(&format!("s{step}")).unwrap().2[0], step);
+        }
+        assert!(capture.clipboard_image("s6", Some([0, 0, 4, 4])).is_err());
+        eprintln!("distinct_raw_bytes={peak}");
+        reserve_current(&mut capture.history, MAX_PIXEL_BYTES + 1);
+        assert!(capture.history.is_empty());
     }
 
     #[test]

@@ -171,6 +171,13 @@ pub struct InputGuard {
 }
 
 impl InputGuard {
+    pub(crate) fn while_quiet(&self, commit: impl FnOnce() -> bool) -> bool {
+        let Ok(_writer) = self.monitor.writer.try_lock() else {
+            return false;
+        };
+        self.monitor.ready.load(Ordering::Acquire) && !self.monitor.stopped() && commit()
+    }
+
     pub fn start(
         cancel: Arc<AtomicBool>,
         takeover: Takeover,
@@ -330,9 +337,10 @@ pub fn type_text(
         },
         target_is_current,
         |batch| {
-            guarded_send(batch, &connected, |events| unsafe {
+            let accepted = guarded_send(batch, &connected, |events| unsafe {
                 SendInput(events, size_of::<INPUT>() as i32) as usize
-            })
+            });
+            check_release(batch.len() == 1, accepted, || monitor.stop())
         },
     )
 }
@@ -375,6 +383,13 @@ fn active_monitor(cancel: &AtomicBool) -> Result<Arc<Monitor>, String> {
         .upgrade()
         .filter(|monitor| eq(monitor.cancel.as_ref(), cancel))
         .ok_or_else(|| "没有本次操控的键鼠接管监视".into())
+}
+
+fn check_release(is_release: bool, accepted: usize, stop: impl FnOnce()) -> usize {
+    if is_release && accepted != 1 {
+        stop();
+    }
+    accepted
 }
 
 fn guarded_send(
@@ -1154,6 +1169,19 @@ mod tests {
             ),
             1
         );
+    }
+
+    #[test]
+    fn failed_release_stops_the_guard_before_a_soft_rebind_can_begin() {
+        let stopped = std::cell::Cell::new(false);
+        assert_eq!(check_release(false, 0, || panic!()), 0);
+        assert_eq!(check_release(true, 1, || panic!()), 1);
+        let result = write_segments("春天", 7, || Ok(()), || true, |batch| {
+            let cleanup = batch.len() == 1;
+            check_release(cleanup, usize::from(!cleanup), || stopped.set(true))
+        });
+        assert!(result.unwrap_err().contains("抬起未入队"));
+        assert!(stopped.get());
     }
 
     #[test]

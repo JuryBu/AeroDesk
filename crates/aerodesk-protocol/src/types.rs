@@ -120,6 +120,8 @@ pub enum ObserveView {
     Auto,
     Image,
     Tree,
+    /// Captures both a bounded overview image and a brief interactive UIA tree under one shared snapshot_id.
+    Both,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -275,6 +277,13 @@ pub struct ShellTrayItem {
     /// Verified hidden main window id when the app retains a hidden top-level window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_window_id: Option<String>,
+    /// True only when uniquely bound to a verified live non-Explorer target wakeable via `focus(window_id=item_id)`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wakeable: bool,
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 /// Request for `desktop_windows` to enumerate candidate top-level windows without guessing duplicates.
@@ -298,6 +307,15 @@ pub struct WindowsResult {
     /// Matching system tray / overflow tray / taskbar entries (omitted when empty to save context).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tray_items: Vec<ShellTrayItem>,
+    /// Total matched tray items before display compaction (omitted when 0).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub tray_total: u32,
+    /// Number of matched tray items omitted by display compaction (omitted when 0).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub tray_omitted: u32,
+    /// Number of matched windows omitted by display cap (omitted when 0).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub windows_omitted: u32,
     /// Proactively recalled verified experience hints matching returned windows (omitted when empty).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skill_hints: Vec<SkillHint>,
@@ -374,9 +392,13 @@ pub struct LaunchAppRequest {
     pub timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<AuthorizationScope>,
+    /// Optional lightweight first-frame observation attached after verified window launch/reuse
+    /// (excluded from idempotent request fingerprint).
+    #[serde(default)]
+    pub post_observe: PostObserveMode,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LaunchAppResult {
     pub ok: bool,
     pub phase: ActionPhase,
@@ -397,6 +419,9 @@ pub struct LaunchAppResult {
     pub next: Option<NextHint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<PublicOwnerSummary>,
+    /// Optional lightweight post-launch observation of the verified target window (stripped from ledger).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_observe: Option<PostObserveSnapshot>,
 }
 
 impl LaunchAppRequest {
@@ -425,6 +450,10 @@ pub struct WindowSummary {
     pub app: String,
     pub title: String,
     pub focused: bool,
+    /// True for topmost non-activating floating tool windows (cannot be focused to foreground;
+    /// observe or click directly using its explicit `window_id`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub non_activating: bool,
     /// Bounding rect in virtual-desktop physical pixels `[left, top, width, height]`.
     pub bounds: [i32; 4],
 }
@@ -452,6 +481,9 @@ pub struct UiElementSummary {
     pub expanded: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aria_role: Option<String>,
+    /// True when UIA InvokePattern is verified available on this control (omitted when unknown/false).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invokable: Option<bool>,
     pub bounds: [i32; 4],
 }
 
@@ -724,7 +756,8 @@ impl ActStep {
     }
 }
 
-/// Optional lightweight observation attached directly to an `ActBatchResult` to cut follow-up round-trips.
+/// Optional lightweight observation attached directly to an `ActBatchResult` or `LaunchAppResult`
+/// to cut follow-up round-trips.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PostObserveMode {
@@ -733,6 +766,7 @@ pub enum PostObserveMode {
     Auto,
     Tree,
     Image,
+    Both,
 }
 
 /// Compact live snapshot attached to `ActBatchResult` when `post_observe` is requested.
@@ -860,6 +894,12 @@ pub struct StatusResult {
     /// Unresolved operation IDs belonging solely to the querying caller.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_operations: Vec<OperationRecordSummary>,
+    /// Whether the querying owner may immediately call `desktop_control(action="resume")` in-place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_resume: Option<bool>,
+    /// Structured pause reason when session is paused (e.g. `"unknown_in_flight"`, `"owner_pause"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<ErrorCode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1082,6 +1122,7 @@ mod tests {
             checked: None,
             expanded: None,
             aria_role: None,
+            invokable: None,
             bounds: [10, 20, 300, 80],
         };
         let unread_elem = UiElementSummary {
@@ -1094,6 +1135,7 @@ mod tests {
         let v_unread = serde_json::to_value(&unread_elem).unwrap();
         assert_eq!(v_empty["value_preview"], "");
         assert!(v_unread.get("value_preview").is_none());
+        assert!(v_empty.get("invokable").is_none());
         assert_eq!(v_unread["editable"], false);
         assert_eq!(v_unread["focused"], false);
 
@@ -1101,6 +1143,9 @@ mod tests {
             ok: true,
             windows: Vec::new(),
             tray_items: Vec::new(),
+            tray_total: 0,
+            tray_omitted: 0,
+            windows_omitted: 0,
             skill_hints: Vec::new(),
             control_epoch: Some(1),
             code: None,
@@ -1110,6 +1155,9 @@ mod tests {
         };
         let v_no_tray = serde_json::to_value(&no_tray).unwrap();
         assert!(v_no_tray.get("tray_items").is_none());
+        assert!(v_no_tray.get("tray_total").is_none());
+        assert!(v_no_tray.get("tray_omitted").is_none());
+        assert!(v_no_tray.get("windows_omitted").is_none());
 
         let with_tray = WindowsResult {
             tray_items: vec![ShellTrayItem {
@@ -1120,11 +1168,15 @@ mod tests {
                 chevron_bounds: None,
                 app: Some("QQ.exe".into()),
                 hidden_window_id: None,
+                wakeable: true,
             }],
+            tray_total: 1,
             ..no_tray
         };
         let v_tray = serde_json::to_value(&with_tray).unwrap();
         assert_eq!(v_tray["tray_items"][0]["area"], "tray");
+        assert_eq!(v_tray["tray_items"][0]["wakeable"], true);
+        assert_eq!(v_tray["tray_total"], 1);
         assert!(v_tray["tray_items"][0].get("chevron_bounds").is_none());
     }
 

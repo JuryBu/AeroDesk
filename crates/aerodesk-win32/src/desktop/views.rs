@@ -33,6 +33,9 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
             skill_hints: Vec::new(),
             windows: Vec::new(),
             tray_items: Vec::new(),
+            tray_total: 0,
+            tray_omitted: 0,
+            windows_omitted: 0,
             control_epoch: Some(epoch),
             code: Some(code),
             message: Some(reason),
@@ -160,6 +163,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
     ) -> LaunchAppResult {
         let failed = |code, reason: &str| LaunchAppResult {
             ok: false,
+            post_observe: None,
             skill_hints: Vec::new(),
             phase: ActionPhase::Failed,
             effect: ActionEffect::None,

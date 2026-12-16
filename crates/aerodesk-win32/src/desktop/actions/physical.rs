@@ -8,8 +8,8 @@ fn center([left, top, width, height]: [i32; 4]) -> Option<[i32; 2]> {
     Some([left.checked_add(width / 2)?, top.checked_add(height / 2)?])
 }
 
-fn resolve(known: &Snapshot, target: &ResolvedTarget) -> Result<[i32; 2], ResultStep> {
-    let point = match target {
+fn requested_point(known: &Snapshot, target: &ResolvedTarget) -> Option<[i32; 2]> {
+    match target {
         ResolvedTarget::Element(reference) => known
             .elements
             .iter()
@@ -22,10 +22,26 @@ fn resolve(known: &Snapshot, target: &ResolvedTarget) -> Result<[i32; 2], Result
             center(known.target.window.bounds)
         }
         _ => None,
-    };
-    point
-        .filter(|point| known.target.hit(*point))
-        .ok_or_else(stale)
+    }
+}
+
+fn resolve(known: &Snapshot, target: &ResolvedTarget) -> Result<[i32; 2], ResultStep> {
+    let point = requested_point(known, target).ok_or_else(stale)?;
+    if !known.target.hit(point) {
+        return Err(explain_blocked(stale(), || known.target.obstruction_at(point)));
+    }
+    Ok(point)
+}
+
+fn explain_blocked(result: ResultStep, find: impl FnOnce() -> Option<String>) -> ResultStep {
+    let mut result = result;
+    if let ResultStep::StaleRef { reason } | ResultStep::FailedNoEffect { reason } = &mut result {
+        if let Some(detail) = find() {
+            reason.push_str("。");
+            reason.push_str(&detail);
+        }
+    }
+    result
 }
 
 fn element_check(require_focus: bool, before_press: bool) -> &'static str {
@@ -213,8 +229,9 @@ pub(super) fn perform(
                     };
                 }
             }
-            let Ok(at) = resolve(known, target) else {
-                return stale();
+            let at = match resolve(known, target) {
+                Ok(at) => at,
+                Err(reason) => return reason,
             };
             Gesture::Click {
                 at,
@@ -261,8 +278,9 @@ pub(super) fn perform(
             delta_y,
             ..
         } => {
-            let Ok(at) = target.as_ref().map(|item| resolve(known, item)).transpose() else {
-                return stale();
+            let at = match target.as_ref().map(|item| resolve(known, item)).transpose() {
+                Ok(at) => at,
+                Err(reason) => return reason,
             };
             Gesture::Scroll {
                 at,
@@ -280,8 +298,11 @@ pub(super) fn perform(
             if let Err(failure) = validate(reader, known, Some(to), None, false, &active) {
                 return failure;
             }
-            let (Ok(from), Ok(to)) = (resolve(known, from), resolve(known, to)) else {
-                return stale();
+            let (from, to) = match resolve(known, from)
+                .and_then(|start| resolve(known, to).map(|end| (start, end)))
+            {
+                Ok(pair) => pair,
+                Err(reason) => return reason,
             };
             Gesture::Drag {
                 from,
@@ -327,6 +348,16 @@ pub(super) fn perform(
         points.push([point.x, point.y]);
     }
     let stamp = known.image_at;
+    let obstruction = std::cell::OnceCell::new();
+    let hit = |point| {
+        let matched = known.target.hit(point);
+        if !matched && active() && obstruction.get().is_none() {
+            if let Some(hint) = known.target.obstruction_at(point) {
+                let _ = obstruction.set(hint);
+            }
+        }
+        matched
+    };
     let check_picture = |compare| -> Result<(), String> {
         if points.is_empty() {
             return Ok(());
@@ -334,10 +365,18 @@ pub(super) fn perform(
         if !stamp.is_some_and(|start| start.elapsed() < crate::capture::FRAME_LIFETIME) {
             return Err("stale_ref:原始画面已过期".into());
         }
-        if compare && !pictures.matches_original(known.epoch, &known.id, &points)? {
-            return Err("stale_ref:原图中要操作的位置已经改变".into());
+        if compare {
+            let matches = pictures.matches_original(known.epoch, &known.id, &points);
+            if matches.as_ref() != Ok(&true) {
+                for &point in &points {
+                    if !hit(point) {
+                        break;
+                    }
+                }
+                return Err(matches.err().unwrap_or_else(|| "stale_ref:原图中要操作的位置已经改变".into()));
+            }
         }
-        if points.iter().any(|&point| !known.target.hit(point)) {
+        if points.iter().any(|&point| !hit(point)) {
             return Err("stale_ref:原图点位不再命中目标窗口".into());
         }
         Ok(())
@@ -353,6 +392,12 @@ pub(super) fn perform(
         }
         if let Some(ResolvedTarget::Element(reference)) = primary.as_ref() {
             let verification = element_check(keyboard, true);
+            if !keyboard {
+                let point = primary.as_ref().and_then(|item| requested_point(known, item));
+                if !point.is_some_and(hit) {
+                    return Err("stale_ref:按下前控件中心未命中原窗".into());
+                }
+            }
             reader.control(
                 reference,
                 (verification, None),
@@ -403,11 +448,11 @@ pub(super) fn perform(
         action,
         &active,
         || known.target.current(keyboard),
-        |point| known.target.hit(point),
+        hit,
         before_move,
         before_press,
     ) {
-        return reject(reason);
+        return explain_blocked(reject(reason), || obstruction.into_inner().filter(|_| active()));
     }
     verify_result(reader, known, primary.as_ref(), expect, step, active)
 }
@@ -415,6 +460,29 @@ pub(super) fn perform(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn obstruction_is_diagnostic_only_and_never_relabels_a_submitted_action() {
+        let hidden = || Some("窗口遮挡".to_string());
+        assert!(matches!(
+            explain_blocked(stale(), hidden),
+            ResultStep::StaleRef { reason } if reason.ends_with("。窗口遮挡") && reason.contains("原目标")
+        ));
+        assert!(matches!(
+            explain_blocked(stale(), || None),
+            ResultStep::StaleRef { reason } if !reason.contains("窗口遮挡")
+        ));
+        for outcome in [
+            uncertain(),
+            submitted("mouse_click"),
+            handed_off_before_input(),
+            ResultStep::HardForbidden { reason: "受保护".into() },
+        ] {
+            let original = std::mem::discriminant(&outcome);
+            let kept = explain_blocked(outcome, || panic!("不应探测新窗口"));
+            assert_eq!(std::mem::discriminant(&kept), original);
+        }
+    }
 
     #[test]
     fn keyboard_checks_focus_both_times_while_pointer_requires_a_fresh_hit() {

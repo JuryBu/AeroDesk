@@ -139,6 +139,7 @@ fn offline_daemon_reports_honestly_and_client_never_polls_disconnect_signal() {
     let _ = std::fs::remove_dir_all(&paths.root);
 }
 
+
 #[test]
 fn in_flight_write_error_even_if_offline_variant_forces_unknown_and_strips_injected_scope() {
     let factory = Arc::new(MockFactory::new());
@@ -225,6 +226,7 @@ fn in_flight_write_error_even_if_offline_variant_forces_unknown_and_strips_injec
     let _ = std::fs::remove_dir_all(&paths.root);
 }
 
+
 #[test]
 fn observe_image_emits_dedicated_mcp_image_block_and_omits_empty_base64_key() {
     let factory = Arc::new(MockFactory::new());
@@ -253,9 +255,12 @@ fn observe_image_emits_dedicated_mcp_image_block_and_omits_empty_base64_key() {
         )
         .unwrap();
     let content = reply["result"]["content"].as_array().unwrap();
-    assert_eq!(content.len(), 2);
+    assert_eq!(content.len(), 3);
     assert_eq!(content[1]["type"], "image");
     assert_eq!(content[1]["data"], "AAAA");
+    let text_json: Value = serde_json::from_str(content[2]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(text_json["image"]["image_id"], "img1");
+    assert!(text_json["image"].get("data_base64").is_none());
     // Empty `data_base64` key is completely omitted via skip_serializing_if
     assert!(reply["result"]["structuredContent"]["image"]
         .get("data_base64")
@@ -263,6 +268,7 @@ fn observe_image_emits_dedicated_mcp_image_block_and_omits_empty_base64_key() {
 
     let _ = std::fs::remove_dir_all(&paths.root);
 }
+
 
 #[test]
 fn rejects_null_id_and_marks_unknown_tool_is_error_true() {
@@ -297,6 +303,7 @@ fn rejects_null_id_and_marks_unknown_tool_is_error_true() {
 
     let _ = std::fs::remove_dir_all(&paths.root);
 }
+
 
 #[test]
 fn same_bridge_control_bypasses_blocked_act_batch() {
@@ -509,6 +516,7 @@ fn same_bridge_control_bypasses_blocked_act_batch() {
     let _ = std::fs::remove_dir_all(&paths.root);
 }
 
+
 #[test]
 fn stdin_eof_drops_queued_writes_without_sending_user_stop() {
     use std::io::Cursor;
@@ -613,6 +621,7 @@ fn stdin_eof_drops_queued_writes_without_sending_user_stop() {
 
     let _ = std::fs::remove_dir_all(&paths.root);
 }
+
 
 #[test]
 fn stdin_eof_during_hello_handshake_blocks_business_forward_with_zero_writes() {
@@ -777,6 +786,7 @@ fn stdin_eof_during_hello_handshake_blocks_business_forward_with_zero_writes() {
     let _ = std::fs::remove_dir_all(&paths.root);
 }
 
+
 #[test]
 fn stdin_eof_preserves_user_takeover_without_sending_stop_and_aborts_in_flight_observe() {
     // Verify that an in-flight `desktop_observe` is also aborted via DisconnectSignal on stdin EOF,
@@ -897,6 +907,7 @@ fn stdin_eof_preserves_user_takeover_without_sending_stop_and_aborts_in_flight_o
     let _ = std::fs::remove_dir_all(&paths.root);
 }
 
+
 #[test]
 fn phase1b_mcp_bridge_exposes_seven_tools_strips_zoom_base64_and_enforces_scope_on_launch() {
     use aerodesk_protocol::{
@@ -937,9 +948,13 @@ fn phase1b_mcp_bridge_exposes_seven_tools_strips_zoom_base64_and_enforces_scope_
                             app: "notepad.exe".into(),
                             title: "草稿".into(),
                             focused: true,
+                            non_activating: false,
                             bounds: [0, 0, 800, 600],
                         }],
                         tray_items: Vec::new(),
+                        tray_total: 0,
+                        tray_omitted: 0,
+                        windows_omitted: 0,
                         skill_hints: Vec::new(),
                         control_epoch: Some(1),
                         code: None,
@@ -989,6 +1004,7 @@ fn phase1b_mcp_bridge_exposes_seven_tools_strips_zoom_base64_and_enforces_scope_
                             message: Some("read-only scope denies launch".into()),
                             next: Some(NextHint::FixRequest),
                             owner: None,
+                            post_observe: None,
                         })
                         .unwrap(),
                     )
@@ -1098,9 +1114,12 @@ fn phase1b_mcp_bridge_exposes_seven_tools_strips_zoom_base64_and_enforces_scope_
         )
         .unwrap();
     let content = zoom_resp["result"]["content"].as_array().unwrap();
-    assert_eq!(content.len(), 2);
+    assert_eq!(content.len(), 3);
     assert_eq!(content[1]["type"], "image");
     assert_eq!(content[1]["data"], "iVBORw0KGgo=");
+    let zoom_json: Value = serde_json::from_str(content[2]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(zoom_json["image"]["image_id"], "crop3");
+    assert!(zoom_json["image"].get("data_base64").is_none());
     assert!(zoom_resp["result"]["structuredContent"]["image"]
         .get("data_base64")
         .is_none());
@@ -1154,13 +1173,14 @@ fn phase1b_mcp_bridge_exposes_seven_tools_strips_zoom_base64_and_enforces_scope_
     let _ = std::fs::remove_dir_all(&paths.root);
 }
 
+
 #[test]
 fn mcp_replies_stay_compact_and_preserve_semantic_false_and_empty_draft() {
     let factory = Arc::new(MockFactory::new());
     factory.push_hello(2);
     // Response with an empty draft ("") on focused Group AND an unread control (no value_preview) + semantic false flags
     factory.business_responses.lock().unwrap().push(Ok(
-        r#"{"id":1,"result":{"ok":true,"snapshot_id":"s12","control_epoch":3,"window":{"window_id":"w_chat","hwnd":1377582,"pid":12892,"app":"MockChat.exe","title":"模拟聊天","focused":true,"bounds":[716,125,931,644]},"elements":[{"ref":"@s12:e1","role":"Group","name":"测试培训群","value_preview":"","editable":true,"focused":true,"bounds":[1000,600,500,90]},{"ref":"@s12:e2","role":"Button","name":"发送","editable":false,"focused":false,"bounds":[1420,710,72,32]}],"truncated":false}}"#
+        r#"{"id":1,"result":{"ok":true,"snapshot_id":"s12","control_epoch":3,"window":{"window_id":"w_chat","hwnd":1001,"pid":2001,"app":"MockChat.exe","title":"模拟聊天","focused":true,"bounds":[716,125,931,644]},"elements":[{"ref":"@s12:e1","role":"Group","name":"测试培训群","value_preview":"","editable":true,"focused":true,"bounds":[1000,600,500,90]},{"ref":"@s12:e2","role":"Button","name":"发送","editable":false,"focused":false,"bounds":[1420,710,72,32]}],"truncated":false}}"#
             .into(),
     ));
     // Windows response with tray item included
@@ -1186,11 +1206,33 @@ fn mcp_replies_stay_compact_and_preserve_semantic_false_and_empty_draft() {
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"desktop_observe","arguments":{"view":"tree"}}}"#,
         )
         .unwrap();
-    let obs_json = serde_json::to_string(&obs).unwrap();
+    let obs_content = obs["result"]["content"].as_array().unwrap();
+    // Tree-only observe emits 2 text blocks: summary + pure JSON mirror (no empty image block)
+    assert_eq!(obs_content.len(), 2);
+    assert_eq!(obs_content[0]["type"], "text");
+    assert_eq!(obs_content[1]["type"], "text");
+    let obs_mirror_parsed: Value =
+        serde_json::from_str(obs_content[1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(obs_mirror_parsed, obs["result"]["structuredContent"]);
+    let mut obs_single = obs.clone();
+    obs_single["result"]["content"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    let obs_single_bytes = serde_json::to_string(&obs_single).unwrap().len();
     assert!(
-        obs_json.len() < 1_024,
-        "compact tree observe reply should stay well under 1 KiB, got {} B",
-        obs_json.len()
+        obs_single_bytes < 1_024,
+        "original single-copy tree observe packet must stay < 1 KiB, got {obs_single_bytes} B"
+    );
+    let obs_content_bytes = serde_json::to_string(obs_content).unwrap().len();
+    assert!(
+        obs_content_bytes < 800,
+        "tree observe content blocks must stay compact (< 800 B), got {obs_content_bytes} B"
+    );
+    let obs_wire_bytes = serde_json::to_string(&obs).unwrap().len();
+    assert!(
+        obs_wire_bytes <= obs_single_bytes + obs_content_bytes,
+        "total wire bytes ({obs_wire_bytes} B) exceeded single-packet + mirror bound"
     );
     let elems = obs["result"]["structuredContent"]["elements"]
         .as_array()
@@ -1202,26 +1244,47 @@ fn mcp_replies_stay_compact_and_preserve_semantic_false_and_empty_draft() {
     assert_eq!(elems[1]["editable"], false);
     assert_eq!(elems[1]["focused"], false);
     assert_eq!(obs["result"]["structuredContent"]["truncated"], false);
-    // Tree-only observe emits only 1 text content block (no empty image block)
-    assert_eq!(obs["result"]["content"].as_array().unwrap().len(), 1);
 
     let win = server
         .handle_jsonrpc_line(
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_windows","arguments":{"query":"QQ"}}}"#,
         )
         .unwrap();
-    assert!(win["result"]["content"][0]["text"]
+    let win_content = win["result"]["content"].as_array().unwrap();
+    assert_eq!(win_content.len(), 2);
+    assert!(win_content[0]["text"]
         .as_str()
         .unwrap()
         .contains("1 个托盘/任务栏项"));
+    let win_mirror_parsed: Value =
+        serde_json::from_str(win_content[1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(win_mirror_parsed, win["result"]["structuredContent"]);
     assert_eq!(
         win["result"]["structuredContent"]["tray_items"][0]["item_id"],
         "tray:user:0:qq"
     );
-    assert!(serde_json::to_string(&win).unwrap().len() < 512);
+    let mut win_single = win.clone();
+    win_single["result"]["content"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    let win_single_bytes = serde_json::to_string(&win_single).unwrap().len();
+    assert!(
+        win_single_bytes < 512,
+        "original single-copy tray windows packet must stay < 512 B, got {win_single_bytes} B"
+    );
+    let win_content_bytes = serde_json::to_string(win_content).unwrap().len();
+    assert!(
+        win_content_bytes < 420,
+        "tray windows content blocks must stay compact (< 420 B), got {win_content_bytes} B"
+    );
+    assert!(
+        serde_json::to_string(&win).unwrap().len() <= win_single_bytes + win_content_bytes
+    );
 
     let _ = std::fs::remove_dir_all(&paths.root);
 }
+
 
 #[test]
 fn phase3_desktop_skill_exposed_when_advertised_and_roundtrips_list_get_save_mark_rollback() {
@@ -1520,6 +1583,7 @@ fn phase3_desktop_skill_exposed_when_advertised_and_roundtrips_list_get_save_mar
     let _ = std::fs::remove_dir_all(&paths.root);
 }
 
+
 #[test]
 fn mcp_control_rejects_remote_hold_and_remote_release_without_touching_daemon() {
     use std::io::Cursor;
@@ -1612,6 +1676,7 @@ fn mcp_control_rejects_remote_hold_and_remote_release_without_touching_daemon() 
     let _ = std::fs::remove_dir_all(&paths.root);
 }
 
+
 #[test]
 fn observe_zoom_windows_launch_summaries_surface_skill_hints_page_url_and_clipboard() {
     use aerodesk_protocol::{
@@ -1656,6 +1721,7 @@ fn observe_zoom_windows_launch_summaries_surface_skill_hints_page_url_and_clipbo
                                 app: "chrome.exe".into(),
                                 title: "ChatGPT".into(),
                                 focused: true,
+                                non_activating: false,
                                 bounds: [0, 0, 1280, 800],
                             }),
                             page_url: Some("https://chatgpt.com/".into()),
@@ -1671,6 +1737,7 @@ fn observe_zoom_windows_launch_summaries_surface_skill_hints_page_url_and_clipbo
                                 checked: Some("on".into()),
                                 expanded: Some(true),
                                 aria_role: Some("menuitem".into()),
+                                invokable: None,
                                 bounds: [10, 20, 80, 28],
                             }],
                             image: Some(ImagePayload {
@@ -1738,9 +1805,13 @@ fn observe_zoom_windows_launch_summaries_surface_skill_hints_page_url_and_clipbo
                             app: "QQ.exe".into(),
                             title: "QQ".into(),
                             focused: false,
+                            non_activating: false,
                             bounds: [0, 0, 900, 650],
                         }],
                         tray_items: Vec::new(),
+                        tray_total: 0,
+                        tray_omitted: 0,
+                        windows_omitted: 0,
                         skill_hints: vec![SkillHint {
                             skill_id: "qq.tray_wake".into(),
                             version: 1,
@@ -1769,6 +1840,7 @@ fn observe_zoom_windows_launch_summaries_surface_skill_hints_page_url_and_clipbo
                             app: "chrome.exe".into(),
                             title: "Chrome".into(),
                             focused: true,
+                            non_activating: false,
                             bounds: [0, 0, 1200, 800],
                         }),
                         reused: true,
@@ -1784,6 +1856,7 @@ fn observe_zoom_windows_launch_summaries_surface_skill_hints_page_url_and_clipbo
                         message: None,
                         next: None,
                         owner: None,
+                        post_observe: None,
                     })
                     .unwrap(),
                 ),
@@ -1886,6 +1959,7 @@ fn observe_zoom_windows_launch_summaries_surface_skill_hints_page_url_and_clipbo
 
     let _ = std::fs::remove_dir_all(&paths.root);
 }
+
 
 #[test]
 fn enforced_scope_overrides_observe_zoom_skill_and_blocks_clipboard_when_readonly() {
@@ -2200,6 +2274,7 @@ fn act_batch_post_observe_strips_base64_into_image_block_and_formats_value_misma
                                     app: "chrome.exe".into(),
                                     title: "新标签页 - Google Chrome".into(),
                                     focused: true,
+                                    non_activating: false,
                                     bounds: [0, 0, 1280, 800],
                                 }),
                                 page_url: Some("https://example.org/".into()),
@@ -2233,6 +2308,7 @@ fn act_batch_post_observe_strips_base64_into_image_block_and_formats_value_misma
                                     app: "chrome.exe".into(),
                                     title: "Example".into(),
                                     focused: true,
+                                    non_activating: false,
                                     bounds: [0, 0, 1280, 800],
                                 }),
                                 page_url: None,
@@ -2305,10 +2381,13 @@ fn act_batch_post_observe_strips_base64_into_image_block_and_formats_value_misma
         .unwrap();
     assert_eq!(img_reply["result"]["isError"], false);
     let content = img_reply["result"]["content"].as_array().unwrap();
-    assert_eq!(content.len(), 2);
+    assert_eq!(content.len(), 3);
     assert_eq!(content[1]["type"], "image");
     assert_eq!(content[1]["data"], "POST_IMG_B64");
     assert_eq!(content[1]["mimeType"], "image/jpeg");
+    let post_json: Value = serde_json::from_str(content[2]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(post_json["post_observe"]["image"]["image_id"], "img_post_1");
+    assert!(post_json["post_observe"]["image"].get("data_base64").is_none());
     assert!(
         img_reply["result"]["structuredContent"]["post_observe"]["image"]
             .get("data_base64")
@@ -2342,6 +2421,7 @@ fn act_batch_post_observe_strips_base64_into_image_block_and_formats_value_misma
     );
     let _ = std::fs::remove_dir_all(&paths.root);
 }
+
 
 #[test]
 fn mcp_act_batch_invalid_target_includes_focus_tray_guidance_without_connecting_daemon() {
@@ -2395,6 +2475,7 @@ fn mcp_act_batch_invalid_target_includes_focus_tray_guidance_without_connecting_
     let _ = std::fs::remove_dir_all(&paths.root);
 }
 
+
 #[test]
 fn mcp_windows_summary_guides_unbound_tray_items_to_launch_app_only_when_present() {
     let factory = Arc::new(MockFactory::new());
@@ -2441,5 +2522,416 @@ fn mcp_windows_summary_guides_unbound_tray_items_to_launch_app_only_when_present
         !bound_text.contains("desktop_launch_app"),
         "bound-only tray summary must stay concise without extra note, got: {bound_text}"
     );
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+
+#[test]
+fn mcp_launch_app_and_submitted_act_batch_extract_post_observe_both_image_and_guide_inline() {
+    let factory = Arc::new(MockFactory::new());
+    // First business request allocates id=1, then ensure_business_connection sends hello as id=2,
+    // and the second business request allocates id=3.
+    factory.push_hello(2);
+    factory.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":1,"result":{"ok":true,"phase":"succeeded","effect":"confirmed","window":{"window_id":"w_app","hwnd":10,"pid":100,"app":"demo.exe","title":"Demo","focused":true,"bounds":[0,0,1000,700]},"reused":false,"control_epoch":3,"post_observe":{"snapshot_id":"s_lp1","elements":[{"ref":"@s_lp1:e1","role":"Button","name":"开始","bounds":[10,10,80,32]}],"image":{"image_id":"img_lp1","mime_type":"image/png","width":960,"height":540,"virtual_origin":[0,0],"scale":[1.0,1.0],"data_base64":"iVBORw0KGgo="}}}}"#
+            .into(),
+    ));
+    factory.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":3,"result":{"ok":false,"operation_id":"op-sub-both","phase":"submitted","effect":"unverified","completed":0,"stopped_at":1,"post_observe":{"snapshot_id":"s_sub1","elements":[{"ref":"@s_sub1:e2","role":"Edit","name":"草稿","editable":true,"focused":true,"bounds":[20,40,300,60]}],"image":{"image_id":"img_sub1","mime_type":"image/jpeg","width":960,"height":540,"virtual_origin":[0,0],"scale":[1.0,1.0],"data_base64":"/9j/4AAQ"}}}}"#
+            .into(),
+    ));
+
+    let paths = temp_paths("v3_post_both_mcp");
+    let mut server = McpStdioServer::new(
+        McpBridgeConfig {
+            caller: CallerCard::new("antigravity", "conv-v3-post", None, true),
+            data_paths: paths.clone(),
+            enforced_scope: None,
+            connect_timeout: Duration::from_secs(1),
+            rpc_timeout: Duration::from_secs(1),
+        },
+        factory,
+    );
+
+    let launch_reply = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"desktop_launch_app","arguments":{"operation_id":"op-lp-mcp","app":"demo.exe","post_observe":"both"}}}"#,
+        )
+        .unwrap();
+    assert_eq!(
+        launch_reply["result"]["isError"], false,
+        "unexpected launch_reply: {launch_reply}"
+    );
+    assert_eq!(launch_reply["result"]["content"][1]["type"], "image");
+    assert_eq!(
+        launch_reply["result"]["content"][1]["data"],
+        "iVBORw0KGgo="
+    );
+    assert!(
+        launch_reply["result"]["structuredContent"]["post_observe"]["image"]
+            .get("data_base64")
+            .is_none(),
+        "launch_app structuredContent must NOT duplicate base64 image bytes"
+    );
+    let launch_text = launch_reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        launch_text.contains("s_lp1") && launch_text.contains("控件 1 项"),
+        "expected launch post_observe summary, got: {launch_text}"
+    );
+
+    let sub_reply = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_act_batch","arguments":{"operation_id":"op-sub-both","post_observe":"both","steps":[{"action":"hotkey","keys":["Ctrl","V"]}]}}}"#,
+        )
+        .unwrap();
+    assert_eq!(
+        sub_reply["result"]["isError"], false,
+        "unexpected sub_reply: {sub_reply}"
+    );
+    assert_eq!(sub_reply["result"]["content"][1]["type"], "image");
+    assert_eq!(sub_reply["result"]["content"][1]["data"], "/9j/4AAQ");
+    let sub_text = sub_reply["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        sub_text.contains("直接查看随附截图与新 `@ref` 核实")
+            && !sub_text.contains("请先用 desktop_observe"),
+        "submitted with both post_observe should direct model to inspect attached image+refs, got: {sub_text}"
+    );
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+
+#[test]
+fn mcp_text_only_host_reads_all_ids_refs_bounds_and_errors_without_base64_reentry() {
+    let factory = Arc::new(MockFactory::new());
+    factory.push_hello(2);
+    // 1. desktop_windows with window_id and tray item_id
+    factory.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":1,"result":{"ok":true,"windows":[{"window_id":"w_win1","hwnd":1,"pid":10,"app":"demo.exe","title":"Demo","focused":true,"bounds":[0,0,800,600]}],"tray_items":[{"item_id":"tray:user:0:app","area":"tray","name":"App","bounds":[10,10,20,20],"app":"app.exe"}],"control_epoch":2}}"#
+            .into(),
+    ));
+    // 2. desktop_observe(both) with ref, bounds, image_id, width, height, base64
+    factory.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":3,"result":{"ok":true,"snapshot_id":"s_t1","control_epoch":2,"window":{"window_id":"w_win1","hwnd":1,"pid":10,"app":"demo.exe","title":"Demo","focused":true,"bounds":[0,0,800,600]},"elements":[{"ref":"@s_t1:e1","role":"Button","name":"发送","bounds":[100,200,80,32]}],"image":{"image_id":"img_t1","mime_type":"image/jpeg","width":768,"height":480,"virtual_origin":[0,0],"scale":[2.0,2.0],"data_base64":"SECRET_RAW_JPG_B64"}}}"#
+            .into(),
+    ));
+    // 3. error reply carrying next hint
+    factory.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":4,"result":{"ok":false,"code":"stale_ref","next":"reobserve","message":"window changed"}}"#
+            .into(),
+    ));
+
+    let paths = temp_paths("text_only_host_json");
+    let mut server = McpStdioServer::new(
+        McpBridgeConfig {
+            caller: CallerCard::new("antigravity", "conv-text-only", None, true),
+            data_paths: paths.clone(),
+            enforced_scope: None,
+            connect_timeout: Duration::from_secs(1),
+            rpc_timeout: Duration::from_secs(1),
+        },
+        factory,
+    );
+
+    // 1. Text-only host drops structuredContent and reads last text block from desktop_windows
+    let win_reply = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"desktop_windows","arguments":{"include_tray":true}}}"#,
+        )
+        .unwrap();
+    let win_content = win_reply["result"]["content"].as_array().unwrap();
+    assert_eq!(win_content.len(), 2);
+    let win_parsed: Value =
+        serde_json::from_str(win_content.last().unwrap()["text"].as_str().unwrap()).unwrap();
+    assert_eq!(win_parsed["windows"][0]["window_id"], "w_win1");
+    assert_eq!(win_parsed["tray_items"][0]["item_id"], "tray:user:0:app");
+
+    // 2. desktop_observe(both): text block has ref/bounds/image_id/size and NEVER contains data_base64
+    let obs_reply = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_observe","arguments":{"view":"both"}}}"#,
+        )
+        .unwrap();
+    let obs_content = obs_reply["result"]["content"].as_array().unwrap();
+    assert_eq!(obs_content.len(), 3);
+    assert_eq!(obs_content[1]["type"], "image");
+    assert_eq!(obs_content[1]["data"], "SECRET_RAW_JPG_B64");
+    let obs_raw_text = obs_content[2]["text"].as_str().unwrap();
+    assert!(!obs_raw_text.contains("SECRET_RAW_JPG_B64"));
+    assert!(!obs_raw_text.contains("data_base64"));
+    let obs_parsed: Value = serde_json::from_str(obs_raw_text).unwrap();
+    assert_eq!(obs_parsed["elements"][0]["ref"], "@s_t1:e1");
+    assert_eq!(obs_parsed["elements"][0]["bounds"], json!([100, 200, 80, 32]));
+    assert_eq!(obs_parsed["image"]["image_id"], "img_t1");
+    assert_eq!(obs_parsed["image"]["width"], 768);
+    assert_eq!(obs_parsed["image"]["height"], 480);
+
+    // 3. Error reply exposes code + next in JSON text block
+    let err_reply = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"desktop_observe","arguments":{"view":"tree"}}}"#,
+        )
+        .unwrap();
+    let err_content = err_reply["result"]["content"].as_array().unwrap();
+    let err_parsed: Value =
+        serde_json::from_str(err_content.last().unwrap()["text"].as_str().unwrap()).unwrap();
+    assert_eq!(err_parsed["code"], "stale_ref");
+    assert_eq!(err_parsed["next"], "reobserve");
+
+    // 4. Direct helper guard: even raw fallback payloads with nested data_base64 are stripped before text emission
+    let raw_fallback = mcp_tool_reply(
+        "fallback",
+        json!({"ok": true, "image": {"image_id": "x", "data_base64": "NEVER_LEAK"}, "post_observe": {"image": {"data_base64": "NEVER_LEAK_2"}}}),
+        None,
+        false,
+    );
+    let raw_json_text = raw_fallback["content"][1]["text"].as_str().unwrap();
+    assert!(!raw_json_text.contains("NEVER_LEAK"));
+    assert!(!raw_json_text.contains("data_base64"));
+    assert!(raw_fallback["structuredContent"]["image"]
+        .get("data_base64")
+        .is_none());
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+
+#[test]
+fn resume_routes_over_business_connection_while_stop_keeps_fast_lane_control_pipe() {
+    let resume_line = r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"desktop_control","arguments":{"action":"resume"}}}"#;
+    let stop_line = r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"desktop_control","arguments":{"action":"stop"}}}"#;
+    assert!(
+        extract_control_tool_call(resume_line).is_none(),
+        "resume must NOT be intercepted onto short-lived fast-lane control pipe"
+    );
+    assert!(
+        extract_control_tool_call(stop_line).is_some(),
+        "stop must remain on fast-lane control pipe"
+    );
+
+    let factory = Arc::new(MockFactory::new());
+    factory.push_hello(2);
+    factory.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":1,"result":{"ok":true,"action":"resume","state":"active","control_epoch":3,"next":"reobserve"}}"#
+            .into(),
+    ));
+    factory.control_responses.lock().unwrap().push(Ok(
+        r#"{"id":3,"result":{"ok":true,"action":"stop","state":"idle","control_epoch":4}}"#
+            .into(),
+    ));
+
+    let paths = temp_paths("resume_on_business_pipe");
+    let mut server = McpStdioServer::new(
+        McpBridgeConfig {
+            caller: CallerCard::new("antigravity", "conv-resume-pipe", None, true),
+            data_paths: paths.clone(),
+            enforced_scope: None,
+            connect_timeout: Duration::from_secs(1),
+            rpc_timeout: Duration::from_secs(1),
+        },
+        factory.clone(),
+    );
+
+    let res_reply = server.handle_jsonrpc_line(resume_line).unwrap();
+    assert_eq!(res_reply["result"]["structuredContent"]["ok"], true);
+    assert_eq!(
+        factory.control_connects.load(Ordering::SeqCst),
+        0,
+        "resume must not open a separate control pipe"
+    );
+    assert!(
+        factory.business_connects.load(Ordering::SeqCst) >= 1,
+        "resume must reuse/open the persistent business connection"
+    );
+    {
+        let written = factory.written.lock().unwrap();
+        let resume_req = written
+            .iter()
+            .find(|line| line.contains("\"desktop_control\"") && line.contains("\"resume\""))
+            .expect("resume must be written over the business connection");
+        assert!(resume_req.contains("\"business\""));
+    }
+
+    let stop_reply = server.handle_jsonrpc_line(stop_line).unwrap();
+    assert_eq!(stop_reply["result"]["structuredContent"]["ok"], true);
+    assert_eq!(
+        factory.control_connects.load(Ordering::SeqCst),
+        1,
+        "stop must open fast-lane control pipe"
+    );
+    {
+        let written = factory.written.lock().unwrap();
+        assert!(
+            written
+                .iter()
+                .any(|line| line.contains("\"desktop_control\"") && line.contains("\"stop\"") && line.contains("\"control\"")),
+            "stop must travel over control channel"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn outbound_mcp_compaction_strips_noise_dedups_skill_hints_and_keeps_text_host_parity() {
+    let factory = Arc::new(MockFactory::new());
+    factory.push_hello(2);
+    // First observe has non-default scale & negative multi-monitor origin (MUST be preserved) and selected:false (MUST be preserved).
+    let obs_json = r#"{"id":1,"result":{"ok":true,"snapshot_id":"s_c1","control_epoch":2,"window":{"window_id":"w_chrome","hwnd":1001,"pid":2001,"app":"chrome.exe","title":"Demo","focused":true,"non_activating":false,"bounds":[0,0,1280,800]},"elements":[{"ref":"@s_c1:e1","role":"Button","name":"发送","editable":false,"focused":false,"selected":false,"aria_role":"button","invokable":true,"bounds":[10,20,80,30]}],"image":{"image_id":"img_c1","mime_type":"image/jpeg","width":960,"height":600,"virtual_origin":[-1920,0],"scale":[2.0,2.0],"data_base64":"AAA"},"skill_hints":[{"skill_id":"web.demo","version":1,"title":"Demo","summary_hint":"首次提示正文","checkpoint":"核验"}],"truncated":false}}"#;
+    factory.business_responses.lock().unwrap().push(Ok(obs_json.into()));
+    // Second observe has default origin [0,0] and default scale [1.0,1.0] (omitted) plus repeated skill_hint (deduped).
+    let obs_json2 = r#"{"id":3,"result":{"ok":true,"snapshot_id":"s_c2","control_epoch":2,"window":{"window_id":"w_chrome","hwnd":1001,"pid":2001,"app":"chrome.exe","title":"Demo","focused":true,"non_activating":false,"bounds":[0,0,1280,800]},"elements":[],"image":{"image_id":"img_c2","mime_type":"image/png","width":960,"height":600,"virtual_origin":[0,0],"scale":[1.0,1.0],"data_base64":"BBB"},"skill_hints":[{"skill_id":"web.demo","version":1,"title":"Demo","summary_hint":"首次提示正文","checkpoint":"核验"}],"truncated":false}}"#;
+    factory.business_responses.lock().unwrap().push(Ok(obs_json2.into()));
+
+    let paths = temp_paths("mcp_compaction_dedup");
+    let mut server = McpStdioServer::new(
+        McpBridgeConfig {
+            caller: CallerCard::new("antigravity", "conv-compact", None, true),
+            data_paths: paths.clone(),
+            enforced_scope: None,
+            connect_timeout: Duration::from_secs(1),
+            rpc_timeout: Duration::from_secs(1),
+        },
+        factory,
+    );
+
+    let r1 = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"desktop_observe","arguments":{"view":"both"}}}"#,
+        )
+        .unwrap();
+    let sc1 = &r1["result"]["structuredContent"];
+    assert!(r1["result"]["content"][0]["text"].as_str().unwrap().contains("首次提示正文"));
+    assert_eq!(sc1["window"]["window_id"], "w_chrome");
+    assert!(sc1["window"].get("hwnd").is_none());
+    assert!(sc1["window"].get("pid").is_none());
+    assert_eq!(sc1["image"]["image_id"], "img_c1");
+    assert_eq!(sc1["image"]["width"], 960);
+    assert!(sc1["image"].get("mime_type").is_none());
+    assert_eq!(sc1["image"]["scale"], json!([2.0, 2.0]));
+    assert_eq!(sc1["image"]["virtual_origin"], json!([-1920, 0]));
+    assert!(sc1["elements"][0].get("aria_role").is_none());
+    assert_eq!(sc1["elements"][0]["selected"], false);
+    assert_eq!(sc1["elements"][0]["invokable"], true);
+    let mirror1: Value = serde_json::from_str(
+        r1["result"]["content"].as_array().unwrap().last().unwrap()["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(mirror1, *sc1);
+
+    // Second observe on same app omits already-surfaced skill_hints and default [0,0]/[1.0,1.0]
+    let r2 = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_observe","arguments":{"view":"both"}}}"#,
+        )
+        .unwrap();
+    assert!(!r2["result"]["content"][0]["text"].as_str().unwrap().contains("首次提示正文"));
+    assert!(r2["result"]["structuredContent"].get("skill_hints").is_none());
+    assert!(r2["result"]["structuredContent"]["image"].get("scale").is_none());
+    assert!(r2["result"]["structuredContent"]["image"].get("virtual_origin").is_none());
+
+    // Direct helper test: execution_attempts=1 preserved; post_observe.window stripped ONLY when equal to top window.
+    let mut same_po = json!({
+        "ok": true,
+        "execution_attempts": 1,
+        "window": {"window_id": "w1", "hwnd": 1001, "pid": 2001, "app": "a.exe", "title": "A", "focused": true, "bounds": [0,0,100,100]},
+        "post_observe": {
+            "snapshot_id": "s1",
+            "window": {"window_id": "w1", "hwnd": 1001, "pid": 2001, "app": "a.exe", "title": "A", "focused": true, "bounds": [0,0,100,100]}
+        }
+    });
+    compact_mcp_structured(&mut same_po);
+    assert_eq!(same_po["execution_attempts"], 1);
+    assert!(same_po["post_observe"].get("window").is_none());
+
+    let mut diff_po = json!({
+        "ok": true,
+        "execution_attempts": 1,
+        "window": {"window_id": "w1", "hwnd": 1001, "pid": 2001, "app": "a.exe", "title": "A", "focused": true, "bounds": [0,0,100,100]},
+        "post_observe": {
+            "snapshot_id": "s2",
+            "window": {"window_id": "w2", "hwnd": 1002, "pid": 2002, "app": "b.exe", "title": "B", "focused": true, "bounds": [0,0,200,200]}
+        }
+    });
+    compact_mcp_structured(&mut diff_po);
+    assert_eq!(diff_po["post_observe"]["window"]["window_id"], "w2");
+    assert!(diff_po["post_observe"]["window"].get("hwnd").is_none());
+
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn observe_and_zoom_summaries_surface_image_bounds_truncated_upgrade_and_strip_guidance() {
+    let factory = Arc::new(MockFactory::new());
+    factory.push_hello(2);
+    // 1. Scaled both observe with truncated=true (detail=normal) -> shows 960x747, 0..960x0..747, and full upgrade
+    factory.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":1,"result":{"ok":true,"snapshot_id":"s_ux1","control_epoch":2,"window":{"window_id":"w_b","hwnd":1001,"pid":2001,"app":"chrome.exe","title":"Mock Browser","focused":true,"bounds":[0,0,1920,1494]},"elements":[{"ref":"@s_ux1:e1","role":"Button","name":"A","editable":false,"focused":false,"bounds":[10,10,100,40]}],"image":{"image_id":"s_ux1:image","mime_type":"image/jpeg","width":960,"height":747,"virtual_origin":[0,0],"scale":[2.0,2.0],"data_base64":"AA=="},"truncated":true}}"#
+            .into(),
+    ));
+    // 2. Explicit detail=full still truncated -> must NOT loop-recommend detail='full'
+    factory.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":3,"result":{"ok":true,"snapshot_id":"s_ux2","control_epoch":2,"window":{"window_id":"w_b","hwnd":1001,"pid":2001,"app":"chrome.exe","title":"Mock Browser","focused":true,"bounds":[0,0,1920,1494]},"elements":[{"ref":"@s_ux2:e1","role":"Button","name":"A","editable":false,"focused":false,"bounds":[10,10,100,40]}],"truncated":true}}"#
+            .into(),
+    ));
+    // 3. Tall non-activating image-only panel -> surfaces dimensions + max_edge no-strip guidance
+    factory.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":4,"result":{"ok":true,"snapshot_id":"s_ux3","control_epoch":2,"window":{"window_id":"w_flt","hwnd":1002,"pid":2002,"app":"monitor.exe","title":"浮动面板","focused":false,"non_activating":true,"bounds":[0,0,975,1062]},"elements":[],"image":{"image_id":"s_ux3:image","mime_type":"image/png","width":975,"height":1062,"virtual_origin":[0,0],"scale":[1.0,1.0],"data_base64":"AA=="},"truncated":false}}"#
+            .into(),
+    ));
+    // 4. Narrow strip zoom -> surfaces dimensions + strip warning
+    factory.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":5,"result":{"ok":true,"snapshot_id":"s_ux1","control_epoch":2,"image":{"image_id":"s_ux1:z1","mime_type":"image/png","width":120,"height":32,"virtual_origin":[0,0],"scale":[1.0,1.0],"data_base64":"AA=="}}}"#
+            .into(),
+    ));
+
+    let paths = temp_paths("ux_summary_guidance");
+    let mut server = McpStdioServer::new(
+        McpBridgeConfig {
+            caller: CallerCard::new("antigravity", "conv-ux", None, true),
+            data_paths: paths.clone(),
+            enforced_scope: None,
+            connect_timeout: Duration::from_secs(1),
+            rpc_timeout: Duration::from_secs(1),
+        },
+        factory,
+    );
+
+    let r1 = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"desktop_observe","arguments":{"view":"both","detail":"normal"}}}"#,
+        )
+        .unwrap();
+    let t1 = r1["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(t1.contains("960x747") && t1.contains("0..960x0..747"), "got: {t1}");
+    assert!(t1.contains("detail='full'"), "got: {t1}");
+
+    let r2 = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_observe","arguments":{"view":"tree","detail":"full"}}}"#,
+        )
+        .unwrap();
+    let t2 = r2["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(t2.contains("扫描已达上限"), "got: {t2}");
+    assert!(!t2.contains("detail='full'"), "full must not loop-recommend full: {t2}");
+
+    let r3 = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"desktop_observe","arguments":{"window_id":"w_flt","view":"both"}}}"#,
+        )
+        .unwrap();
+    let t3 = r3["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(t3.contains("975x1062") && t3.contains("勿切细条"), "got: {t3}");
+
+    let r4 = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"desktop_zoom","arguments":{"snapshot_id":"s_ux1","region":[10,20,120,32]}}}"#,
+        )
+        .unwrap();
+    let t4 = r4["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(t4.contains("（120x32）") && t4.contains("切细条"), "got: {t4}");
+
     let _ = std::fs::remove_dir_all(&paths.root);
 }

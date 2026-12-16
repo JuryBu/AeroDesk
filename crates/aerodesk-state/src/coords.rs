@@ -14,6 +14,7 @@ struct RegisteredImage {
     height: u32,
     virtual_origin: [i32; 2],
     scale: [f64; 2],
+    non_activating_window_id: Option<String>,
 }
 
 /// Epoch-bound registry mapping `image_id` (from `desktop_observe` and `desktop_zoom`)
@@ -57,6 +58,19 @@ impl ImageRegistry {
     /// Registers an image payload for `(snapshot_id, control_epoch)`.
     /// If `control_epoch` advances, stale images from earlier epochs are immediately discarded.
     pub fn register(&mut self, snapshot_id: &str, control_epoch: u64, payload: &ImagePayload) {
+        self.register_with_window(snapshot_id, control_epoch, payload, None);
+    }
+
+    /// Registers an image payload while optionally recording its originating `non_activating` window id
+    /// so post-action observation after clicking/scrolling that image re-observes the same floating window
+    /// rather than an unrelated foreground background window.
+    pub fn register_with_window(
+        &mut self,
+        snapshot_id: &str,
+        control_epoch: u64,
+        payload: &ImagePayload,
+        non_activating_window_id: Option<String>,
+    ) {
         if self.active_epoch != Some(control_epoch) {
             self.clear();
             self.active_epoch = Some(control_epoch);
@@ -82,8 +96,41 @@ impl ImageRegistry {
                 height: payload.height,
                 virtual_origin: payload.virtual_origin,
                 scale: payload.scale,
+                non_activating_window_id,
             },
         );
+    }
+
+    /// Returns the originating `non_activating` window id for `image_id` if registered on `current_epoch`.
+    pub fn non_activating_window_for_image(
+        &self,
+        image_id: &str,
+        current_epoch: u64,
+    ) -> Option<String> {
+        if self.active_epoch != Some(current_epoch) {
+            return None;
+        }
+        self.entries
+            .get(image_id)
+            .filter(|e| e.control_epoch == current_epoch)
+            .and_then(|e| e.non_activating_window_id.clone())
+    }
+
+    /// Returns the originating `non_activating` window id for any registered image of `snapshot_id`
+    /// on `current_epoch` (so `desktop_zoom` crops inherit the same non-activating window binding).
+    pub fn non_activating_window_for_snapshot(
+        &self,
+        snapshot_id: &str,
+        current_epoch: u64,
+    ) -> Option<String> {
+        if self.active_epoch != Some(current_epoch) {
+            return None;
+        }
+        self.entries.values().find_map(|e| {
+            (e.control_epoch == current_epoch && e.snapshot_id == snapshot_id)
+                .then(|| e.non_activating_window_id.clone())
+                .flatten()
+        })
     }
 
     /// Resolves `(image_id, x, y)` against the current live `control_epoch`.

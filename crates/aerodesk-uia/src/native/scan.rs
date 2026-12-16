@@ -33,7 +33,7 @@ pub(super) fn skip_container(
         .any(|property| property_flag(element, property))
 }
 
-fn priority(item: &UiElementSummary, editor: Option<&str>) -> u8 {
+fn priority(item: &UiElementSummary, editor: Option<&str>, has_focused_control: bool) -> u8 {
     match item.role.as_str() {
         _ if item.editable && item.focused => 0,
         "Button" | "SplitButton" if matches!(item.name.as_str(), "发送" | "发送消息" | "Send") => {
@@ -41,12 +41,27 @@ fn priority(item: &UiElementSummary, editor: Option<&str>) -> u8 {
         }
         "Button" | "Text" if Some(item.name.as_str()) == editor => 2,
         _ if item.aria_role.as_deref() == Some("heading") && !item.name.is_empty() => 2,
+        "Pane" | "ToolBar" if has_focused_control && passive_wrapper(item) => 8,
         _ if item.focused => 3,
         _ if item.editable => 4,
+        _ if item.selected == Some(true) || item.expanded == Some(true) => 4,
+        _ if item.checked.is_some()
+            || item.aria_role.as_deref().is_some_and(web::is_interactive_aria_role) => 5,
         "Button" | "SplitButton" | "MenuItem" | "CheckBox" | "RadioButton" | "TabItem" => 5,
         "Image" | "Text" | "TitleBar" => 7,
         _ => 6,
     }
+}
+
+fn passive_wrapper(item: &UiElementSummary) -> bool {
+    item.focused
+        && !item.editable
+        && item.aria_role.is_none()
+        && item.selected.is_none()
+        && item.expanded.is_none()
+        && item.checked.is_none()
+        && item.value_preview.is_none()
+        && item.invokable != Some(true)
 }
 
 fn compact(items: &mut Vec<UiElementSummary>, limit: usize) -> bool {
@@ -54,7 +69,10 @@ fn compact(items: &mut Vec<UiElementSummary>, limit: usize) -> bool {
         .iter()
         .find(|item| item.focused && item.editable && !item.name.is_empty())
         .map(|item| item.name.clone());
-    items.sort_by_key(|item| priority(item, editor.as_deref()));
+    let has_focused_control = items.iter().any(|item| {
+        item.focused && !matches!(item.role.as_str(), "Pane" | "ToolBar")
+    });
+    items.sort_by_key(|item| priority(item, editor.as_deref(), has_focused_control));
     let shortened = items.len() > limit;
     items.truncate(limit);
     shortened

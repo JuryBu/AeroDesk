@@ -158,6 +158,7 @@ fn is_meaningful_anchor_text(text: &str) -> bool {
 
 fn is_web_interactive_summary(item: &UiElementSummary) -> bool {
     item.editable
+        || item.invokable == Some(true)
         || matches!(
             item.role.as_str(),
             "Button"
@@ -193,13 +194,16 @@ fn compute_redundant_mask(items: &[&UiElementSummary]) -> Vec<bool> {
         .iter()
         .enumerate()
         .map(|(index, item)| {
-            if !matches!(item.role.as_str(), "Text" | "Image") || item.focused || item.editable {
-                return false;
-            }
-            if item
-                .aria_role
-                .as_deref()
-                .is_some_and(is_interactive_aria_role)
+            if !matches!(item.role.as_str(), "Text" | "Image")
+                || item.focused
+                || item.editable
+                || item.aria_role.is_some()
+                || item.enabled == Some(false)
+                || item.value_preview.is_some()
+                || item.selected.is_some()
+                || item.checked.is_some()
+                || item.expanded.is_some()
+                || item.invokable == Some(true)
             {
                 return false;
             }
@@ -233,6 +237,7 @@ enum WebSource {
     Focused,
     Popup,
     Document,
+    ActionMedia,
     AddressBar,
     BrowserTab,
 }
@@ -256,6 +261,8 @@ fn web_priority(candidate: &WebCandidate) -> (u8, u8) {
     }
     match candidate.source {
         WebSource::Focused => (0, 1),
+        WebSource::ActionMedia if item.selected == Some(true) => (1, 2),
+        WebSource::ActionMedia => (2, 3),
         WebSource::Popup => {
             if item.editable {
                 (0, 2)
@@ -289,52 +296,116 @@ fn web_priority(candidate: &WebCandidate) -> (u8, u8) {
     }
 }
 
+fn card_controls(candidates: &[WebCandidate]) -> (HashSet<usize>, HashSet<usize>) {
+    let mut cards = HashSet::new();
+    let mut helpers = HashSet::new();
+    let mut nested = Vec::new();
+    for (index, candidate) in candidates.iter().enumerate() {
+        let item = &candidate.summary;
+        if candidate.source != WebSource::Document
+            || item.focused
+            || item.selected == Some(true)
+            || item.enabled == Some(false)
+            || !matches!(item.role.as_str(), "Button" | "SplitButton" | "MenuItem" | "Edit")
+        {
+            continue;
+        }
+        let area = rect_area(item.bounds);
+        if area == 0 {
+            continue;
+        }
+        let parent = candidates.iter().enumerate().filter(|(_, outer)| {
+            let main = &outer.summary;
+            outer.source == WebSource::Document
+                && !main.name.trim().is_empty()
+                && !main.editable
+                && main.enabled != Some(false)
+                && (matches!(main.role.as_str(), "Button" | "Hyperlink")
+                    || main.aria_role.as_deref() == Some("button"))
+                && rect_area(main.bounds) / 4 >= area
+                && rect_contains(main.bounds, item.bounds)
+        }).min_by_key(|(_, outer)| rect_area(outer.summary.bounds));
+        if let Some((parent_index, _)) = parent {
+            nested.push((parent_index, index));
+        }
+    }
+    for &(parent, child) in &nested {
+        let main = &candidates[parent].summary;
+        let item = &candidates[child].summary;
+        let menu = item.expanded.is_some()
+            || matches!(item.role.as_str(), "MenuItem" | "SplitButton")
+            || item.aria_role.as_deref() == Some("menuitem");
+        let paired = nested.iter().any(|&(other_parent, other_child)| {
+            let peer = &candidates[other_parent].summary;
+            let other = &candidates[other_child].summary;
+            parent != other_parent
+                && main.role == peer.role
+                && main.bounds[2..] == peer.bounds[2..]
+                && !rects_intersect(main.bounds, peer.bounds)
+                && item.role == other.role
+                && (menu || !item.name.trim().is_empty() && item.name == other.name)
+        });
+        if paired {
+            cards.insert(parent);
+            helpers.insert(child);
+        }
+    }
+    (cards, helpers)
+}
+
 fn compact_web(candidates: Vec<WebCandidate>, limit: usize) -> (Vec<UiElementSummary>, bool) {
     if limit == 0 {
         return (Vec::new(), !candidates.is_empty());
     }
     let refs: Vec<&UiElementSummary> = candidates.iter().map(|c| &c.summary).collect();
     let redundant = compute_redundant_mask(&refs);
-    let mut filtered: Vec<WebCandidate> = candidates
+    let filtered: Vec<WebCandidate> = candidates
         .into_iter()
         .zip(redundant)
-        .filter_map(|(candidate, drop_it)| (!drop_it).then_some(candidate))
+        .filter_map(|(candidate, drop_it)| {
+            (!drop_it || candidate.source == WebSource::ActionMedia).then_some(candidate)
+        })
         .collect();
 
-    filtered.sort_by_key(web_priority);
-    let shortened = filtered.len() > limit;
-    if shortened {
-        let mut selected: Vec<WebCandidate> = filtered.drain(..limit).collect();
-        // 当网页交互元素很多导致地址栏被挤出预算时，保底保留 1 个地址栏（不挤占聚焦项或弹出层）
-        let has_address_bar = selected
-            .iter()
-            .any(|candidate| candidate.source == WebSource::AddressBar);
-        if !has_address_bar && limit >= 4 {
-            if let Some(address_bar) = filtered
-                .into_iter()
-                .find(|candidate| candidate.source == WebSource::AddressBar)
-            {
-                if let Some(replace_pos) = selected
-                    .iter()
-                    .rposition(|candidate| web_priority(candidate).0 >= 2)
-                {
-                    selected[replace_pos] = address_bar;
-                    selected.sort_by_key(web_priority);
-                }
+    let first_heading = filtered.iter().position(|candidate| {
+        candidate.source == WebSource::Document
+            && candidate.summary.aria_role.as_deref() == Some("heading")
+            && !candidate.summary.name.trim().is_empty()
+    });
+    let (cards, helpers) = card_controls(&filtered);
+    let mut ranked: Vec<_> = filtered.into_iter().enumerate().map(|(index, candidate)| {
+        let summary = &candidate.summary;
+        let priority = if candidate.source != WebSource::Document || summary.focused {
+            web_priority(&candidate)
+        } else if first_heading == Some(index) || summary.selected == Some(true) {
+            (1, 2)
+        } else if cards.contains(&index) {
+            (1, 3)
+        } else if helpers.contains(&index) {
+            (2, 0)
+        } else {
+            web_priority(&candidate)
+        };
+        (priority, candidate)
+    }).collect();
+    ranked.sort_by_key(|(rank, _)| *rank);
+    let shortened = ranked.len() > limit;
+    if shortened && limit >= 4 {
+        if let Some(address) = ranked.iter()
+            .position(|(_, candidate)| candidate.source == WebSource::AddressBar)
+            .filter(|position| *position >= limit)
+        {
+            if let Some(replace) = ranked[..limit].iter().rposition(|(rank, _)| {
+                *rank >= (1, 3) || *rank == (0, 3)
+            }) {
+                ranked.swap(replace, address);
+                ranked[..limit].sort_by_key(|(rank, _)| *rank);
             }
         }
-        let items = selected
-            .into_iter()
-            .map(|candidate| candidate.summary)
-            .collect();
-        (items, true)
-    } else {
-        let items = filtered
-            .into_iter()
-            .map(|candidate| candidate.summary)
-            .collect();
-        (items, false)
     }
+    ranked.truncate(limit);
+    let items = ranked.into_iter().map(|(_, candidate)| candidate.summary).collect();
+    (items, shortened)
 }
 
 struct ShallowShell {
@@ -344,7 +415,7 @@ struct ShallowShell {
     popups: Vec<IUIAutomationElement>,
 }
 
-fn has_web_action_pattern(element: &IUIAutomationElement) -> bool {
+pub(super) fn has_web_action_pattern(element: &IUIAutomationElement) -> bool {
     [
         UIA_IsInvokePatternAvailablePropertyId,
         UIA_IsSelectionItemPatternAvailablePropertyId,
@@ -405,8 +476,16 @@ fn is_meaningless_web_shell(
     false
 }
 
+fn plain_media(role: &str, aria: Option<&str>, in_popup: bool, actionable: impl FnOnce() -> bool) -> bool {
+    !in_popup
+        && matches!(role, "Text" | "Image")
+        && aria != Some("heading")
+        && !aria.is_some_and(is_interactive_aria_role)
+        && !actionable()
+}
+
 fn should_keep_summarized_web_item(summary: &UiElementSummary, source: WebSource) -> bool {
-    if summary.focused || summary.editable {
+    if source == WebSource::ActionMedia || summary.focused || summary.editable || summary.invokable == Some(true) {
         return true;
     }
     match summary.role.as_str() {
@@ -525,7 +604,7 @@ impl NativeUia {
                 .as_ref()
                 .is_some_and(|focused| self.same_element(&addr, focused).unwrap_or(false))
             {
-                if let Some(candidate) = candidates.iter().find(|item| item.summary.focused) {
+                if let Some(candidate) = candidates.first() {
                     if candidate.source == WebSource::AddressBar {
                         mark_address_bar(snapshot, &candidate.summary);
                     }
@@ -993,31 +1072,31 @@ impl NativeUia {
             if is_meaningless_web_shell(&element, role, raw_aria.as_deref()) {
                 continue;
             }
-            if role == "Text"
-                && !child_in_popup
-                && raw_aria.as_deref() != Some("heading")
-                && plain_texts >= MAX_PLAIN_ANCHOR_TEXTS
+            let plain = plain_media(role, raw_aria.as_deref(), child_in_popup, || {
+                property_flag(&element, UIA_HasKeyboardFocusPropertyId)
+                    || property_flag(&element, UIA_IsKeyboardFocusablePropertyId)
+                    || has_web_action_pattern(&element)
+            });
+            if plain && ((role == "Text" && plain_texts >= MAX_PLAIN_ANCHOR_TEXTS)
+                || (role == "Image" && plain_images >= MAX_PLAIN_IMAGES))
             {
-                continue;
-            }
-            if role == "Image" && !child_in_popup && plain_images >= MAX_PLAIN_IMAGES {
+                *truncated = true;
                 continue;
             }
 
             let source = if child_in_popup {
                 WebSource::Popup
+            } else if !plain && matches!(role, "Text" | "Image") && raw_aria.as_deref() != Some("heading") {
+                WebSource::ActionMedia
             } else {
                 WebSource::Document
             };
             match self.summarize(element, snapshot, edit_style, false) {
                 Ok(Some(summary)) => {
                     if should_keep_summarized_web_item(&summary, source) {
-                        if summary.role == "Text"
-                            && source == WebSource::Document
-                            && summary.aria_role.as_deref() != Some("heading")
-                        {
+                        if plain && summary.role == "Text" {
                             plain_texts += 1;
-                        } else if summary.role == "Image" && source == WebSource::Document {
+                        } else if plain && summary.role == "Image" {
                             plain_images += 1;
                         }
                         candidates.push(WebCandidate { summary, source });
@@ -1054,6 +1133,7 @@ mod tests {
             checked: None,
             expanded: None,
             aria_role: None,
+            invokable: None,
             bounds,
         }
     }
@@ -1120,6 +1200,126 @@ mod tests {
     }
 
     #[test]
+    fn same_label_does_not_hide_a_heading_disabled_state_or_separate_action() {
+        let button = sample(1, "Button", "同一标题", [10, 10, 150, 80]);
+        let mut heading = sample(2, "Text", "同一标题", [12, 12, 48, 28]);
+        heading.aria_role = Some("heading".into());
+        let mut disabled = sample(3, "Image", "同一标题", [20, 14, 18, 18]);
+        disabled.enabled = Some(false);
+        let mut checked = sample(4, "Text", "同一标题", [25, 20, 44, 24]);
+        checked.checked = Some("off".into());
+        let other = sample(5, "Button", "同一标题", [10, 98, 150, 80]);
+        let mut action = sample(6, "Text", "同一标题", [31, 20, 38, 24]);
+        action.invokable = Some(true);
+        let kept = fold_redundant_children(vec![button, heading, disabled, checked, other, action]);
+        assert_eq!(kept.len(), 6);
+    }
+
+    #[test]
+    fn focusable_media_keeps_its_own_reference_without_faking_invoke_or_focus() {
+        let parent = sample(10, "Button", "选项", [0, 0, 100, 70]);
+        let child = sample(11, "Text", "选项", [10, 10, 30, 20]);
+        let sibling = sample(12, "Text", "选项", [20, 40, 30, 20]);
+        assert!(!plain_media("Text", None, false, || true));
+        assert!(should_keep_summarized_web_item(&child, WebSource::ActionMedia));
+        let items = vec![
+            WebCandidate { summary: parent, source: WebSource::Document },
+            WebCandidate { summary: child.clone(), source: WebSource::ActionMedia },
+            WebCandidate { summary: sibling, source: WebSource::Document },
+        ];
+        let (kept, _) = compact_web(items, 8);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[1], child);
+    }
+
+    #[test]
+    fn interaction_and_popup_items_survive_the_decorative_media_limit() {
+        for (role, limit) in [("Text", MAX_PLAIN_ANCHOR_TEXTS), ("Image", MAX_PLAIN_IMAGES)] {
+            let mut items = Vec::new();
+            for index in 0..=limit {
+                let mut item = sample(index, role, "正文", [20, 30 * index as i32, 110, 26]);
+                item.invokable = Some(index == limit);
+                if items.len() >= limit && plain_media(role, None, false, || item.invokable == Some(true)) {
+                    continue;
+                }
+                items.push(WebCandidate { summary: item, source: WebSource::Document });
+            }
+            let (kept, _) = compact_web(items, 8);
+            assert_eq!(kept[0].element_ref.element_id, format!("e{limit}"));
+            assert_eq!(kept[0].invokable, Some(true));
+            assert!(plain_media(role, None, false, || false));
+            assert!(!plain_media(role, Some("button"), false, || false));
+            assert!(!plain_media(role, Some("heading"), false, || false));
+            assert!(!plain_media(role, None, true, || false));
+        }
+    }
+
+    #[test]
+    fn card_controls_prefer_primary_actions_without_displacing_protected_targets() {
+        let mut items = Vec::new();
+        for index in 0..3 {
+            let left = 240 * index as i32;
+            let mut field = sample(10 + index, "Edit", "显示名称", [left + 20, 82, 130, 24]);
+            field.editable = true;
+            items.push(WebCandidate { summary: field, source: WebSource::Document });
+            let mut menu = sample(20 + index, "Button", &format!("选项 {index}"), [left + 160, 85, 30, 30]);
+            menu.expanded = Some(false);
+            items.push(WebCandidate { summary: menu, source: WebSource::Document });
+            let card = sample(30 + index, "Button", &format!("面板 {index}"), [left, 80, 200, 200]);
+            items.push(WebCandidate { summary: card, source: WebSource::Document });
+        }
+        let mut heading = sample(40, "Text", "标题", [10, 40, 120, 25]);
+        heading.aria_role = Some("heading".into());
+        items.push(WebCandidate { summary: heading, source: WebSource::Document });
+        let mut selected = sample(41, "RadioButton", "已选内容", [5, 320, 90, 24]);
+        selected.selected = Some(true);
+        items.push(WebCandidate { summary: selected, source: WebSource::Document });
+        let mut focus = sample(42, "Edit", "关键词", [20, 5, 100, 20]);
+        focus.editable = true;
+        focus.focused = true;
+        items.push(WebCandidate { summary: focus, source: WebSource::Focused });
+        items.push(WebCandidate {
+            summary: sample(43, "MenuItem", "选择", [5, 40, 100, 24]),
+            source: WebSource::Popup,
+        });
+        items.push(WebCandidate {
+            summary: sample(44, "Edit", "地址栏", [80, 0, 500, 24]),
+            source: WebSource::AddressBar,
+        });
+        let (brief, shortened) = compact_web(items.clone(), 8);
+        assert!(shortened);
+        let ids: Vec<_> = brief.iter().map(|item| item.element_ref.element_id.as_str()).collect();
+        assert_eq!(ids, ["e42", "e43", "e40", "e41", "e30", "e31", "e32", "e44"]);
+        let (full, shortened) = compact_web(items, 96);
+        assert!(!shortened);
+        assert_eq!(full.len(), 14);
+        assert_eq!(&full[..7], &brief[..7]);
+    }
+
+    #[test]
+    fn unrelated_edits_and_overlapping_panels_do_not_identify_cards() {
+        let mut candidates = Vec::new();
+        for index in 0..2 {
+            let left = index as i32 * 240;
+            let main = sample(index, "Button", "项目", [left, 0, 200, 180]);
+            let mut field = sample(index + 2, "Edit", &format!("属性 {index}"), [left, 0, 80, 30]);
+            field.editable = true;
+            candidates.push(WebCandidate { summary: main, source: WebSource::Document });
+            candidates.push(WebCandidate { summary: field, source: WebSource::Document });
+        }
+        assert!(card_controls(&candidates).0.is_empty());
+        candidates[3].summary.name = candidates[1].summary.name.clone();
+        candidates[3].summary.focused = true;
+        assert!(card_controls(&candidates).0.is_empty());
+        candidates[3].summary.focused = false;
+        candidates[3].summary.bounds[0] = 450;
+        assert!(card_controls(&candidates).0.is_empty());
+        candidates[2].summary.bounds[0] = 160;
+        candidates[3].summary.bounds[0] = 220;
+        assert!(card_controls(&candidates).0.is_empty());
+    }
+
+    #[test]
     fn web_compaction_keeps_priority_order_address_bar_and_popup_within_normal_budget() {
         let mut candidates = Vec::new();
         for i in 0..40 {
@@ -1180,6 +1380,12 @@ mod tests {
             source: WebSource::Focused,
         });
 
+        let (brief, brief_truncated) = compact_web(candidates.clone(), 8);
+        assert!(brief_truncated);
+        assert_eq!(brief.len(), 8);
+        for expected in ["e40", "e30", "e10", "e20"] {
+            assert!(brief.iter().any(|item| item.element_ref.element_id == expected));
+        }
         let (selected, truncated) = compact_web(candidates, 24);
         assert!(truncated);
         assert_eq!(selected.len(), 24);

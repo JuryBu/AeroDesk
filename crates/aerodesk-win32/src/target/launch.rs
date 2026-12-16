@@ -38,6 +38,7 @@ fn result(
         message: Some(message.into()),
         next: Some(next),
         owner: None,
+        post_observe: None,
     }
 }
 
@@ -104,7 +105,92 @@ fn success(
         message: with_document.then(|| "已核实应用窗口，未核对文档内容".into()),
         next: None,
         owner: None,
+        post_observe: None,
     }
+}
+
+fn success_non_activating(
+    epoch: u64,
+    window: WindowSummary,
+    reused: bool,
+    with_document: bool,
+) -> LaunchAppResult {
+    if !window.non_activating {
+        return success(epoch, window, reused, with_document);
+    }
+    LaunchAppResult {
+        ok: true,
+        phase: ActionPhase::Succeeded,
+        effect: ActionEffect::Confirmed,
+        window: Some(window),
+        reused,
+        control_epoch: Some(epoch),
+        skill_hints: Vec::new(),
+        code: None,
+        message: Some(if with_document {
+            "已核实可见非激活悬浮工具窗（不切前台，未核对文档内容）；请按其 window_id 直接观察或点击".into()
+        } else {
+            "已核实可见非激活悬浮工具窗（不切前台）；请按其 window_id 直接观察或点击".into()
+        }),
+        next: None,
+        owner: None,
+        post_observe: None,
+    }
+}
+
+fn confirm_existing_non_activating(
+    target: &Target,
+    executable: &Executable,
+    epoch: u64,
+    allowed: &impl Fn() -> bool,
+) -> LaunchAppResult {
+    if !allowed() {
+        return stopped(epoch);
+    }
+    sleep(POLL_INTERVAL);
+    if !allowed() {
+        return stopped(epoch);
+    }
+    let targets = match catalog::scan_launchable(allowed) {
+        Ok(targets) => targets,
+        Err(ScanError::Stopped) => return stopped(epoch),
+        Err(ScanError::Windows(message)) => {
+            return failed(epoch, ErrorCode::InternalError, NextHint::Reobserve, message);
+        }
+    };
+    let mut standard_windows = Vec::new();
+    let mut floating_tools = Vec::new();
+    for item in targets {
+        if !allowed() {
+            return stopped(epoch);
+        }
+        if resolve::same_image(&item.process.path, executable) {
+            if item.is_strict_launch_tool() {
+                floating_tools.push(item);
+            } else {
+                standard_windows.push(item);
+            }
+        }
+    }
+    if let ([], [fresh]) = (standard_windows.as_slice(), floating_tools.as_slice()) {
+        if fresh.key == target.key
+            && fresh.is_strict_launch_tool()
+            && fresh.responsive()
+            && fresh.current(false)
+            && !fresh.window.focused
+        {
+            if !allowed() {
+                return stopped(epoch);
+            }
+            return success_non_activating(epoch, fresh.window.clone(), true, false);
+        }
+    }
+    failed(
+        epoch,
+        ErrorCode::StaleRef,
+        NextHint::Reobserve,
+        "现有非激活悬浮工具窗在复核时已变化或出现新窗口，请重新观察",
+    )
 }
 
 fn launch_timeout(request: &LaunchAppRequest) -> Result<Duration, &'static str> {
@@ -197,7 +283,7 @@ fn existing(
     epoch: u64,
     allowed: &impl Fn() -> bool,
 ) -> Option<LaunchAppResult> {
-    let targets = match catalog::scan(allowed, |_| true) {
+    let targets = match catalog::scan_launchable(allowed) {
         Ok(targets) => targets,
         Err(ScanError::Stopped) => return Some(stopped(epoch)),
         Err(ScanError::Windows(message)) => {
@@ -209,27 +295,41 @@ fn existing(
             ));
         }
     };
-    let mut windows = Vec::new();
+    let mut standard_windows = Vec::new();
+    let mut floating_tools = Vec::new();
     for target in targets {
         if !allowed() {
             return Some(stopped(epoch));
         }
         if resolve::same_image(&target.process.path, executable) {
-            windows.push(target);
+            if target.is_strict_launch_tool() {
+                floating_tools.push(target);
+            } else {
+                standard_windows.push(target);
+            }
         }
         if !allowed() {
             return Some(stopped(epoch));
         }
     }
-    match windows.as_slice() {
-        [] => None,
+    match standard_windows.as_slice() {
         [target] => Some(activate_existing(target, epoch, allowed)),
-        _ => Some(failed(
+        many if many.len() > 1 => Some(failed(
             epoch,
             ErrorCode::AmbiguousTarget,
             NextHint::Disambiguate,
             "同一程序有多个窗口，请列出窗口并按编号选择，未切换也未新开",
         )),
+        _ => match floating_tools.as_slice() {
+            [] => None,
+            [tool] => Some(confirm_existing_non_activating(tool, executable, epoch, allowed)),
+            _ => Some(failed(
+                epoch,
+                ErrorCode::AmbiguousTarget,
+                NextHint::Disambiguate,
+                "同一程序有多个悬浮工具窗，请列出窗口并按 window_id 选择，未新开",
+            )),
+        },
     }
 }
 
@@ -271,7 +371,7 @@ fn wait_for_window(
                 (Instant::now() + Duration::from_millis(1_500)).min(deadline),
             );
         }
-        let targets = match catalog::scan(allowed, |_| true) {
+        let targets = match catalog::scan_launchable(allowed) {
             Ok(targets) => targets,
             Err(ScanError::Stopped) => return interrupted(),
             Err(ScanError::Windows(message)) => {
@@ -315,6 +415,33 @@ fn wait_for_window(
             {
                 if !allowed() {
                     return interrupted();
+                }
+                if target.is_strict_launch_tool() {
+                    let refreshed = Target::from_handle(target.handle())
+                        .ok()
+                        .filter(|candidate| {
+                            candidate.key == target.key
+                                && candidate.is_strict_launch_tool()
+                                && candidate.responsive()
+                                && candidate.current(false)
+                                && !candidate.window.focused
+                        });
+                    if !allowed() {
+                        return interrupted();
+                    }
+                    return match refreshed {
+                        Some(candidate) => success_non_activating(
+                            epoch,
+                            candidate.window,
+                            reused_handoff,
+                            with_document,
+                        ),
+                        None => unknown(
+                            epoch,
+                            ActionEffect::Partial,
+                            "非激活悬浮工具窗在最后核对时变化，不重复启动",
+                        ),
+                    };
                 }
                 if unsafe { GetForegroundWindow() } != target.handle()
                     && activate(target, allowed).is_err()
@@ -426,7 +553,7 @@ pub(crate) fn launch(
             Ok(None) | Err(ScanError::Windows(_)) => {}
         }
     }
-    let before_visible: Option<Vec<WindowKey>> = match catalog::scan(&allowed, |_| true) {
+    let before_visible: Option<Vec<WindowKey>> = match catalog::scan_launchable(&allowed) {
         Ok(targets) => Some(
             targets
                 .into_iter()
@@ -553,6 +680,7 @@ mod tests {
             reuse_existing: true,
             timeout_ms,
             scope: None,
+            post_observe: aerodesk_protocol::PostObserveMode::None,
         }
     }
 
@@ -577,12 +705,28 @@ mod tests {
             app: "test.exe".into(),
             title: "测试".into(),
             focused: false,
+            non_activating: false,
             bounds: [0, 0, 256, 256],
         };
-        let result = success(7, window, false, false);
+        let result = success(7, window.clone(), false, false);
         assert!(!result.ok);
         assert_eq!(result.phase, ActionPhase::Unknown);
         assert_eq!(result.effect, ActionEffect::Partial);
+
+        let tool_window = WindowSummary {
+            non_activating: true,
+            ..window
+        };
+        let tool_result = success_non_activating(7, tool_window, true, false);
+        assert!(tool_result.ok);
+        assert_eq!(tool_result.phase, ActionPhase::Succeeded);
+        assert_eq!(tool_result.effect, ActionEffect::Confirmed);
+        assert!(tool_result.reused);
+        assert_eq!(tool_result.window.as_ref().map(|w| w.focused), Some(false));
+        assert_eq!(
+            tool_result.window.as_ref().map(|w| w.non_activating),
+            Some(true)
+        );
     }
 
     #[test]

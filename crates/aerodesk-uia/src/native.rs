@@ -37,6 +37,7 @@ mod probe;
 mod scan;
 mod text;
 mod web;
+pub(crate) use control::WriteStage;
 use text::{full as read_full_text, preview as read_text_preview};
 
 const MAX_ELEMENTS: usize = 96;
@@ -202,6 +203,7 @@ impl WindowKey {
             app,
             title: label(&title[..count]),
             focused: true,
+            non_activating: false,
             bounds,
         })
     }
@@ -641,7 +643,11 @@ impl NativeUia {
             Err(error) if tracks_name || !error.starts_with("stale_ref:") => return Err(error),
             Err(_) => (String::new(), None),
         };
-        if name.is_empty() && !focused && !editable && matches!(role, "Text" | "Image" | "TitleBar")
+        if name.is_empty()
+            && !focused
+            && !editable
+            && states.invokable != Some(true)
+            && matches!(role, "Text" | "Image" | "TitleBar")
         {
             return Ok(None);
         }
@@ -685,6 +691,7 @@ impl NativeUia {
             checked: states.checked,
             expanded: states.expanded,
             aria_role: states.aria_role,
+            invokable: states.invokable,
             bounds,
         }))
     }
@@ -902,6 +909,7 @@ struct ElementStates {
     checked: Option<String>,
     expanded: Option<bool>,
     aria_role: Option<String>,
+    invokable: Option<bool>,
 }
 
 fn map_toggle_state(raw: i32) -> Option<&'static str> {
@@ -992,13 +1000,14 @@ fn read_element_states(
     role: &str,
     edit_style: Option<i32>,
 ) -> Result<ElementStates, String> {
-    let enabled = match unsafe { element.CachedIsEnabled() } {
-        Ok(flag) if !flag.as_bool() => Some(false),
-        Ok(_) => None,
-        Err(error) if missing_pattern(&error) => {
+    let enabled_flag = read_cached_bool(element, UIA_IsEnabledPropertyId)?;
+    let invokable = cached_invokable(element, enabled_flag)?;
+    let enabled = match enabled_flag {
+        Some(false) => Some(false),
+        Some(true) => None,
+        None => {
             edit_style.and_then(|style| (style & WS_DISABLED.0 as i32 != 0).then_some(false))
         }
-        Err(error) => return Err(ui_error("获取控件启用状态", error)),
     };
     let selected = if property_flag(element, UIA_IsSelectionItemPatternAvailablePropertyId) {
         match read_cached_bool(element, UIA_SelectionItemIsSelectedPropertyId) {
@@ -1046,7 +1055,31 @@ fn read_element_states(
         checked,
         expanded,
         aria_role,
+        invokable,
     })
+}
+
+fn cached_invokable(
+    element: &IUIAutomationElement,
+    enabled: Option<bool>,
+) -> Result<Option<bool>, String> {
+    invokable_if_enabled(enabled, || {
+        read_cached_bool(element, UIA_IsInvokePatternAvailablePropertyId)
+    })
+}
+
+fn invokable_if_enabled(
+    enabled: Option<bool>,
+    read_pattern: impl FnOnce() -> Result<Option<bool>, String>,
+) -> Result<Option<bool>, String> {
+    if enabled != Some(true) {
+        return Ok(None);
+    }
+    match read_pattern() {
+        Ok(available) => Ok(available.filter(|&flag| flag)),
+        Err(error) if error.starts_with("hard_forbidden:") => Err(error),
+        Err(_) => Ok(None),
+    }
 }
 
 fn property_flag(element: &IUIAutomationElement, property: UIA_PROPERTY_ID) -> bool {
@@ -1266,6 +1299,21 @@ mod tests {
     }
 
     #[test]
+    fn invoke_hint_requires_a_known_enabled_control_and_explicit_pattern_support() {
+        for disabled in [None, Some(false)] {
+            assert_eq!(
+                invokable_if_enabled(disabled, || panic!("控件不明确启用，不推荐调用")).unwrap(),
+                None
+            );
+        }
+        for (source, expected) in [(None, None), (Some(false), None), (Some(true), Some(true))] {
+            assert_eq!(invokable_if_enabled(Some(true), || Ok(source)).unwrap(), expected);
+        }
+        assert_eq!(invokable_if_enabled(Some(true), || Err(unknown("读取失败"))).unwrap(), None);
+        assert!(invokable_if_enabled(Some(true), || Err(forbidden("拒绝访问"))).is_err());
+    }
+
+    #[test]
     fn element_states_serialize_compactly_and_map_patterns_accurately() {
         let enabled_default = UiElementSummary {
             element_ref: ElementRef {
@@ -1282,10 +1330,18 @@ mod tests {
             checked: None,
             expanded: None,
             aria_role: None,
+            invokable: None,
             bounds: [10, 20, 80, 30],
         };
         let compact_json = serde_json::to_string(&enabled_default).unwrap();
-        for omitted in ["\"enabled\"", "\"selected\"", "\"checked\"", "\"expanded\"", "\"aria_role\""] {
+        for omitted in [
+            "\"enabled\"",
+            "\"selected\"",
+            "\"checked\"",
+            "\"expanded\"",
+            "\"aria_role\"",
+            "\"invokable\"",
+        ] {
             assert!(
                 !compact_json.contains(omitted),
                 "默认启用态应省略 {omitted}: {compact_json}"
@@ -1307,6 +1363,7 @@ mod tests {
             checked: map_toggle_state(ToggleState_On.0).map(str::to_owned),
             expanded: map_expand_collapse_state(ExpandCollapseState_Expanded.0),
             aria_role: normalize_aria_role("switch", "CheckBox"),
+            invokable: None,
             bounds: [10, 60, 120, 28],
         };
         let value = serde_json::to_value(&stateful).unwrap();
@@ -1315,8 +1372,16 @@ mod tests {
         assert_eq!(value["checked"], serde_json::json!("on"));
         assert_eq!(value["expanded"], serde_json::json!(true));
         assert_eq!(value["aria_role"], serde_json::json!("switch"));
+        assert!(value.get("invokable").is_none());
         let roundtrip: UiElementSummary = serde_json::from_value(value).unwrap();
         assert_eq!(roundtrip, stateful);
+
+        let invokable = UiElementSummary {
+            invokable: Some(true),
+            ..enabled_default
+        };
+        let value = serde_json::to_value(invokable).unwrap();
+        assert_eq!(value["invokable"], serde_json::json!(true));
 
         assert_eq!(map_toggle_state(ToggleState_On.0), Some("on"));
         assert_eq!(map_toggle_state(ToggleState_Off.0), Some("off"));

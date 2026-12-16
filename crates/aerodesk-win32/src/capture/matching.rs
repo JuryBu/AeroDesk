@@ -123,7 +123,8 @@ impl OutputCapture {
             let texture = self.desktop_texture(resource)?;
             for patch in patches.iter().filter(|patch| patch.output == self.key) {
                 let tile = Tile::new(patch.bounds, self.key.rect, patch.bounds, self.key.rotation);
-                let mapped = self.map_tile(&texture, &tile)?;
+                let staging = self.device.staging_texture(tile.size())?;
+                let mapped = self.map_staging(&texture, &tile, &staging)?;
                 if !patch.matches_tile(&tile, |row| mapped.row(row)) {
                     return Ok(false);
                 }
@@ -298,6 +299,39 @@ mod tests {
             }
         }
         assert!(!matches_scene(&patch, bounds, &too_many_particles));
+    }
+
+    #[test]
+    fn a_rotated_edge_patch_uses_its_own_size_stride_and_display_origin() {
+        let (bounds, mut key, pixels) = textured_scene();
+        let [width, height] = bounds.size().map(|value| value as usize);
+        for rotation in [Rotation::Upright, Rotation::Clockwise, Rotation::HalfTurn, Rotation::CounterClockwise] {
+            key.rotation = rotation;
+            let patch = Patch::from_original(bounds, &pixels, key, [bounds.left, bounds.top + 32]).unwrap();
+            let tile = Tile::new(patch.bounds, key.rect, patch.bounds, rotation);
+            let [columns, rows] = tile.size().map(|value| value as usize);
+            assert_eq!(tile.size(), rotation.surface_size([25, 49]));
+            let pitch = columns * PIXEL_BYTES + 12;
+            let mut mapped = vec![211; rows * pitch];
+            for row in 0..rows {
+                for col in 0..columns {
+                    let source_col = tile.source.left as usize + col;
+                    let source_row = tile.source.top as usize + row;
+                    let (physical_col, physical_row) = match rotation {
+                        Rotation::Upright => (source_col, source_row),
+                        Rotation::Clockwise => (width - 1 - source_row, source_col),
+                        Rotation::HalfTurn => (width - 1 - source_col, height - 1 - source_row),
+                        Rotation::CounterClockwise => (source_row, height - 1 - source_col),
+                    };
+                    let start = (physical_row * width + physical_col) * PIXEL_BYTES;
+                    let dest = row * pitch + col * PIXEL_BYTES;
+                    mapped[dest..dest + PIXEL_BYTES].copy_from_slice(&pixels[start..start + PIXEL_BYTES]);
+                }
+            }
+            assert!(patch.matches_tile(&tile, |row| &mapped[row * pitch..(row + 1) * pitch]));
+            mapped[0] ^= 255;
+            assert!(!patch.matches_tile(&tile, |row| &mapped[row * pitch..(row + 1) * pitch]));
+        }
     }
 
     #[test]

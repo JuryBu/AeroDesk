@@ -1,5 +1,21 @@
 use super::*;
 
+#[test]
+fn inspection_timeout_before_dispatch_is_not_an_unknown_write() {
+    assert!(matches!(
+        reject_inspection("unknown:读取标题超时".into()),
+        ResultStep::StaleRef { reason } if reason.contains("尚未执行")
+    ));
+    assert!(matches!(
+        reject_inspection("hard_forbidden:不可读".into()),
+        ResultStep::HardForbidden { .. }
+    ));
+    assert!(matches!(
+        reject("unknown:写后断开".into()),
+        ResultStep::UnknownInFlight { .. }
+    ));
+}
+
 struct Silent {
     calls: Vec<String>,
     reply: Result<Evidence, String>,
@@ -74,6 +90,21 @@ fn change_once(reader: &mut Silent, active: impl Fn() -> bool) -> ResultStep {
         },
         active,
     )
+}
+
+#[test]
+fn only_verified_address_value_can_replace_the_old_keyboard_focus() {
+    let mut ordinary = pending_value();
+    ordinary.reply = Ok(evidence("uia_value"));
+    assert!(!confirmed_address_focus(&change_once(&mut ordinary, || true)));
+    let mut address = pending_value();
+    address.reply = Ok(evidence("uia_address_value_focused"));
+    assert!(confirmed_address_focus(&change_once(&mut address, || true)));
+    let mut delayed = pending_value();
+    delayed.readbacks.push_back(Ok(evidence("uia_address_value_focused")));
+    assert!(confirmed_address_focus(&change_once(&mut delayed, || true)));
+    assert_eq!(delayed.calls, ["set_value", "readback_value"]);
+    assert!(!confirmed_address_focus(&uncertain()));
 }
 
 #[test]

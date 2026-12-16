@@ -88,8 +88,7 @@ impl Ticket {
     fn from_update(update: VisualBannerUpdate, options: VisualOptions) -> Self {
         Self {
             epoch: update.epoch,
-            ask: !update.preauthorized
-                && update.require_approval.unwrap_or(options.require_approval),
+            ask: update.require_approval.unwrap_or(!update.preauthorized && options.require_approval),
             auto_fold: options.auto_fold && update.expanded_panel.is_none(),
             view: View {
                 takeover: Takeover::default(),
@@ -246,6 +245,42 @@ impl OverlayHost {
         self.remote.store(hold, Ordering::Release);
     }
 
+    pub(crate) fn clear_light_if_idle(&self, reset: impl FnOnce()) {
+        if let Ok(current) = self.current.try_lock() {
+            if current.ticket.is_none() || !self.border_enabled() {
+                reset();
+            }
+        }
+    }
+
+    pub(crate) fn try_rebind(&self, old: u64, new: u64, commit: impl FnOnce() -> bool) -> bool {
+        if old == 0 || old.checked_add(1) != Some(new) {
+            return false;
+        }
+        let Ok(_opening) = self.reserve() else {
+            return false;
+        };
+        let Ok(mut current) = self.current.try_lock() else {
+            return false;
+        };
+        if current.live.is_none() || current.releasing || !self.allowed(old)
+            || self.takeover_epoch.load(Ordering::Acquire) != 0
+        {
+            return false;
+        }
+        let Some(ticket) = current.ticket.as_mut() else {
+            return false;
+        };
+        if ticket.epoch != old || ticket.view.phase != Phase::Active
+            || ticket.disconnect.is_latched() || !commit()
+        {
+            return false;
+        }
+        ticket.epoch = new;
+        self.valid_from.fetch_max(new, Ordering::AcqRel);
+        true
+    }
+
     pub(crate) fn takeover_signal(
         &self,
         active_epoch: Arc<AtomicU64>,
@@ -301,9 +336,11 @@ impl OverlayHost {
         }
         if let Some(old) = current.ticket.as_ref() {
             next.view.expanded = old.view.expanded;
-            next.view.countdown = old.view.countdown;
             next.auto_fold = old.auto_fold;
-            next.ask = old.ask;
+            if current.live.is_some() || next.view.countdown.is_some() {
+                next.view.countdown = old.view.countdown;
+                next.ask = old.ask;
+            }
             next.view.phase = old.view.phase;
             if current.live.is_some() && old.view != next.view {
                 self.surface.refresh(next.view.clone(), next.auto_fold);

@@ -31,7 +31,64 @@ pub(super) fn identify(items: &[UiElementSummary]) -> Option<Header> {
     })
 }
 
+fn unique_heading(entries: &[bool]) -> bool {
+    matches!(entries, [true])
+}
+
 impl NativeUia {
+    fn named_descendants(
+        &self,
+        window: &WindowKey,
+        label: &BSTR,
+    ) -> Result<IUIAutomationElementArray, String> {
+        let root = self.root(window)?;
+        let name = Property(VARIANT::from(label.clone()));
+        let failure = |error| ui_error("核对相同名称的会话控件", error);
+        unsafe {
+            let condition = self
+                .automation
+                .CreatePropertyCondition(UIA_NamePropertyId, &name.0)
+                .map_err(failure)?;
+            root.FindAllBuildCache(TreeScope_Descendants, &condition, &self.cache)
+                .map_err(failure)
+        }
+    }
+
+    pub(super) fn check_heading(
+        &self,
+        snapshot: &Snapshot,
+        title: &Entry,
+        current: &IUIAutomationElement,
+    ) -> Result<(), String> {
+        let unmatched = || stale("会话标题缺失、重复或已改变");
+        let label = title.anchor_name.as_ref().filter(|name| !name.is_empty()).ok_or_else(unmatched)?;
+        if cached_aria_role_lower(current).as_deref() != Some("heading") {
+            return Err(unmatched());
+        }
+        let matches = self.named_descendants(&snapshot.window, label)?;
+        let failure = |error| ui_error("核对可见会话标题", error);
+        let count = unsafe { matches.Length() }.map_err(failure)?;
+        if !(1..=32).contains(&count) {
+            return Err(unmatched());
+        }
+        let mut candidates = Vec::new();
+        for index in 0..count {
+            snapshot.window.foreground()?;
+            let candidate = unsafe { matches.GetElement(index) }.map_err(failure)?;
+            if unsafe { candidate.CachedIsOffscreen() }.map_err(failure)?.as_bool()
+                || cached_aria_role_lower(&candidate).as_deref() != Some("heading")
+            {
+                continue;
+            }
+            candidates.push(self.matches_saved(&candidate, &title.runtime)?);
+        }
+        if !unique_heading(&candidates) {
+            return Err(unmatched());
+        }
+        self.verify_target(snapshot, title, false, true)?;
+        Ok(())
+    }
+
     pub(super) fn check_header(
         &self,
         snapshot: &Snapshot,
@@ -48,17 +105,8 @@ impl NativeUia {
         if editor.anchor_name.as_ref() != Some(label) || editor.revoked.get() {
             return Err(unmatched());
         }
-        let root = self.root(&snapshot.window)?;
-        let name = Property(VARIANT::from(label.clone()));
         let failure = |error| ui_error("核对相同名称的会话控件", error);
-        let matches = unsafe {
-            let condition = self
-                .automation
-                .CreatePropertyCondition(UIA_NamePropertyId, &name.0)
-                .map_err(failure)?;
-            root.FindAllBuildCache(TreeScope_Descendants, &condition, &self.cache)
-                .map_err(failure)?
-        };
+        let matches = self.named_descendants(&snapshot.window, label)?;
         let count = unsafe { matches.Length() }.map_err(failure)?;
         if !(1..=32).contains(&count) {
             return Err(unmatched());
@@ -86,5 +134,18 @@ impl NativeUia {
         self.verify_target(snapshot, editor, true, false)?;
         self.verify_target(snapshot, title, false, true)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unique_heading;
+
+    #[test]
+    fn heading_requires_the_original_and_no_other_visible_match() {
+        assert!(unique_heading(&[true]));
+        for candidates in [&[][..], &[false], &[true, false], &[false, true], &[true, true]] {
+            assert!(!unique_heading(candidates));
+        }
     }
 }

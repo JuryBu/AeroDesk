@@ -594,15 +594,10 @@ fn compute_unique_app_bindings(
             TrayArea::TrayOverflow => 1u8,
             TrayArea::Taskbar => 2u8,
         };
-        if area_hash_counts
-            .get(&(tag, btn.name_hash.as_str()))
-            .copied()
-            .unwrap_or(0)
-            != 1
-        {
-            per_button.push(None);
-            continue;
-        }
+        // OS-verified NotifyIcon rect ownership (`Shell_NotifyIconGetRect`) takes precedence over
+        // raw same-hash tooltip counts so a stale/ghost duplicate icon never disqualifies a live app's
+        // OS-verified icon. If the same app genuinely owns >=2 verified icons in the same bucket,
+        // the bucket uniqueness pass below still drops both conservatively.
         if let Some((group_idx, _, _, _)) = btn.verified_owner {
             if group_idx < groups.len() {
                 *app_bucket_hit_counts
@@ -611,6 +606,15 @@ fn compute_unique_app_bindings(
                 per_button.push(Some(group_idx));
                 continue;
             }
+        }
+        if area_hash_counts
+            .get(&(tag, btn.name_hash.as_str()))
+            .copied()
+            .unwrap_or(0)
+            != 1
+        {
+            per_button.push(None);
+            continue;
         }
         let brand = (btn.area == TrayArea::Taskbar)
             .then(|| taskbar_brand(&btn.name))
@@ -1174,6 +1178,30 @@ fn matches_shell_query(item: &ShellTrayItem, query: &str) -> bool {
             .is_some_and(|a| a.to_lowercase().contains(query))
 }
 
+/// Concise verified metadata for a live non-Explorer desktop application, shared as a single
+/// source of truth between tray discovery (`shell.rs`) and display-name resolution (`resolve/display.rs`).
+pub(super) struct RunningAppSummary {
+    pub(super) app: String,
+    pub(super) image_path: PathBuf,
+    pub(super) stem: String,
+    pub(super) titles: Vec<String>,
+}
+
+pub(super) fn list_running_app_summaries(
+    allowed: &impl Fn() -> bool,
+) -> Result<Vec<RunningAppSummary>, ScanError> {
+    let groups = enumerate_running_apps(allowed)?;
+    Ok(groups
+        .into_iter()
+        .map(|g| RunningAppSummary {
+            app: g.app,
+            image_path: g.image_path,
+            stem: g.stem,
+            titles: g.titles,
+        })
+        .collect())
+}
+
 /// Finds a unique live local executable path matching `exe_name` across currently running
 /// non-Explorer desktop apps (including tray-hosted portable apps not present in PATH/System32).
 /// Returns `Ok(None)` if zero or multiple distinct paths match (never guesses).
@@ -1227,6 +1255,7 @@ pub(super) fn list_tray_items(
             chevron_bounds: btn.chevron_bounds,
             app: matched.map(|g| g.app.clone()),
             hidden_window_id: matched.and_then(|g| g.best_hidden.as_ref().map(|h| h.key.id())),
+            wakeable: matched.is_some(),
         };
         if matches_shell_query(&item, query) {
             items.push(item);
@@ -1255,15 +1284,39 @@ pub(super) fn resolve_tray_target(
     enrich_buttons_with_verified_notify_icons(&mut raw_buttons, &groups, chevron_bounds);
     let bindings = compute_unique_app_bindings(&raw_buttons, &groups);
 
-    // NEVER disambiguate duplicate same-name icons by index: require strict uniqueness by (area, name_hash).
-    let btn = find_unique_button_by_hash(&raw_buttons, want_area, want_hash)
-        .ok_or_else(|| format!("stale_ref:{STALE}（托盘图标不存在或存在同名图标冲突）"))?;
-    let btn_pos = raw_buttons
-        .iter()
-        .position(|b| {
-            b.area == btn.area && b.toolbar_hwnd == btn.toolbar_hwnd && b.index == btn.index
-        })
-        .ok_or_else(|| format!("stale_ref:{STALE}"))?;
+    // NEVER disambiguate unverified duplicate same-name icons by index.
+    // If multiple buttons share `(want_area, want_hash)`, allow resolution ONLY when exactly ONE
+    // of them has an OS-verified unique binding (`verified_owner.is_some() && bindings[pos].is_some()`).
+    let btn_pos = if let Some(btn) = find_unique_button_by_hash(&raw_buttons, want_area, want_hash)
+    {
+        raw_buttons
+            .iter()
+            .position(|b| {
+                b.area == btn.area && b.toolbar_hwnd == btn.toolbar_hwnd && b.index == btn.index
+            })
+            .ok_or_else(|| format!("stale_ref:{STALE}"))?
+    } else {
+        let verified_bound: Vec<usize> = raw_buttons
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, b)| {
+                (b.area == want_area
+                    && b.name_hash == want_hash
+                    && b.verified_owner.is_some()
+                    && bindings[pos].is_some())
+                .then_some(pos)
+            })
+            .collect();
+        match verified_bound.as_slice() {
+            [only_pos] => *only_pos,
+            _ => {
+                return Err(format!(
+                    "stale_ref:{STALE}（托盘图标不存在或存在同名图标冲突）"
+                ))
+            }
+        }
+    };
+    let btn = &raw_buttons[btn_pos];
 
     let group_idx = bindings[btn_pos].ok_or_else(|| {
         "stale_ref:无法将该托盘图标唯一核实到具体运行中应用，拒绝盲目激活（绝不将资源管理器作为目标）"
@@ -1294,6 +1347,7 @@ pub(super) fn resolve_tray_target(
             chevron_bounds: btn.chevron_bounds,
             app: Some(verified_proc.app.clone()),
             hidden_window_id,
+            wakeable: true,
         },
         pid: verified_proc.pid,
         app: verified_proc.app,
@@ -1318,6 +1372,7 @@ pub(super) fn tray_focus_context(id: &str) -> Result<WindowSummary, String> {
         app: resolved.app,
         title: resolved.item.name,
         focused: false,
+        non_activating: false,
         bounds: resolved.item.bounds,
     })
 }
@@ -1374,6 +1429,7 @@ pub(super) fn find_unique_tray_for_image(
             chevron_bounds: btn.chevron_bounds,
             app: Some(verified_proc.app.clone()),
             hidden_window_id,
+            wakeable: true,
         },
         pid: verified_proc.pid,
         app: verified_proc.app,
@@ -2466,6 +2522,7 @@ pub(super) fn wake_tray_for_launch(
             message: None,
             next: None,
             owner: None,
+            post_observe: None,
         },
         WakeOutcome::Stopped { submitted: false } => LaunchAppResult {
             ok: false,
@@ -2479,6 +2536,7 @@ pub(super) fn wake_tray_for_launch(
             message: Some("桌面控制已撤销，未唤醒托盘应用".into()),
             next: Some(NextHint::ObserveAfterResume),
             owner: None,
+            post_observe: None,
         },
         WakeOutcome::Stopped { submitted: true } => LaunchAppResult {
             ok: false,
@@ -2492,6 +2550,7 @@ pub(super) fn wake_tray_for_launch(
             message: Some("已触发托盘唤醒随后控制中断，请核实原窗口".into()),
             next: Some(NextHint::InspectTarget),
             owner: None,
+            post_observe: None,
         },
         WakeOutcome::Forbidden(reason) => LaunchAppResult {
             ok: false,
@@ -2505,6 +2564,7 @@ pub(super) fn wake_tray_for_launch(
             message: Some(reason),
             next: Some(NextHint::HandoffToUser),
             owner: None,
+            post_observe: None,
         },
         WakeOutcome::Ambiguous => LaunchAppResult {
             ok: false,
@@ -2518,6 +2578,7 @@ pub(super) fn wake_tray_for_launch(
             message: Some("同一程序有多个窗口，请先列窗按编号选择".into()),
             next: Some(NextHint::Disambiguate),
             owner: None,
+            post_observe: None,
         },
         WakeOutcome::Stale(reason) | WakeOutcome::NoEffect(reason) => LaunchAppResult {
             ok: false,
@@ -2531,6 +2592,7 @@ pub(super) fn wake_tray_for_launch(
             message: Some(reason),
             next: Some(NextHint::Reobserve),
             owner: None,
+            post_observe: None,
         },
         WakeOutcome::Unknown(reason) => LaunchAppResult {
             ok: false,
@@ -2544,6 +2606,7 @@ pub(super) fn wake_tray_for_launch(
             message: Some(reason),
             next: Some(NextHint::InspectTarget),
             owner: None,
+            post_observe: None,
         },
     }
 }
@@ -2915,5 +2978,22 @@ mod tests {
         assert!(label_strictly_matches_group("DemoLink", &group));
         assert!(!label_strictly_matches_group("DemoLink Helper", &group));
         assert!(!label_strictly_matches_group("示例", &group));
+    }
+
+    #[test]
+    fn os_verified_notify_owner_binds_live_icon_even_when_ghost_duplicate_shares_tooltip() {
+        let groups = vec![mock_group("DemoLink.exe", &["示例连线 · DemoLink"])];
+        let mut live = mock_btn(TrayArea::TrayOverflow, 0, "示例连线");
+        live.verified_owner = Some((0, 0x1001, 100, 1));
+        let ghost = mock_btn(TrayArea::TrayOverflow, 1, "示例连线");
+
+        let bindings = compute_unique_app_bindings(&[live.clone(), ghost], &groups);
+        assert_eq!(bindings, vec![Some(0), None]);
+
+        // If the same app genuinely owns TWO OS-verified icons in the same bucket, still refuse to guess.
+        let mut second_live = mock_btn(TrayArea::TrayOverflow, 2, "示例连线");
+        second_live.verified_owner = Some((0, 0x1001, 100, 2));
+        let dup_verified = compute_unique_app_bindings(&[live, second_live], &groups);
+        assert_eq!(dup_verified, vec![None, None]);
     }
 }

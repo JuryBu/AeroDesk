@@ -27,6 +27,15 @@ fn reject(reason: String) -> ResultStep {
     }
 }
 
+fn reject_inspection(reason: String) -> ResultStep {
+    if let Some(detail) = reason.strip_prefix("unknown:") {
+        return ResultStep::StaleRef {
+            reason: format!("写入前无法核实目标，本步尚未执行，请重新观察：{detail}"),
+        };
+    }
+    reject(reason)
+}
+
 fn stale() -> ResultStep {
     ResultStep::StaleRef {
         reason: "请重新观察后再操作，原目标或控制已改变".into(),
@@ -186,7 +195,11 @@ fn verify_delayed_value(
                     && window_matches(expected.window_focused.as_deref()) =>
             {
                 return ResultStep::Confirmed {
-                    evidence: evidence("uia_value"),
+                    evidence: if proof.check.as_deref() == Some("uia_address_value_focused") {
+                        proof
+                    } else {
+                        evidence("uia_value")
+                    },
                 };
             }
             Ok(proof)
@@ -305,6 +318,12 @@ fn perform_control(
     }
 }
 
+fn confirmed_address_focus(outcome: &ResultStep) -> bool {
+    matches!(outcome, ResultStep::Confirmed { evidence }
+        if evidence.matched == Some(true)
+            && evidence.check.as_deref() == Some("uia_address_value_focused"))
+}
+
 impl<Reader: Accessibility> WindowsDesktop<Reader> {
     pub(super) fn perform(
         &self,
@@ -350,7 +369,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
         let inspected = work.inspected.take();
         let current = match self.facts(&mut work, step) {
             Ok(current) => current,
-            Err(reason) => return reject(reason),
+            Err(reason) => return reject_inspection(reason),
         };
         if current.info.context.is_live_payment_action {
             return ResultStep::HardForbidden {
@@ -421,6 +440,22 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
                 return handed_off_before_input();
             }
             return stopped(&handoff);
+        }
+        if let Step::SetValue { target, .. } = step {
+            if confirmed_address_focus(&outcome) && known.target.current(false) {
+                if let Ok(actual) = Target::foreground() {
+                    if actual.window.window_id == known.target.window.window_id
+                        && actual.window.bounds == known.target.window.bounds
+                        && actual.current(true)
+                        && active()
+                    {
+                        known.target = actual;
+                        for item in &mut known.elements {
+                            item.focused = item.element_ref == *target;
+                        }
+                    }
+                }
+            }
         }
         outcome
     }

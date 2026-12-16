@@ -36,6 +36,9 @@ mod zoom;
 
 pub(crate) const FRAME_LIFETIME: Duration = Duration::from_secs(30);
 const CROP_LIFETIME: Duration = Duration::from_secs(90);
+const STAGING_IDLE: Duration = Duration::from_millis(300);
+
+pub(crate) const COMBINED_OVERVIEW_EDGE: u32 = 960;
 const FIRST_FRAME_BUDGET: Duration = Duration::from_millis(750);
 const POINTER_RETRY_DELAY: Duration = Duration::from_millis(8);
 const MAX_PIXELS: u64 = 16 * 1024 * 1024;
@@ -118,6 +121,8 @@ impl Capture {
                 && frame.outputs.iter().all(|output| output.has_pixels)
         });
         if !keep_frame {
+            let [width, height] = bounds.size();
+            zoom::reserve_current(&mut self.history, width as usize * height as usize * PIXEL_BYTES);
             if let (Some(frame), [target]) = (self.frame.as_mut(), targets.as_slice()) {
                 if acquire_wait_ms(false, started_at.elapsed()).is_some()
                     && frame.retarget_pending(bounds, target)?
@@ -131,7 +136,7 @@ impl Capture {
         let frame = self.frame.as_mut().unwrap();
         let stride = bounds.size()[0] as usize * PIXEL_BYTES;
         for output in &mut frame.outputs {
-            if output.refresh(&mut frame.pixels, stride, started_at)? {
+            if output.refresh(&mut frame.pixels, &mut self.history, stride, started_at)? {
                 frame.encoded = None;
             }
         }
@@ -431,14 +436,13 @@ impl Frame {
         self.encoded = None;
         output.has_pixels = false;
         let tile = Tile::new(bounds, target.key.rect, target.overlap, target.key.rotation);
+        if tile.size() != output.tile.size() {
+            output.staging = None;
+        }
         let pixels = &mut self.pixels;
         let (_, staging) = output.read_frame(false, 0, |resource| {
             let texture = output.desktop_texture(resource)?;
-            let staging = if tile.size() == output.tile.size() {
-                output.staging.clone()
-            } else {
-                output.device.staging_texture(tile.size())?
-            };
+            let staging = output.staging_for(&tile)?;
             {
                 let mapped = output.map_staging(&texture, &tile, &staging)?;
                 if Arc::strong_count(pixels) > 1 {
@@ -454,7 +458,7 @@ impl Frame {
         let Some(staging) = staging else {
             return Ok(false);
         };
-        output.staging = staging;
+        output.staging = Some(Staging::idle(staging));
         output.tile = tile;
         output.has_pixels = true;
         self.bounds = bounds;
@@ -555,11 +559,43 @@ impl Tile {
         ]
     }
 
+    fn update_pixels<'row>(
+        &self,
+        canvas: &mut Arc<Vec<u8>>,
+        history: &mut VecDeque<zoom::PastFrame>,
+        stride: usize,
+        initialized: bool,
+        rows: impl Fn(usize) -> &'row [u8],
+    ) -> bool {
+        if initialized && self.rotation == Rotation::Upright {
+            let [width, height] = self.size().map(|extent| extent as usize);
+            let start = self.dest[1] * stride + self.dest[0] * PIXEL_BYTES;
+            let length = width * PIXEL_BYTES;
+            let unchanged = (0..height).all(|row| {
+                let offset = start + row * stride;
+                let saved = &canvas[offset..offset + length];
+                let current = &rows(row)[..length];
+                saved == current
+                    || saved.chunks_exact(PIXEL_BYTES)
+                        .zip(current.chunks_exact(PIXEL_BYTES))
+                        .all(|(old, new)| old[..3] == new[..3])
+            });
+            if unchanged {
+                return false;
+            }
+        }
+        if Arc::strong_count(canvas) > 1 {
+            zoom::reserve_current(history, canvas.capacity());
+        }
+        self.paint(Arc::make_mut(canvas).as_mut_slice(), stride, rows);
+        true
+    }
+
     fn paint<'row>(&self, canvas: &mut [u8], stride: usize, rows: impl Fn(usize) -> &'row [u8]) {
         let [width, height] = self.size().map(|extent| extent as usize);
         let [dest_left, dest_top] = self.dest;
         for row in 0..height {
-            let source = rows(row);
+            let source = &rows(row)[..width * PIXEL_BYTES];
             if self.rotation == Rotation::Upright {
                 let start = (dest_top + row) * stride + dest_left * PIXEL_BYTES;
                 let dest = &mut canvas[start..start + width * PIXEL_BYTES];
@@ -610,10 +646,29 @@ fn acquire_wait_ms(has_pixels: bool, elapsed: Duration) -> Option<u32> {
     (remaining_ms != 0).then_some(remaining_ms)
 }
 
+struct Staging<Texture> {
+    texture: Texture,
+    since: Instant,
+}
+
+impl<Texture> Staging<Texture> {
+    fn idle(texture: Texture) -> Self {
+        Self { texture, since: Instant::now() }
+    }
+
+    fn remaining(&self) -> Duration {
+        STAGING_IDLE.saturating_sub(self.since.elapsed())
+    }
+
+    fn release_expired(slot: &mut Option<Self>) {
+        slot.take_if(|cached| cached.remaining().is_zero());
+    }
+}
+
 struct OutputCapture {
     key: OutputKey,
     duplication: IDXGIOutputDuplication,
-    staging: ID3D11Texture2D,
+    staging: Option<Staging<ID3D11Texture2D>>,
     device: Device,
     tile: Tile,
     has_pixels: bool,
@@ -631,11 +686,10 @@ impl OutputCapture {
             return Err(GrabError::Changed);
         }
         let tile = Tile::new(bounds, key.rect, target.overlap, key.rotation);
-        let staging = device.staging_texture(tile.size())?;
         Ok(Self {
             key,
             duplication,
-            staging,
+            staging: None,
             device,
             tile,
             has_pixels: false,
@@ -645,22 +699,27 @@ impl OutputCapture {
     fn refresh(
         &mut self,
         canvas: &mut Arc<Vec<u8>>,
+        history: &mut VecDeque<zoom::PastFrame>,
         stride: usize,
         started_at: Instant,
     ) -> GrabResult<bool> {
-        let copied = self
-            .read_update(self.has_pixels, started_at, |resource| {
-                let texture = self.desktop_texture(resource)?;
-                let mapped = self.map_tile(&texture, &self.tile)?;
-                self.tile
-                    .paint(Arc::make_mut(canvas).as_mut_slice(), stride, |row| {
-                        mapped.row(row)
-                    });
-                Ok(())
-            })?
-            .is_some();
-        self.has_pixels |= copied;
-        Ok(copied)
+        let initialized = std::mem::take(&mut self.has_pixels);
+        let update = self.read_update(initialized, started_at, |resource| {
+            let texture = self.desktop_texture(resource)?;
+            let staging = self.staging_for(&self.tile)?;
+            let changed = {
+                let mapped = self.map_staging(&texture, &self.tile, &staging)?;
+                self.tile.update_pixels(canvas, history, stride, initialized, |row| mapped.row(row))
+            };
+            Ok((changed, staging))
+        })?;
+        self.has_pixels = initialized || update.is_some();
+        if let Some((changed, staging)) = update {
+            self.staging = Some(Staging::idle(staging));
+            Ok(changed)
+        } else {
+            Ok(false)
+        }
     }
 
     fn read_update<Value>(
@@ -738,8 +797,13 @@ impl OutputCapture {
         Ok(texture)
     }
 
-    fn map_tile(&self, texture: &ID3D11Texture2D, tile: &Tile) -> GrabResult<MappedTexture<'_>> {
-        self.map_staging(texture, tile, &self.staging)
+    fn staging_for(&self, tile: &Tile) -> GrabResult<ID3D11Texture2D> {
+        if let Some(cached) = &self.staging {
+            if tile.size() == self.tile.size() && !cached.remaining().is_zero() {
+                return Ok(cached.texture.clone());
+            }
+        }
+        self.device.staging_texture(tile.size())
     }
 
     fn map_staging<'staging>(
@@ -844,6 +908,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn staging_is_reclaimed_before_click_and_zoom_expire() {
+        let held = Arc::new(());
+        let mut slot = Some(Staging::idle(held.clone()));
+        Staging::release_expired(&mut slot);
+        assert_eq!(Arc::strong_count(&held), 2);
+        slot.as_mut().unwrap().since -= STAGING_IDLE;
+        assert_eq!(slot.as_ref().unwrap().remaining(), Duration::ZERO);
+        Staging::release_expired(&mut slot);
+        assert!(slot.is_none());
+        assert_eq!(Arc::strong_count(&held), 1);
+        Staging::release_expired(&mut slot);
+    }
+
+    #[test]
     fn dxgi_pointer_updates_never_seed_desktop_pixels() {
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         assert_eq!(
@@ -896,6 +974,29 @@ mod tests {
 
     fn rect(bounds: [i32; 4]) -> Rect {
         Rect::requested(bounds).ok().unwrap()
+    }
+
+    #[test]
+    fn an_unchanged_tile_retains_original_storage_but_one_changed_pixel_forks_it() {
+        let bounds = rect([-20, -10, 4, 3]);
+        let monitor = rect([-19, -9, 3, 2]);
+        let tile = Tile::new(bounds, monitor, monitor, Rotation::Upright);
+        let mut pixels = Arc::new(vec![0u8; 48]);
+        let mut rows = [[0u8; 12]; 2];
+        let mut history = VecDeque::new();
+        assert!(tile.update_pixels(&mut pixels, &mut history, 16, false, |row| &rows[row]));
+        let original = pixels.clone();
+        assert_eq!(original[47], 255);
+        rows[0][7] = 255;
+        assert!(!tile.update_pixels(&mut pixels, &mut history, 16, true, |row| &rows[row]));
+        assert!(Arc::ptr_eq(&original, &pixels));
+        rows[1][10] = 1;
+        assert!(tile.update_pixels(&mut pixels, &mut history, 16, true, |row| &rows[row]));
+        assert!(!Arc::ptr_eq(&original, &pixels));
+        assert_eq!(original[46], 0);
+        assert_eq!(pixels[46], 1);
+        assert_eq!(pixels[47], 255);
+        assert_eq!(&pixels[..20], &[0u8; 20]);
     }
 
     #[test]

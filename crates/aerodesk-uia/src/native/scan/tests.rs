@@ -16,6 +16,7 @@ fn node(index: usize, role: &str, name: &str) -> UiElementSummary {
         checked: None,
         expanded: None,
         aria_role: None,
+        invokable: None,
         bounds: [10, 10, 32, 16],
     }
 }
@@ -85,6 +86,44 @@ fn compaction_cannot_turn_two_titles_into_a_unique_recipient() {
     assert!(compact(&mut items, 8));
     assert!(header::identify(&items).is_some());
     assert!(checked_before_limit.is_none());
+}
+
+#[test]
+fn brief_keeps_composer_context_and_selected_item_over_duplicate_focus_wrappers() {
+    let mut items: Vec<_> = (1..=20)
+        .map(|index| node(index, "Button", "普通按钮"))
+        .collect();
+    for index in 21..=26 {
+        let mut wrapper = node(index, "Pane", "");
+        wrapper.focused = true;
+        items.push(wrapper);
+    }
+    let mut heading = node(27, "Text", "会话标题");
+    heading.aria_role = Some("heading".into());
+    let mut active = node(28, "ListItem", "当前选项");
+    active.selected = Some(true);
+    let mut editor = node(29, "Edit", "正文");
+    editor.focused = true;
+    editor.editable = true;
+    editor.value_preview = Some(String::new());
+    let mut send = node(30, "Button", "发送");
+    send.enabled = Some(false);
+    items.extend([heading, active, editor, send]);
+    assert!(compact(&mut items, 8));
+    assert_eq!(items[0].value_preview.as_deref(), Some(""));
+    assert_eq!(items[1].enabled, Some(false));
+    assert_eq!(items[2].name, "会话标题");
+    assert!(items.iter().any(|item| item.selected == Some(true)));
+    assert!(!items.iter().any(|item| item.role == "Pane"));
+}
+
+#[test]
+fn sole_focused_pane_is_not_discarded_for_regular_buttons() {
+    let mut focused = node(2, "Pane", "画布");
+    focused.focused = true;
+    let mut items = vec![node(1, "Button", "工具"), focused];
+    assert!(compact(&mut items, 1));
+    assert_eq!(items[0].name, "画布");
 }
 
 #[test]

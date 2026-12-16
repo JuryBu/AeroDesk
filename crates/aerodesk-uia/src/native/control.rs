@@ -1,6 +1,6 @@
 use super::{
-    decode_full_text, missing_pattern, read_full_text, stale, ui_error, unknown, NativeUia,
-    MAX_TEXT_UNITS,
+    decode_full_text, element_bounds, missing_pattern, property_flag, read_full_text, stale,
+    ui_error, unknown, window_owner, Entry, NativeUia, Snapshot, MAX_TEXT_UNITS,
 };
 use aerodesk_protocol::{BeforeCondition, ElementRef, Evidence, ExpectCondition};
 use std::time::Instant;
@@ -8,9 +8,15 @@ use windows::core::{Interface, BSTR};
 use windows::Win32::UI::Accessibility::{
     IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationSelectionItemPattern,
     IUIAutomationTogglePattern, IUIAutomationValuePattern, ToggleState, ToggleState_On,
-    UIA_InvokePatternId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
-    UIA_PATTERN_ID,
+    UIA_HasKeyboardFocusPropertyId, UIA_InvokePatternId, UIA_SelectionItemPatternId,
+    UIA_TogglePatternId, UIA_ValuePatternId, UIA_PATTERN_ID,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub(crate) enum WriteStage {
+    Focus,
+    Execute,
+}
 
 #[derive(Clone, Copy)]
 enum Action<'a> {
@@ -167,6 +173,7 @@ impl Observed {
 fn needs_original_bounds(action: &str, address_bar: bool, exact_value: bool) -> bool {
     match action {
         "readback" | "readback_value" => false,
+        "set_value" if address_bar => false,
         "check_focused" if address_bar && exact_value => false,
         _ => true,
     }
@@ -175,13 +182,55 @@ fn needs_original_bounds(action: &str, address_bar: bool, exact_value: bool) -> 
 fn same_address_row(original: [i32; 4], current: [i32; 4]) -> bool {
     original[1] == current[1]
         && original[3] == current[3]
+        && original[3] > 0
         && original[2] > 0
         && current[2] > 0
         && original[0].max(current[0])
             < original[0].saturating_add(original[2]).min(current[0].saturating_add(current[2]))
 }
 
+fn same_address_process(window_pid: u32, element_pid: u32, native_pid: Option<u32>) -> bool {
+    element_pid == window_pid && native_pid.is_none_or(|pid| pid == window_pid)
+}
+
+fn permitted_write<T, R>(
+    permit: impl FnOnce() -> Result<Instant, String>,
+    verify: impl FnOnce() -> Result<T, String>,
+    write: impl FnOnce(T) -> Result<R, String>,
+) -> Result<R, String> {
+    let deadline = permit()?;
+    let verified = verify()?;
+    if Instant::now() >= deadline {
+        return Err(unknown("控件写入许可已超时"));
+    }
+    write(verified)
+}
+
 impl NativeUia {
+    fn verify_address_target(
+        &self,
+        snapshot: &Snapshot,
+        entry: &Entry,
+        require_focus: bool,
+        same_bounds: bool,
+    ) -> Result<IUIAutomationElement, String> {
+        let current = self.verify_target(snapshot, entry, require_focus, same_bounds)?;
+        let native_pid = if entry.key.hwnd.0.is_null() {
+            None
+        } else {
+            Some(window_owner(entry.key.hwnd)?.0)
+        };
+        if !same_address_process(snapshot.window.pid, entry.key.pid, native_pid) {
+            return Err(stale("地址栏不属于原浏览器进程，请重新观察"));
+        }
+        if !same_bounds && !same_address_row(entry.bounds, element_bounds(&current)?) {
+            entry.revoked.set(true);
+            return Err(stale("地址栏位置已改变，请重新观察"));
+        }
+        snapshot.window.foreground()?;
+        Ok(current)
+    }
+
     pub(crate) fn control(
         &self,
         target: &ElementRef,
@@ -189,10 +238,11 @@ impl NativeUia {
         value: Option<&str>,
         before: Option<&BeforeCondition>,
         expect: Option<&ExpectCondition>,
-        allow_write: impl FnOnce() -> Result<Instant, String>,
+        mut allow_write: impl FnMut(WriteStage) -> Result<Instant, String>,
     ) -> Result<Evidence, String> {
         let header_check = action == "check_header";
-        let action = if header_check { "check" } else { action };
+        let heading_check = action == "check_heading";
+        let action = if header_check || heading_check { "check" } else { action };
         let check_at = action == "check_at";
         let check_focused = action == "check_focused";
         let value_readback = action == "readback_value";
@@ -204,17 +254,20 @@ impl NativeUia {
             before.is_some_and(|condition| condition.value_equals.is_some()),
         );
         let action = parsed;
+        let address_write = entry.address_bar && matches!(action, Action::SetValue(_));
+        let address_check = entry.address_bar && (address_write || check_focused || value_readback);
         let verify = || {
-            let current = self.verify_target(snapshot, entry, check_focused, same_bounds)?;
-            if check_focused && !same_bounds && !same_address_row(entry.bounds, super::element_bounds(&current)?) {
-                entry.revoked.set(true);
-                return Err(stale("地址栏位置已改变，请重新观察"));
+            if address_check {
+                self.verify_address_target(snapshot, entry, check_focused, same_bounds)
+            } else {
+                self.verify_target(snapshot, entry, check_focused, same_bounds)
             }
-            Ok(current)
         };
         let current = verify()?;
         if header_check {
             self.check_header(snapshot, target)?;
+        } else if heading_check {
+            self.check_heading(snapshot, entry, &current)?;
         }
         let before = before.map_or_else(Conditions::default, |condition| Conditions {
             equals: condition.value_equals.as_deref(),
@@ -232,7 +285,12 @@ impl NativeUia {
         let needs_value = before.needs_value() || (reads_expectation && expected.needs_value());
         let needs_selection =
             before.selected.is_some() || (reads_expectation && expected.selected.is_some());
-        let initial = Observed::read(&current, needs_value, needs_selection, value_readback)?;
+        let initial = Observed::read(
+            &current,
+            needs_value,
+            needs_selection,
+            value_readback || address_check,
+        )?;
         if let Some(reason) = before.mismatch(&initial) {
             return Err(precondition_failed(reason));
         }
@@ -256,10 +314,15 @@ impl NativeUia {
                 return Err(precondition_failed(reason));
             }
             if needs_value || needs_selection {
-                verify()?;
+                let final_target = verify()?;
+                if value_readback && entry.address_bar && expected.equals.is_some()
+                    && property_flag(&final_target, UIA_HasKeyboardFocusPropertyId)
+                {
+                    return Ok(evidence("uia_address_value_focused"));
+                }
             }
             if check_at {
-                self.verify_center_hit(snapshot, entry)?;
+                self.verify_center_hit(snapshot, entry, &current)?;
             }
             return Ok(evidence("uia_target"));
         }
@@ -279,25 +342,57 @@ impl NativeUia {
             _ => {}
         }
         let write = Prepared::new(&current, action)?;
-        self.verify_target(snapshot, entry, false, true)?;
-        let deadline = allow_write()?;
-        if !self.matches_saved(&current, &entry.runtime)? {
-            return Err(stale("原控件已改变"));
+        if address_write {
+            if !property_flag(&current, UIA_HasKeyboardFocusPropertyId) {
+                permitted_write(
+                    || allow_write(WriteStage::Focus),
+                    || self.verify_address_target(snapshot, entry, false, false),
+                    |field| {
+                        unsafe { field.SetFocus() }
+                            .map_err(|error| ui_error("聚焦浏览器地址栏（尚未写入）", error))
+                    },
+                )?;
+            }
+            let focused = self.verify_address_target(snapshot, entry, true, false)?;
+            if needs_value || needs_selection {
+                let observed = Observed::read(&focused, needs_value, needs_selection, true)?;
+                if let Some(reason) = before.mismatch(&observed) {
+                    return Err(precondition_failed(reason));
+                }
+            }
+        } else {
+            self.verify_target(snapshot, entry, false, true)?;
         }
-        snapshot.window.verify()?;
-        if Instant::now() >= deadline {
-            return Err(unknown("控件写入许可已超时"));
-        }
-        let check = write.execute()?;
+        let check = permitted_write(
+            || allow_write(WriteStage::Execute),
+            || {
+                if address_write {
+                    self.verify_address_target(snapshot, entry, true, false)?;
+                } else {
+                    if !self.matches_saved(&current, &entry.runtime)? {
+                        return Err(stale("原控件已改变"));
+                    }
+                    snapshot.window.verify()?;
+                }
+                Ok(())
+            },
+            |()| write.execute(),
+        )?;
         if invocation && !expected.needs_value() && expected.selected.is_none() {
             return Ok(Evidence {
                 check: Some("uia_invoke_submitted".into()),
                 ..Evidence::default()
             });
         }
-        let current = self
-            .verify_target(snapshot, entry, false, false)
-            .map_err(after_write)?;
+        let verify_readback = || {
+            let result = if address_write {
+                self.verify_address_target(snapshot, entry, false, false)
+            } else {
+                self.verify_target(snapshot, entry, false, false)
+            };
+            result.map_err(after_write)
+        };
+        let current = verify_readback()?;
         let actual = Observed::read(
             &current,
             expected.needs_value(),
@@ -305,8 +400,7 @@ impl NativeUia {
             matches!(action, Action::SetValue(_)),
         )
         .map_err(after_write)?;
-        self.verify_target(snapshot, entry, false, false)
-            .map_err(after_write)?;
+        let final_target = verify_readback()?;
         if let Some(reason) = expected.mismatch(&actual) {
             if matches!(action, Action::SetValue(_)) && actual.value.as_deref() != expected.equals {
                 return Ok(Evidence {
@@ -320,7 +414,11 @@ impl NativeUia {
         if invocation {
             expected.verify_invocation(&initial)?;
         }
-        Ok(evidence(check))
+        if address_write && property_flag(&final_target, UIA_HasKeyboardFocusPropertyId) {
+            Ok(evidence("uia_address_value_focused"))
+        } else {
+            Ok(evidence(check))
+        }
     }
 }
 
@@ -407,7 +505,9 @@ mod tests {
         assert!(!needs_original_bounds("check_focused", true, true));
         assert!(needs_original_bounds("check_focused", true, false));
         assert!(needs_original_bounds("check_focused", false, true));
-        for action in ["check_at", "check", "set_value", "select", "invoke"] {
+        assert!(!needs_original_bounds("set_value", true, false));
+        assert!(needs_original_bounds("set_value", false, true));
+        for action in ["check_at", "check_heading", "check", "select", "invoke"] {
             assert!(needs_original_bounds(action, true, true));
         }
     }
@@ -419,6 +519,39 @@ mod tests {
         assert!(!same_address_row(original, [90, 71, 2012, 40]));
         assert!(!same_address_row(original, [90, 70, 2012, 41]));
         assert!(!same_address_row(original, [2013, 70, 30, 40]));
+        assert!(!same_address_row([90, 70, 100, 0], [80, 70, 120, 0]));
+    }
+
+    #[test]
+    fn address_bar_cannot_borrow_a_foreign_element_or_native_child() {
+        assert!(same_address_process(41, 41, None));
+        assert!(same_address_process(41, 41, Some(41)));
+        assert!(!same_address_process(41, 42, None));
+        assert!(!same_address_process(41, 42, Some(41)));
+        assert!(!same_address_process(41, 41, Some(42)));
+    }
+
+    #[test]
+    fn denied_expired_or_stale_permit_does_not_enter_the_mutation() {
+        let live = Instant::now() + std::time::Duration::from_secs(5);
+        let denied = permitted_write(
+            || Err(unknown("未获许可")),
+            || -> Result<(), String> { panic!("没有许可不复核目标") },
+            |()| -> Result<(), String> { panic!("没有许可不聚焦或写值") },
+        );
+        assert!(denied.unwrap_err().starts_with("unknown:"));
+        let unfocused = permitted_write(
+            || Ok(live),
+            || Err(stale("原控件不再聚焦")),
+            |()| -> Result<(), String> { panic!("失焦不写值") },
+        );
+        assert!(unfocused.unwrap_err().starts_with("stale_ref:"));
+        let expired = permitted_write(
+            || Ok(Instant::now()),
+            || Ok(()),
+            |()| -> Result<(), String> { panic!("超时不聚焦或写值") },
+        );
+        assert!(expired.unwrap_err().starts_with("unknown:"));
     }
 
     #[test]

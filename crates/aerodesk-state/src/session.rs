@@ -88,10 +88,43 @@ impl SessionState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseReason {
+    OwnerPause,
+    UnknownInFlight,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResumeOutcome {
+    /// Session was already active on this live connection: no epoch bump, no glow change.
+    AlreadyActive(u64),
+    /// Same live approved connection resuming an in-place rebound `UnknownInFlight` pause (`P -> R`).
+    SoftRebind { prev_epoch: u64, new_epoch: u64 },
+    /// Standard pause-to-active transition requiring backend teardown of any prior visual/input guard.
+    StandardResume(u64),
+}
+
+impl PauseReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PauseReason::OwnerPause => "owner_pause",
+            PauseReason::UnknownInFlight => "unknown_in_flight",
+        }
+    }
+}
+
 struct ActiveOwnership {
     caller: CallerCard,
     /// Core control state (`Active`, `Paused`, or `UserTakeover`). Never overwritten by disconnect.
     control_state: SessionState,
+    /// Structured reason when `control_state == SessionState::Paused`.
+    pause_reason: Option<PauseReason>,
+    /// True only after this live connection has completed a real backend operation without takeover/disconnect.
+    live_approved: bool,
+    /// Frozen business connection id that earned `live_approved`; never replaced by a new bridge connection.
+    approved_connection_id: Option<u64>,
+    /// True only when the backend successfully kept the live session presence across `E -> P` unknown pause.
+    rebound_soft_pause: bool,
     /// Orthogonal flag indicating the owning live client lost its connection (`stale_owner`).
     connection_stale: bool,
     /// Active business connection id currently bound to this ownership, preventing late disconnect races.
@@ -130,6 +163,10 @@ pub struct SessionManager {
     /// Blocks new AI claims even from `Idle` and NEVER auto-resumes prior AI sessions upon release.
     remote_hold: bool,
     remote_reason: Option<String>,
+    /// Machine-level negative latch set on human takeover, remote hold, monitor fault, or failed
+    /// in-place rebind. Survives `release`/`stop`/disconnect and forces explicit human click approval
+    /// (`VisualBannerUpdate.require_approval = Some(true)`) before any new session may run.
+    require_explicit_regrant: bool,
 }
 
 impl SessionManager {
@@ -140,7 +177,204 @@ impl SessionManager {
             ownership: None,
             remote_hold: false,
             remote_reason: None,
+            require_explicit_regrant: false,
         }
+    }
+
+    pub fn requires_explicit_regrant(&self) -> bool {
+        self.require_explicit_regrant
+    }
+
+    pub fn mark_explicit_regrant_required(&mut self) {
+        self.require_explicit_regrant = true;
+        if let Some(current) = &mut self.ownership {
+            current.live_approved = false;
+            current.approved_connection_id = None;
+            current.rebound_soft_pause = false;
+        }
+    }
+
+    pub fn confirm_live_approved(&mut self, caller: &CallerCard, epoch: u64) {
+        if self.remote_hold || self.current_epoch() != epoch {
+            return;
+        }
+        if let Some(current) = &mut self.ownership {
+            if current.caller.identity_key() == caller.identity_key()
+                && current.control_state == SessionState::Active
+                && !current.connection_stale
+            {
+                current.live_approved = true;
+                if current.approved_connection_id.is_none() {
+                    current.approved_connection_id = current.active_connection_id;
+                }
+                self.require_explicit_regrant = false;
+            }
+        }
+    }
+
+    pub fn pause_reason(&self) -> Option<PauseReason> {
+        self.ownership.as_ref().and_then(|o| {
+            (o.control_state == SessionState::Paused).then_some(o.pause_reason).flatten()
+        })
+    }
+
+    pub fn can_owner_resume(
+        &self,
+        caller: &CallerCard,
+        connection_id: Option<u64>,
+    ) -> Option<bool> {
+        let current = self.ownership.as_ref()?;
+        if current.caller.identity_key() != caller.identity_key() {
+            return None;
+        }
+        if self.remote_hold {
+            return Some(false);
+        }
+        match current.effective_state() {
+            SessionState::Paused => {
+                if current.rebound_soft_pause {
+                    Some(self.can_rebind_on_resume(caller, connection_id))
+                } else {
+                    let conn_mismatch = matches!(
+                        (current.active_connection_id, connection_id),
+                        (Some(act_cid), Some(req_cid)) if act_cid != req_cid
+                    );
+                    Some(
+                        !current.connection_stale
+                            && !self.require_explicit_regrant
+                            && !conn_mismatch,
+                    )
+                }
+            }
+            SessionState::UserTakeover => Some(false),
+            _ => None,
+        }
+    }
+
+    pub fn can_soft_rebind_on_unknown(&self) -> bool {
+        if self.remote_hold || self.require_explicit_regrant {
+            return false;
+        }
+        self.ownership.as_ref().is_some_and(|o| {
+            o.control_state == SessionState::Active
+                && o.live_approved
+                && !o.connection_stale
+                && matches!(
+                    (o.approved_connection_id, o.active_connection_id),
+                    (Some(app_cid), Some(act_cid)) if app_cid == act_cid
+                )
+        })
+    }
+
+    pub fn mark_soft_pause_rebound(&mut self, caller: &CallerCard, paused_epoch: u64) -> bool {
+        if self.remote_hold
+            || self.require_explicit_regrant
+            || self.current_epoch() != paused_epoch
+        {
+            return false;
+        }
+        if let Some(current) = &mut self.ownership {
+            if current.caller.identity_key() == caller.identity_key()
+                && current.control_state == SessionState::Paused
+                && current.pause_reason == Some(PauseReason::UnknownInFlight)
+                && current.live_approved
+                && !current.connection_stale
+                && matches!(
+                    (current.approved_connection_id, current.active_connection_id),
+                    (Some(app_cid), Some(act_cid)) if app_cid == act_cid
+                )
+            {
+                current.rebound_soft_pause = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Marks a failed `E -> P` soft rebind ONLY if the session still belongs to `caller` on `expected_epoch`.
+    /// When `bump_for_cleanup` is true (because the backend had already migrated its live presence to `expected_epoch`),
+    /// bumps to `expected_epoch + 1` and returns `Some(cleanup_epoch)` so `emergency_stop_and_release_keys(cleanup_epoch)`
+    /// strictly tears down `expected_epoch` without ever touching a newer owner/epoch.
+    pub fn mark_soft_rebind_failed_for_epoch(
+        &mut self,
+        caller: &CallerCard,
+        expected_epoch: u64,
+        force_regrant: bool,
+        bump_for_cleanup: bool,
+    ) -> Option<u64> {
+        let same_slot = self.current_epoch() == expected_epoch
+            && self
+                .ownership
+                .as_ref()
+                .is_some_and(|o| o.caller.identity_key() == caller.identity_key());
+        if !same_slot {
+            return None;
+        }
+        if force_regrant {
+            self.require_explicit_regrant = true;
+        }
+        if let Some(current) = &mut self.ownership {
+            current.live_approved = false;
+            current.approved_connection_id = None;
+            current.rebound_soft_pause = false;
+        }
+        if bump_for_cleanup {
+            Some(self.bump_epoch())
+        } else {
+            Some(expected_epoch)
+        }
+    }
+
+    pub fn can_rebind_on_resume(
+        &self,
+        caller: &CallerCard,
+        connection_id: Option<u64>,
+    ) -> bool {
+        if self.remote_hold || self.require_explicit_regrant {
+            return false;
+        }
+        self.ownership.as_ref().is_some_and(|o| {
+            matches!(
+                (o.approved_connection_id, o.active_connection_id, connection_id),
+                (Some(app_cid), Some(act_cid), Some(req_cid))
+                    if app_cid == act_cid && act_cid == req_cid
+            ) && o.caller.identity_key() == caller.identity_key()
+                && o.control_state == SessionState::Paused
+                && o.pause_reason == Some(PauseReason::UnknownInFlight)
+                && o.rebound_soft_pause
+                && o.live_approved
+                && !o.connection_stale
+        })
+    }
+
+    /// Aborts a failed `P -> R` resume rebind ONLY if the session still belongs to `caller` on `expected_epoch`.
+    /// Never overwrites `UserTakeover` and never bumps or interrupts a newer owner/epoch.
+    pub fn abort_failed_resume_rebind(
+        &mut self,
+        caller: &CallerCard,
+        expected_epoch: u64,
+    ) -> Option<u64> {
+        let same_slot = self.current_epoch() == expected_epoch
+            && self
+                .ownership
+                .as_ref()
+                .is_some_and(|o| o.caller.identity_key() == caller.identity_key());
+        if !same_slot {
+            return None;
+        }
+        self.require_explicit_regrant = true;
+        let new_epoch = self.bump_epoch();
+        if let Some(current) = &mut self.ownership {
+            if current.control_state != SessionState::UserTakeover {
+                current.control_state = SessionState::Paused;
+            }
+            current.pause_reason = None;
+            current.live_approved = false;
+            current.approved_connection_id = None;
+            current.rebound_soft_pause = false;
+            current.in_flight_write_op = None;
+        }
+        Some(new_epoch)
     }
 
     pub fn is_remote_held(&self) -> bool {
@@ -157,6 +391,7 @@ impl SessionManager {
     pub fn set_remote_hold(&mut self, active: bool, reason: Option<String>) -> u64 {
         if active {
             self.remote_hold = true;
+            self.require_explicit_regrant = true;
             self.remote_reason = Some(
                 reason.unwrap_or_else(|| "远控会话正在接管桌面，AeroDesk 已立即让手".into()),
             );
@@ -244,21 +479,9 @@ impl SessionManager {
                 });
             }
 
-            if connection_id.is_some() {
-                current.active_connection_id = connection_id;
-            }
-            let was_stale = current.connection_stale;
-            current.connection_stale = false;
-
+            // Reject `UserTakeover` and `Paused` BEFORE touching any connection/approval slot so a
+            // second bridge with the same caller identity can never hijack or wipe a paused live owner.
             match current.control_state {
-                SessionState::Active => {
-                    // When recovering from a live-disconnect `StaleOwner`, advance epoch so any old
-                    // connection's stale-process monitor loop observes the new epoch and exits immediately.
-                    if was_stale {
-                        return Ok(self.bump_epoch());
-                    }
-                    return Ok(self.current_epoch());
-                }
                 SessionState::UserTakeover => {
                     return Err(OwnershipError {
                         code: ErrorCode::UserControl,
@@ -274,6 +497,33 @@ impl SessionManager {
                         message: "Session is paused; call desktop_control(resume) and re-observe before continuing.".into(),
                         owner: self.public_owner_summary(),
                     });
+                }
+                SessionState::Active => {
+                    let connection_switched = match (current.active_connection_id, connection_id) {
+                        (Some(prev_cid), Some(new_cid)) if prev_cid != new_cid => true,
+                        (Some(_), None) => true,
+                        _ => false,
+                    } || match (current.approved_connection_id, connection_id) {
+                        (Some(app_cid), Some(new_cid)) if app_cid != new_cid => true,
+                        (Some(_), None) => true,
+                        _ => false,
+                    };
+                    if connection_id.is_some() {
+                        current.active_connection_id = connection_id;
+                    }
+                    let was_stale = current.connection_stale;
+                    if was_stale || connection_switched {
+                        current.live_approved = false;
+                        current.approved_connection_id = None;
+                        current.rebound_soft_pause = false;
+                    }
+                    current.connection_stale = false;
+                    // When recovering from a live-disconnect `StaleOwner` or a different bridge connection,
+                    // advance epoch so any prior connection's presence/ticket is immediately severed.
+                    if was_stale || connection_switched {
+                        return Ok(self.bump_epoch());
+                    }
+                    return Ok(self.current_epoch());
                 }
                 SessionState::Idle | SessionState::StaleOwner => {}
             }
@@ -295,6 +545,10 @@ impl SessionManager {
         self.ownership = Some(ActiveOwnership {
             caller: caller.clone(),
             control_state: SessionState::Active,
+            pause_reason: None,
+            live_approved: false,
+            approved_connection_id: None,
+            rebound_soft_pause: false,
             connection_stale: false,
             active_connection_id: connection_id,
             in_flight_write_op: None,
@@ -344,7 +598,9 @@ impl SessionManager {
         if let Some(current) = &mut self.ownership {
             if current.control_state != SessionState::UserTakeover {
                 current.control_state = SessionState::Paused;
+                current.pause_reason = Some(PauseReason::UnknownInFlight);
             }
+            current.rebound_soft_pause = false;
             current.in_flight_write_op = None;
         }
         new_epoch
@@ -352,9 +608,14 @@ impl SessionManager {
 
     /// Marks physical user takeover (human always takes priority regardless of active caller).
     pub fn mark_user_takeover(&mut self) -> u64 {
+        self.require_explicit_regrant = true;
         let new_epoch = self.bump_epoch();
         if let Some(current) = &mut self.ownership {
             current.control_state = SessionState::UserTakeover;
+            current.pause_reason = None;
+            current.live_approved = false;
+            current.approved_connection_id = None;
+            current.rebound_soft_pause = false;
             current.in_flight_write_op = None;
         }
         new_epoch
@@ -362,8 +623,13 @@ impl SessionManager {
 
     /// Applies an already-bumped lock-free takeover epoch into session state without bumping twice.
     pub fn sync_pending_takeover_without_bump(&mut self) {
+        self.require_explicit_regrant = true;
         if let Some(current) = &mut self.ownership {
             current.control_state = SessionState::UserTakeover;
+            current.pause_reason = None;
+            current.live_approved = false;
+            current.approved_connection_id = None;
+            current.rebound_soft_pause = false;
             current.in_flight_write_op = None;
         }
     }
@@ -393,6 +659,9 @@ impl SessionManager {
         if process_still_alive {
             current.connection_stale = true;
             current.active_connection_id = None;
+            current.live_approved = false;
+            current.approved_connection_id = None;
+            current.rebound_soft_pause = false;
             current.in_flight_write_op = None;
         } else {
             self.ownership = None;
@@ -408,15 +677,28 @@ impl SessionManager {
             // Preserve UserTakeover if human already took over; never downgrade UserTakeover to Paused.
             if current.control_state != SessionState::UserTakeover {
                 current.control_state = SessionState::Paused;
+                current.pause_reason = Some(PauseReason::OwnerPause);
             }
+            current.live_approved = false;
+            current.approved_connection_id = None;
+            current.rebound_soft_pause = false;
             current.in_flight_write_op = None;
         }
         Ok(new_epoch)
     }
 
     /// Resumes a `Paused` session (owner only).
-    /// Per docs/03: a model/bridge CANNOT unilaterally clear `UserTakeover` via `desktop_control(resume)`.
-    pub fn resume_paused(&mut self, caller: &CallerCard) -> Result<u64, OwnershipError> {
+    /// - `UserTakeover` can NEVER be cleared unilaterally by the model.
+    /// - Repeated `resume` on an already-`Active` live connection is a no-op (`AlreadyActive`, zero epoch bump).
+    /// - A soft-rebound `Paused` session (`rebound_soft_pause == true`) may ONLY be resumed by its original
+    ///   approved live connection; a different connection or disconnected caller is rejected WITHOUT touching
+    ///   the original slot so the original live connection can still resume cleanly.
+    pub fn resume_paused(
+        &mut self,
+        caller: &CallerCard,
+        connection_id: Option<u64>,
+        disconnected: bool,
+    ) -> Result<ResumeOutcome, OwnershipError> {
         if self.remote_hold {
             return Err(OwnershipError {
                 code: ErrorCode::UserControl,
@@ -429,22 +711,124 @@ impl SessionManager {
             });
         }
         self.verify_owner(caller)?;
-        if let Some(current) = &self.ownership {
-            if current.control_state == SessionState::UserTakeover {
-                return Err(OwnershipError {
-                    code: ErrorCode::UserControl,
-                    next: NextHint::ObserveAfterResume,
-                    message: "Model cannot unilaterally clear human takeover; wait for explicit user approval or call release to end this session.".into(),
-                    owner: self.public_owner_summary(),
-                });
+
+        let (control_state, rebound_soft_pause, connection_stale, active_cid) = {
+            let current = self.ownership.as_ref().expect("verified owner");
+            (
+                current.control_state,
+                current.rebound_soft_pause,
+                current.connection_stale,
+                current.active_connection_id,
+            )
+        };
+        let conn_mismatch = matches!(
+            (active_cid, connection_id),
+            (Some(act), Some(req)) if act != req
+        );
+
+        match control_state {
+            SessionState::UserTakeover => Err(OwnershipError {
+                code: ErrorCode::UserControl,
+                next: NextHint::ObserveAfterResume,
+                message: "Model cannot unilaterally clear human takeover; wait for explicit user approval or call release to end this session.".into(),
+                owner: self.public_owner_summary(),
+            }),
+            SessionState::Active => {
+                if conn_mismatch {
+                    return Err(OwnershipError {
+                        code: ErrorCode::Busy,
+                        next: NextHint::WaitOwner,
+                        message: "Another live connection with the same caller identity currently holds this active session.".into(),
+                        owner: self.public_owner_summary(),
+                    });
+                }
+                if !connection_stale {
+                    return Ok(ResumeOutcome::AlreadyActive(self.current_epoch()));
+                }
+                if disconnected {
+                    return Err(OwnershipError {
+                        code: ErrorCode::UserControl,
+                        next: NextHint::ObserveAfterResume,
+                        message: "Owning connection is disconnected; reconnect or release this session first.".into(),
+                        owner: self.public_owner_summary(),
+                    });
+                }
+                let new_epoch = self.bump_epoch();
+                if let Some(current) = &mut self.ownership {
+                    current.connection_stale = false;
+                    current.active_connection_id = connection_id;
+                    current.live_approved = false;
+                    current.approved_connection_id = None;
+                    current.rebound_soft_pause = false;
+                }
+                Ok(ResumeOutcome::StandardResume(new_epoch))
             }
+            SessionState::Paused => {
+                if rebound_soft_pause {
+                    if conn_mismatch {
+                        return Err(OwnershipError {
+                            code: ErrorCode::Busy,
+                            next: NextHint::WaitOwner,
+                            message: "Soft-paused session belongs to another live connection of the same caller; original slot preserved.".into(),
+                            owner: self.public_owner_summary(),
+                        });
+                    }
+                    if disconnected || !self.can_rebind_on_resume(caller, connection_id) {
+                        return Err(OwnershipError {
+                            code: ErrorCode::UserControl,
+                            next: NextHint::ObserveAfterResume,
+                            message: "Soft-paused session can only be resumed on its original live approved connection; release and request fresh confirmation if disconnected.".into(),
+                            owner: self.public_owner_summary(),
+                        });
+                    }
+                    let prev_epoch = self.current_epoch();
+                    let new_epoch = self.bump_epoch();
+                    if let Some(current) = &mut self.ownership {
+                        current.control_state = SessionState::Active;
+                        current.pause_reason = None;
+                        current.rebound_soft_pause = false;
+                        current.connection_stale = false;
+                    }
+                    return Ok(ResumeOutcome::SoftRebind {
+                        prev_epoch,
+                        new_epoch,
+                    });
+                }
+
+                if conn_mismatch {
+                    return Err(OwnershipError {
+                        code: ErrorCode::Busy,
+                        next: NextHint::WaitOwner,
+                        message: "Paused session belongs to another connection of the same caller.".into(),
+                        owner: self.public_owner_summary(),
+                    });
+                }
+                if disconnected || connection_stale || self.require_explicit_regrant {
+                    return Err(OwnershipError {
+                        code: ErrorCode::UserControl,
+                        next: NextHint::ObserveAfterResume,
+                        message: "Session requires release and explicit human confirmation before resuming.".into(),
+                        owner: self.public_owner_summary(),
+                    });
+                }
+                let new_epoch = self.bump_epoch();
+                if let Some(current) = &mut self.ownership {
+                    current.control_state = SessionState::Active;
+                    current.pause_reason = None;
+                    current.live_approved = false;
+                    current.approved_connection_id = None;
+                    current.rebound_soft_pause = false;
+                    current.connection_stale = false;
+                }
+                Ok(ResumeOutcome::StandardResume(new_epoch))
+            }
+            SessionState::Idle | SessionState::StaleOwner => Err(OwnershipError {
+                code: ErrorCode::NotOwner,
+                next: NextHint::FixRequest,
+                message: "No active desktop control session is currently held.".into(),
+                owner: None,
+            }),
         }
-        let new_epoch = self.bump_epoch();
-        if let Some(current) = &mut self.ownership {
-            current.control_state = SessionState::Active;
-            current.connection_stale = false;
-        }
-        Ok(new_epoch)
     }
 
     /// Explicit user-approved resume (invoked by local control bar / Winter user confirmation).
@@ -462,8 +846,11 @@ impl SessionManager {
         }
         self.verify_owner(caller)?;
         let new_epoch = self.bump_epoch();
+        self.require_explicit_regrant = false;
         if let Some(current) = &mut self.ownership {
             current.control_state = SessionState::Active;
+            current.pause_reason = None;
+            current.rebound_soft_pause = false;
             current.connection_stale = false;
         }
         Ok(new_epoch)
@@ -530,13 +917,22 @@ mod tests {
         assert_eq!(sm.pause(&caller_b).unwrap_err().code, ErrorCode::Busy);
         assert_eq!(sm.release(&caller_b).unwrap_err().code, ErrorCode::Busy);
 
-        // Owner can pause & resume Paused state
+        // Owner can pause & resume Paused state; repeated resume on Active does not bump epoch
         let ep2 = sm.pause(&caller_a).unwrap();
         assert!(ep2 > ep1);
         assert_eq!(sm.state(), SessionState::Paused);
-        let ep3 = sm.resume_paused(&caller_a).unwrap();
+        let ResumeOutcome::StandardResume(ep3) =
+            sm.resume_paused(&caller_a, Some(1), false).unwrap()
+        else {
+            panic!("expected StandardResume");
+        };
         assert!(ep3 > ep2);
         assert_eq!(sm.state(), SessionState::Active);
+        assert_eq!(
+            sm.resume_paused(&caller_a, Some(1), false).unwrap(),
+            ResumeOutcome::AlreadyActive(ep3),
+            "repeated resume on Active must not bump epoch"
+        );
 
         // Human takeover cannot be downgraded by pause or cleared by model resume_paused
         sm.mark_user_takeover();
@@ -544,7 +940,7 @@ mod tests {
         sm.pause(&caller_a).unwrap();
         assert_eq!(sm.state(), SessionState::UserTakeover);
         assert_eq!(
-            sm.resume_paused(&caller_a).unwrap_err().code,
+            sm.resume_paused(&caller_a, Some(1), false).unwrap_err().code,
             ErrorCode::UserControl
         );
 
@@ -606,11 +1002,83 @@ mod tests {
             ErrorCode::UserControl
         );
 
-        // Releasing remote hold returns to Idle without restoring prior session
+        // Releasing remote hold returns to Idle without restoring prior session,
+        // while keeping explicit regrant latch active for the next claim.
         sm.set_remote_hold(false, None);
         assert!(!sm.is_remote_held());
         assert_eq!(sm.state(), SessionState::Idle);
         assert!(!sm.is_owner(&caller_a));
         assert!(!provider.is_held());
+        assert!(sm.requires_explicit_regrant());
+    }
+
+    #[test]
+    fn soft_rebind_continuity_requires_approved_same_connection_and_survives_only_unknown_pause() {
+        let provider = Arc::new(LocalTestMutexProvider::new());
+        let mut sm = SessionManager::new(provider);
+        let caller = CallerCard::new("antigravity", "conv-soft", None, true);
+
+        let ep1 = sm.ensure_active_for_caller(&caller, Some(10)).unwrap();
+        assert!(!sm.can_soft_rebind_on_unknown(), "unapproved session cannot soft-rebind");
+        sm.confirm_live_approved(&caller, ep1);
+        assert!(sm.can_soft_rebind_on_unknown());
+
+        // Unknown pause marks eligible for soft rebind only after backend confirmation
+        let ep_p = sm.pause_on_unknown_in_flight();
+        assert_eq!(sm.pause_reason(), Some(PauseReason::UnknownInFlight));
+        assert!(!sm.can_rebind_on_resume(&caller, Some(10)));
+        assert!(sm.mark_soft_pause_rebound(&caller, ep_p));
+        assert!(sm.can_rebind_on_resume(&caller, Some(10)));
+        assert!(
+            !sm.can_rebind_on_resume(&caller, Some(99)),
+            "different connection id must NOT inherit soft rebind"
+        );
+        assert!(
+            !sm.can_rebind_on_resume(&caller, None),
+            "missing connection id must NOT bypass active live connection binding"
+        );
+        assert_eq!(sm.can_owner_resume(&caller, Some(10)), Some(true));
+        assert_eq!(sm.can_owner_resume(&caller, Some(99)), Some(false));
+
+        // Second bridge with same caller identity trying ensure_active or resume while soft-paused
+        // must be rejected WITHOUT wiping the original connection slot!
+        assert_eq!(
+            sm.ensure_active_for_caller(&caller, Some(99)).unwrap_err().code,
+            ErrorCode::UserControl
+        );
+        assert_eq!(
+            sm.resume_paused(&caller, Some(99), false).unwrap_err().code,
+            ErrorCode::Busy
+        );
+        assert!(
+            sm.can_rebind_on_resume(&caller, Some(10)),
+            "original live connection must still be eligible after second-bridge interference"
+        );
+        assert!(matches!(
+            sm.resume_paused(&caller, Some(10), false).unwrap(),
+            ResumeOutcome::SoftRebind { .. }
+        ));
+
+        // Explicit owner pause must NEVER inherit soft rebind
+        let _ = sm.pause(&caller).unwrap();
+        assert_eq!(sm.pause_reason(), Some(PauseReason::OwnerPause));
+        assert!(!sm.can_rebind_on_resume(&caller, Some(10)));
+
+        // Different business connection id severs continuity and bumps epoch
+        let ResumeOutcome::StandardResume(ep_r) =
+            sm.resume_paused(&caller, Some(10), false).unwrap()
+        else {
+            panic!("expected StandardResume after explicit OwnerPause");
+        };
+        sm.confirm_live_approved(&caller, ep_r);
+        let ep_switched = sm.ensure_active_for_caller(&caller, Some(20)).unwrap();
+        assert!(ep_switched > ep_r);
+        assert!(!sm.can_soft_rebind_on_unknown());
+
+        // Takeover latches require_explicit_regrant across release
+        sm.mark_user_takeover();
+        assert!(sm.requires_explicit_regrant());
+        sm.release(&caller).unwrap();
+        assert!(sm.requires_explicit_regrant());
     }
 }

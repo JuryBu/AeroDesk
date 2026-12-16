@@ -19,6 +19,8 @@ const CROP_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAAAAABX3VL4AAAAEUlEQVR4
 
 struct SimulatedDesktop {
     editor: SimNotepadBackend,
+    rebinds: Mutex<Vec<(u64, u64)>>,
+    stops: AtomicUsize,
     launches: Mutex<Vec<LaunchAppRequest>>,
     observed: AtomicUsize,
     clicks: Mutex<Vec<ResolvedScreenPoint>>,
@@ -28,6 +30,8 @@ impl SimulatedDesktop {
     fn new() -> Self {
         Self {
             editor: SimNotepadBackend::new(),
+            rebinds: Mutex::default(),
+            stops: AtomicUsize::new(0),
             launches: Mutex::default(),
             observed: AtomicUsize::new(0),
             clicks: Mutex::default(),
@@ -41,6 +45,7 @@ impl SimulatedDesktop {
             pid: 5555,
             app: APP.into(),
             title: "隔离草稿编辑器".into(),
+            non_activating: false,
             focused: true,
             bounds: [-400, 80, 8, 9],
         }
@@ -67,8 +72,25 @@ impl DesktopBackend for SimulatedDesktop {
     ) -> LaunchAppResult {
         assert!(!disconnect.is_triggered());
         self.launches.lock().unwrap().push(request.clone());
+        if request.operation_id == "uncertain-window" {
+            return LaunchAppResult {
+                ok: false,
+                post_observe: None,
+                skill_hints: Vec::new(),
+                phase: ActionPhase::Unknown,
+                effect: ActionEffect::Unverified,
+                window: None,
+                reused: false,
+                control_epoch: Some(control_epoch),
+                code: Some(aerodesk_protocol::ErrorCode::OutcomeUnknown),
+                message: Some("尚未看到启动后的窗口".into()),
+                next: Some(aerodesk_protocol::NextHint::CheckOperationDiff),
+                owner: None,
+            };
+        }
         LaunchAppResult {
             ok: true,
+            post_observe: None,
             skill_hints: Vec::new(),
             phase: ActionPhase::Succeeded,
             effect: ActionEffect::Confirmed,
@@ -90,6 +112,9 @@ impl DesktopBackend for SimulatedDesktop {
             skill_hints: Vec::new(),
             windows: vec![Self::window()],
             tray_items: Vec::new(),
+            tray_total: 0,
+            tray_omitted: 0,
+            windows_omitted: 0,
             control_epoch: Some(control_epoch),
             code: None,
             message: None,
@@ -99,13 +124,25 @@ impl DesktopBackend for SimulatedDesktop {
     }
 
     fn observe(&self, request: &ObserveRequest, control_epoch: u64) -> ObserveResult {
-        assert_eq!(request.window_id.as_deref(), Some(WINDOW_ID));
+        if request.window_id.is_none() {
+            assert_eq!(request.view, ObserveView::Both);
+            assert!(!self.clicks.lock().unwrap().is_empty());
+        } else {
+            assert_eq!(request.window_id.as_deref(), Some(WINDOW_ID));
+        }
         self.observed.fetch_add(1, Ordering::SeqCst);
         let mut observed = self.editor.observe(request, control_epoch);
         observed.window = Some(Self::window());
         if request.view == ObserveView::Image {
-            observed.snapshot_id = Some(IMAGE_SNAPSHOT_ID.into());
             observed.elements.clear();
+        } else {
+            observed.elements[0].bounds = [-398, 83, 4, 6];
+            observed.elements[0].focused = !self.clicks.lock().unwrap().is_empty();
+        }
+        if matches!(request.view, ObserveView::Image | ObserveView::Both) {
+            if request.view == ObserveView::Image {
+                observed.snapshot_id = Some(IMAGE_SNAPSHOT_ID.into());
+            }
             observed.image = Some(ImagePayload {
                 image_id: FRAME_IMAGE_ID.into(),
                 mime_type: "image/png".into(),
@@ -115,9 +152,6 @@ impl DesktopBackend for SimulatedDesktop {
                 scale: [2.0, 3.0],
                 data_base64: FRAME_PNG.into(),
             });
-        } else {
-            observed.elements[0].bounds = [-398, 83, 4, 6];
-            observed.elements[0].focused = !self.clicks.lock().unwrap().is_empty();
         }
         observed
     }
@@ -192,7 +226,14 @@ impl DesktopBackend for SimulatedDesktop {
         }
     }
 
-    fn emergency_stop_and_release_keys(&self, _new_epoch: u64) {}
+    fn rebind_epoch(&self, old: u64, new: u64) -> bool {
+        self.rebinds.lock().unwrap().push((old, new));
+        true
+    }
+
+    fn emergency_stop_and_release_keys(&self, _new_epoch: u64) {
+        self.stops.fetch_add(1, Ordering::SeqCst);
+    }
 
     fn set_glow_state(&self, state: GlowVisualState) {
         self.editor.set_glow_state(state);
@@ -263,6 +304,48 @@ fn with_simulated_pipe(
 }
 
 #[test]
+fn real_pipe_unknown_launch_resumes_on_the_original_connection_without_replaying() {
+    let backend = Arc::new(SimulatedDesktop::new());
+    with_simulated_pipe(backend.clone(), |paths, client| {
+        let mut bridge = Bridge::start(client.clone(), paths, "fixture-resume");
+        let query = json!({"window_id":WINDOW_ID, "view":"both"});
+        let seen = bridge.call("desktop_observe", query.clone());
+        assert_eq!(seen["ok"], true, "{seen}");
+        let launch = json!({"operation_id":"uncertain-window","app":APP});
+        let first = bridge.call("desktop_launch_app", launch.clone());
+        assert_eq!(first["phase"], "unknown", "{first}");
+        let mut other = Bridge::start(client, paths, "fixture-resume");
+        let blocked = other.call("desktop_observe", query.clone());
+        assert_eq!(blocked["ok"], false, "{blocked}");
+        assert!(blocked.get("image").is_none());
+        let foreign = other.call("desktop_status", json!({}));
+        assert_ne!(foreign["can_resume"], true, "{foreign}");
+        let denied = other.call("desktop_control", json!({"action":"resume"}));
+        assert_eq!(denied["ok"], false, "{denied}");
+        other.end();
+        let status = bridge.call("desktop_status", json!({"operation_id":"uncertain-window"}));
+        assert_eq!(status["pause_reason"], "unknown_in_flight", "{status}");
+        assert_eq!(status["can_resume"], true, "{status}");
+        let resumed = bridge.call("desktop_control", json!({"action":"resume"}));
+        assert_eq!(resumed["ok"], true, "{resumed}");
+        let again = bridge.call("desktop_launch_app", launch);
+        assert_eq!(again["phase"], "unknown", "{again}");
+        assert_eq!(backend.launches.lock().unwrap().len(), 1);
+        let bindings = backend.rebinds.lock().unwrap().clone();
+        assert_eq!(bindings.len(), 2, "{bindings:?}");
+        let initial = bindings[0].0;
+        assert_eq!(bindings, [(initial, initial + 1), (initial + 1, initial + 2)]);
+        assert_eq!(backend.stops.load(Ordering::SeqCst), 0);
+        let observed = bridge.call("desktop_observe", query);
+        assert_eq!(observed["ok"], true, "{observed}");
+        let released = bridge.call("desktop_control", json!({"action":"release"}));
+        assert_eq!(released["ok"], true, "{released}");
+        assert_eq!(backend.stops.load(Ordering::SeqCst), 1);
+        bridge
+    });
+}
+
+#[test]
 fn real_pipe_launch_reply_lost_reopen_checks_original_without_resending() {
     let backend = Arc::new(SimulatedDesktop::new());
     let forwarded = Arc::new(AtomicUsize::new(0));
@@ -310,20 +393,30 @@ fn real_pipe_launch_reply_lost_reopen_checks_original_without_resending() {
     assert_eq!(launches[0].app, APP);
 }
 
+fn text_only_result(reply: &Value) -> Value {
+    let payload = reply["content"].as_array().unwrap().last().unwrap();
+    assert_eq!(payload["type"], "text");
+    let text = payload["text"].as_str().unwrap();
+    let result: Value = serde_json::from_str(text).expect("last text block must be usable JSON");
+    assert!(!text.contains("data_base64"));
+    result
+}
+
 fn assert_image_reply(reply: &Value, image_id: &str, size: [u32; 2], origin: [i32; 2], data: &str) {
     let content = reply["content"].as_array().unwrap();
-    assert_eq!(content.len(), 2, "{reply}");
+    assert_eq!(content.len(), 3, "{reply}");
     assert_eq!(content[0]["type"], "text");
     assert_eq!(
         content[1],
         json!({"type":"image", "mimeType":"image/png", "data":data})
     );
     let result = &reply["structuredContent"];
+    assert_eq!(text_only_result(reply)["image"], result["image"]);
     assert_eq!(result["ok"], true, "{result}");
     assert_eq!(
         result["image"],
         json!({
-            "image_id":image_id, "mime_type":"image/png", "width":size[0], "height":size[1],
+            "image_id":image_id, "width":size[0], "height":size[1],
             "virtual_origin":origin, "scale":[2.0, 3.0]
         })
     );
@@ -392,6 +485,71 @@ fn occupied_desktop_denies_window_observation_and_action_on_a_second_pipe() {
 }
 
 #[test]
+fn real_pipe_combined_frame_and_editor_can_be_used_without_an_extra_observe() {
+    let backend = Arc::new(SimulatedDesktop::new());
+    with_simulated_pipe(backend.clone(), |paths, client| {
+        let mut bridge = Bridge::start(client, paths, "fixture-combined");
+        let launch = json!({
+            "operation_id":"fixture-combined-launch", "app":APP, "post_observe":"both"
+        });
+        let check_combined = |reply: &Value, focused: bool| {
+            assert_eq!(reply["content"].as_array().unwrap().len(), 3, "{reply}");
+            assert_eq!(reply["content"][1]["type"], "image");
+            assert_eq!(reply["content"][1]["data"], FRAME_PNG);
+            assert_eq!(reply.to_string().matches(FRAME_PNG).count(), 1);
+            let result = text_only_result(reply);
+            assert_eq!(result, reply["structuredContent"]);
+            let snapshot = &result["post_observe"];
+            let window = snapshot.get("window").unwrap_or(&result["window"]);
+            assert_eq!(window["window_id"], WINDOW_ID);
+            assert_eq!(snapshot["snapshot_id"], "s8");
+            assert_eq!(snapshot["image"]["image_id"], FRAME_IMAGE_ID);
+            assert_eq!(snapshot["elements"][0]["ref"], "@s8:e2");
+            assert_eq!(snapshot["elements"][0]["focused"], focused);
+            assert_eq!(snapshot["elements"][0]["value_preview"], "");
+        };
+        let launched = bridge.call_reply("desktop_launch_app", launch.clone());
+        check_combined(&launched, false);
+        let repeated = bridge.call_reply("desktop_launch_app", launch);
+        assert!(repeated["structuredContent"].get("post_observe").is_none());
+        assert!(!repeated.to_string().contains(FRAME_PNG));
+        assert_eq!(backend.launches.lock().unwrap().len(), 1);
+        assert_eq!(backend.observed.load(Ordering::SeqCst), 1);
+        let focus = bridge.call_reply(
+            "desktop_act_batch",
+            json!({
+                "operation_id":"fixture-combined-focus", "post_observe":"both",
+                "steps":[{"action":"click","button":"left","count":1,
+                    "target":{"image_id":text_only_result(&launched)["post_observe"]["image"]["image_id"],"x":2,"y":1}}]
+            }),
+        );
+        check_combined(&focus, true);
+        let draft = "未提交的草稿";
+        let written = bridge.call(
+            "desktop_act_batch",
+            json!({
+                "operation_id":"fixture-combined-draft",
+                "steps":[{"action":"type_text",
+                    "target":{"ref":text_only_result(&focus)["post_observe"]["elements"][0]["ref"]},
+                    "text":draft, "before":{"value_equals":""}, "expect":{"value_equals":draft}}]
+            }),
+        );
+        assert_eq!(written["effect"], "confirmed", "{written}");
+        assert_eq!(backend.observed.load(Ordering::SeqCst), 2);
+        assert_eq!(backend.clicks.lock().unwrap().len(), 1);
+        assert_eq!(*backend.editor.buffer.lock().unwrap(), draft);
+        let observed = bridge.call_reply(
+            "desktop_observe",
+            json!({"window_id":WINDOW_ID,"view":"both"}),
+        );
+        assert_image_reply(&observed, FRAME_IMAGE_ID, [4, 3], [-400, 80], FRAME_PNG);
+        assert_eq!(observed["structuredContent"]["elements"][0]["value_preview"], draft);
+        assert_eq!(text_only_result(&observed)["elements"][0]["value_preview"], draft);
+        bridge
+    });
+}
+
+#[test]
 fn real_pipe_phase1b_lists_eight_tools_and_reads_back_one_conditional_draft() {
     let backend = Arc::new(SimulatedDesktop::new());
     with_simulated_pipe(backend.clone(), |paths, client| {
@@ -451,7 +609,11 @@ fn real_pipe_phase1b_lists_eight_tools_and_reads_back_one_conditional_draft() {
         assert_eq!(launched["phase"], "succeeded", "{launched}");
         assert_eq!(launched["effect"], "confirmed", "{launched}");
         assert_eq!(launched["reused"], false, "{launched}");
-        assert_eq!(launched["window"], json!(SimulatedDesktop::window()));
+        let mut visible = json!(SimulatedDesktop::window());
+        let fields = visible.as_object_mut().unwrap();
+        fields.remove("hwnd");
+        fields.remove("pid");
+        assert_eq!(launched["window"], visible);
         {
             let launches = backend.launches.lock().unwrap();
             assert_eq!(launches.len(), 1);
@@ -460,7 +622,8 @@ fn real_pipe_phase1b_lists_eight_tools_and_reads_back_one_conditional_draft() {
             assert_eq!(launches[0].document.as_deref(), Some(DOCUMENT));
         }
 
-        let windows = bridge.call("desktop_windows", json!({"query":APP}));
+        let listing = bridge.call_reply("desktop_windows", json!({"query":APP}));
+        let windows = text_only_result(&listing);
         assert_eq!(windows["ok"], true, "{windows}");
         assert_eq!(windows["windows"], json!([launched["window"]]));
         let window_id = windows["windows"][0]["window_id"].as_str().unwrap();

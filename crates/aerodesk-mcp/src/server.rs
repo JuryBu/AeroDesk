@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -9,7 +10,8 @@ use aerodesk_protocol::{
     ActionPhase, AuthorizationScope, CallerCard, ControlAction, ControlRequest, DataPaths,
     DisconnectSignal, ErrorCode, HelloParams, HelloResult, IpcChannelKind, IpcRequest,
     IpcResponse, LaunchAppRequest, LaunchAppResult, NextHint, ObserveRequest, ObserveResult,
-    OperationRecordSummary, PipeClientFactory, PipeConnection, PipeError, SkillAction, SkillHint,
+    OperationRecordSummary, PipeClientFactory, PipeConnection, PipeError, PostObserveSnapshot,
+    SkillAction, SkillHint,
     SkillRequest, SkillResult, SkillStatus, StatusRequest, StatusResult, WindowsRequest,
     WindowsResult, ZoomRequest, ZoomResult, MCP_SERVER_NAME, PROTOCOL_VERSION,
 };
@@ -65,6 +67,9 @@ pub struct McpStdioServer {
     next_ipc_id: u64,
     last_ocr_available: bool,
     last_capabilities: Vec<String>,
+    /// Session-level dedup of already-surfaced `(norm_app, skill_id, version)` hints so repeated
+    /// observations on the same app do not spam identical long hint paragraphs every turn.
+    surfaced_skills: HashSet<(String, String, u64)>,
 }
 
 impl McpStdioServer {
@@ -80,7 +85,19 @@ impl McpStdioServer {
             next_ipc_id: 1,
             last_ocr_available: false,
             last_capabilities: Vec::new(),
+            surfaced_skills: HashSet::new(),
         }
+    }
+
+    fn dedup_skill_hints(&mut self, app_key: &str, hints: &mut Vec<SkillHint>) {
+        if hints.is_empty() {
+            return;
+        }
+        let norm_app = app_key.trim().to_ascii_lowercase();
+        hints.retain(|h| {
+            self.surfaced_skills
+                .insert((norm_app.clone(), h.skill_id.clone(), h.version))
+        });
     }
 
     fn is_eof(&self) -> bool {
@@ -633,20 +650,28 @@ impl McpStdioServer {
                             let mut text = if res.tray_items.is_empty() {
                                 format!("已列出 {} 个窗口。", res.windows.len())
                             } else {
-                                let has_unbound_tray = res
-                                    .tray_items
-                                    .iter()
-                                    .any(|t| t.app.is_none() && t.hidden_window_id.is_none());
+                                let has_unbound_tray = res.tray_items.iter().any(|t| {
+                                    !t.wakeable && t.app.is_none() && t.hidden_window_id.is_none()
+                                });
                                 let mut s = format!(
                                     "已列出 {} 个窗口、{} 个托盘/任务栏项。",
                                     res.windows.len(),
                                     res.tray_items.len()
                                 );
                                 if has_unbound_tray {
-                                    s.push_str(" 注：未带 app/hidden_window_id 的托盘项不可 focus，请改用 desktop_launch_app 按应用名唤醒。");
+                                    s.push_str(" 注：未带 wakeable=true 的托盘项不可直接 focus，可先用 query 查精确窗口或改用 desktop_launch_app。");
                                 }
                                 s
                             };
+                            if res.windows.iter().any(|w| w.non_activating) {
+                                text.push_str(" 含非激活悬浮窗（non_activating=true），请直接带其 window_id 调 desktop_observe，勿 focus。");
+                            }
+                            if res.tray_omitted > 0 || res.windows_omitted > 0 {
+                                if let Some(msg) = res.message.as_deref() {
+                                    text.push(' ');
+                                    text.push_str(msg);
+                                }
+                            }
                             append_skill_hints(&mut text, &res.skill_hints);
                             text
                         } else if res.code == Some(ErrorCode::Busy) {
@@ -749,8 +774,14 @@ impl McpStdioServer {
                             img.data_base64.clear();
                         }
                         let summary = if zoomed.ok {
+                            let dim_note = zoomed
+                                .image
+                                .as_ref()
+                                .filter(|i| i.width > 0 && i.height > 0)
+                                .map(|i| format!("（{}x{}）", i.width, i.height))
+                                .unwrap_or_default();
                             let mut text = format!(
-                                "已从快照 `{}` 裁出局部放大图 `{}`。",
+                                "已从快照 `{}` 裁出局部放大图 `{}`{dim_note}。",
                                 zoomed.snapshot_id.as_deref().unwrap_or("-"),
                                 zoomed
                                     .image
@@ -760,6 +791,19 @@ impl McpStdioServer {
                             );
                             if zoomed.copied_to_clipboard {
                                 text.push_str(" 已复制到剪贴板，可直接 Ctrl+V 粘贴。");
+                            }
+                            if let Some(msg) = zoomed
+                                .message
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|m| !m.is_empty())
+                            {
+                                text.push(' ');
+                                text.push_str(msg);
+                            } else if !parsed.copy_to_clipboard
+                                && (parsed.region[2] < 160 || parsed.region[3] < 64)
+                            {
+                                text.push_str(" 注意：切细条会消耗上下文且影响辨字，整页字小请改调 desktop_observe(max_edge=1920)。");
                             }
                             text
                         } else {
@@ -882,20 +926,25 @@ impl McpStdioServer {
         match self.send_on_business(req) {
             Ok(resp) => {
                 if let Some(val) = resp.result {
-                    if let Ok(res) = serde_json::from_value::<LaunchAppResult>(val.clone()) {
+                    if let Ok(mut res) = serde_json::from_value::<LaunchAppResult>(val.clone()) {
                         if matches!(
                             res.phase,
                             ActionPhase::Succeeded | ActionPhase::Failed | ActionPhase::Cancelled
                         ) {
                             self.op_store.mark_resolved(&op_id);
                         }
-                        let summary = if res.ok {
+                        let image_block = take_post_observe_image(&mut res.post_observe);
+                        let mut summary = if res.ok {
                             let win_title = res
                                 .window
                                 .as_ref()
                                 .map(|w| w.title.as_str())
                                 .unwrap_or(&parsed.app);
-                            let mut text = if res.reused {
+                            let non_activating =
+                                res.window.as_ref().is_some_and(|w| w.non_activating);
+                            let mut text = if non_activating {
+                                format!("已核实可见非激活悬浮工具窗「{win_title}」（不切前台）；请按其 window_id 直接观察或点击。")
+                            } else if res.reused {
                                 format!("已复用并激活窗口「{win_title}」。")
                             } else {
                                 format!("已启动并核实窗口「{win_title}」就绪。")
@@ -907,7 +956,13 @@ impl McpStdioServer {
                                 .clone()
                                 .unwrap_or_else(|| "启动应用未完成，请核对后重试。".into())
                         };
-                        return mcp_tool_reply(summary, val, None, false);
+                        append_post_observe_summary(&mut summary, res.post_observe.as_ref());
+                        return mcp_tool_reply(
+                            summary,
+                            serde_json::to_value(res).unwrap(),
+                            image_block,
+                            false,
+                        );
                     }
                     return mcp_tool_reply("已返回启动应用结果。", val, None, false);
                 }
@@ -1057,7 +1112,7 @@ impl McpStdioServer {
                             }
                         }
 
-                        let summary = if let Some(op) = st.operation.as_ref() {
+                        let mut summary = if let Some(op) = st.operation.as_ref() {
                             format!(
                                 "AeroDesk 在线；操作 `{}` 当前状态：{:?} / {:?}。",
                                 op.operation_id, op.phase, op.effect
@@ -1074,6 +1129,18 @@ impl McpStdioServer {
                         } else {
                             "AeroDesk 在线，桌面当前空闲待命。".into()
                         };
+                        if st.can_resume == Some(true) {
+                            if st.pause_reason.as_deref() == Some("unknown_in_flight") {
+                                summary.push_str(
+                                    " 可在原业务连接调 desktop_control(resume) 原位恢复并重新观察。",
+                                );
+                            } else {
+                                summary.push_str(" 可调 desktop_control(resume) 恢复并重新观察。");
+                            }
+                        }
+                        if queried_op_id.is_some() {
+                            st.capabilities.clear();
+                        }
                         return mcp_tool_reply(
                             summary,
                             serde_json::to_value(st).unwrap(),
@@ -1116,6 +1183,8 @@ impl McpStdioServer {
                     owner: None,
                     operation: None,
                     pending_operations: pending,
+                    can_resume: None,
+                    pause_reason: None,
                     code: Some(code),
                     message: Some(msg),
                     next: Some(next),
@@ -1195,17 +1264,76 @@ impl McpStdioServer {
                             img.data_base64.clear();
                         }
                         let summary = if obs.ok {
+                            let win_app = obs
+                                .window
+                                .as_ref()
+                                .map(|w| w.app.clone())
+                                .unwrap_or_default();
+                            self.dedup_skill_hints(&win_app, &mut obs.skill_hints);
                             let win_title = obs
                                 .window
                                 .as_ref()
                                 .map(|w| w.title.as_str())
                                 .unwrap_or("当前窗口");
-                            let mut text = format!(
-                                "已获取快照 `{}`（窗口：{}，控件 {} 项）。",
-                                obs.snapshot_id.as_deref().unwrap_or("-"),
-                                win_title,
-                                obs.elements.len()
-                            );
+                            let is_non_active_image_only = obs
+                                .window
+                                .as_ref()
+                                .is_some_and(|w| w.non_activating || !w.focused)
+                                && obs.elements.is_empty()
+                                && obs.image.is_some();
+                            let img_info = obs.image.as_ref().map(|i| {
+                                let scaled = (i.scale[0] - 1.0).abs() > 0.05
+                                    || (i.scale[1] - 1.0).abs() > 0.05;
+                                let dim = if i.width > 0 && i.height > 0 {
+                                    if scaled {
+                                        format!(
+                                            " {}x{}（图坐标 0..{}x0..{}，勿填屏幕 bounds）",
+                                            i.width, i.height, i.width, i.height
+                                        )
+                                    } else {
+                                        format!(" {}x{}", i.width, i.height)
+                                    }
+                                } else {
+                                    String::new()
+                                };
+                                (i.image_id.as_str(), dim, i.width, i.height, scaled)
+                            });
+                            let mut text = if is_non_active_image_only {
+                                let (img_id, dim, w, h, scaled) = img_info
+                                    .as_ref()
+                                    .map(|(id, d, w, h, s)| (*id, d.as_str(), *w, *h, *s))
+                                    .unwrap_or(("-", "", 0, 0, false));
+                                let clarity = if scaled || h >= 800 || w >= 1200 {
+                                    "；字小请用同 window_id 提高 max_edge 重观，勿切细条 zoom"
+                                } else {
+                                    ""
+                                };
+                                format!(
+                                    "已不抢焦获取非激活窗「{win_title}」纯图快照 `{}`（图 `{img_id}`{dim}；非激活窗无控件树，可直接按图坐标点击，勿重调 tree 观察{clarity}）。",
+                                    obs.snapshot_id.as_deref().unwrap_or("-")
+                                )
+                            } else if let Some((img_id, dim, _, _, _)) = img_info {
+                                format!(
+                                    "已获取快照 `{}`（窗口：{}，控件 {} 项，截图 `{img_id}`{dim}）。",
+                                    obs.snapshot_id.as_deref().unwrap_or("-"),
+                                    win_title,
+                                    obs.elements.len()
+                                )
+                            } else {
+                                format!(
+                                    "已获取快照 `{}`（窗口：{}，控件 {} 项）。",
+                                    obs.snapshot_id.as_deref().unwrap_or("-"),
+                                    win_title,
+                                    obs.elements.len()
+                                )
+                            };
+                            if obs.truncated && !obs.elements.is_empty() {
+                                if parsed.detail == aerodesk_protocol::DetailLevel::Full {
+                                    text.push_str(" 控件扫描已达上限仍有省略，请滚动或缩小目标后重观。");
+                                } else {
+                                    text.push_str(" 控件有截断，缺目标请调 detail='full'（画面已清可传 view='tree' 免重传图）。");
+                                }
+                            }
                             if let Some(url) = obs
                                 .page_url
                                 .as_deref()
@@ -1213,7 +1341,7 @@ impl McpStdioServer {
                                 .filter(|u| !u.is_empty())
                             {
                                 text.push_str(" 当前页面：");
-                                text.push_str(url);
+                                text.push_str(&compact_url_for_summary(url));
                                 text.push('。');
                             }
                             if obs.copied_to_clipboard {
@@ -1277,11 +1405,7 @@ impl McpStdioServer {
             Ok(p) => p,
             Err(e) => {
                 let err_str = e.to_string();
-                let hint = if err_str.contains("OperationTarget") || err_str.contains("ActStep") {
-                    " 提示：唤醒窗口/托盘 item_id 请用 {\"action\":\"focus\",\"window_id\":\"...\"}；click/type_text 的 target 请用 {\"ref\":\"@sN:eM\"}（click 另支持 {\"image_id\":\"...\",\"x\":0,\"y\":0}）。"
-                } else {
-                    ""
-                };
+                let hint = " 模板：切窗/唤醒 {\"action\":\"focus\",\"window_id\":\"...\"}；控件优先 {\"action\":\"invoke\",\"target\":{\"ref\":\"@sN:eM\"}} 或 click 加 prefer_control:true；图点 {\"action\":\"click\",\"target\":{\"image_id\":\"...\",\"x\":0,\"y\":0}}；整段写值 {\"action\":\"set_value\",\"target\":{\"ref\":\"@sN:eM\"},\"value\":\"...\"}；键入 {\"action\":\"type_text\",\"target\":{\"ref\":\"@sN:eM\"},\"text\":\"...\"}。";
                 return mcp_tool_reply(
                     format!("desktop_act_batch 参数有误，未执行任何桌面写入：{err_str}{hint}"),
                     json!({
@@ -1415,25 +1539,7 @@ impl McpStdioServer {
                         {
                             self.op_store.mark_resolved(&op_id);
                         }
-                        let image_block = res
-                            .post_observe
-                            .as_ref()
-                            .and_then(|po| po.image.as_ref())
-                            .filter(|img| !img.data_base64.is_empty())
-                            .map(|img| {
-                                json!({
-                                    "type": "image",
-                                    "data": img.data_base64,
-                                    "mimeType": img.mime_type
-                                })
-                            });
-                        if let Some(img) = res
-                            .post_observe
-                            .as_mut()
-                            .and_then(|po| po.image.as_mut())
-                        {
-                            img.data_base64.clear();
-                        }
+                        let image_block = take_post_observe_image(&mut res.post_observe);
                         let mut summary = if res.code == Some(ErrorCode::ConfirmationRequired) {
                             let target_desc = res
                                 .confirmation
@@ -1464,11 +1570,29 @@ impl McpStdioServer {
                                     )
                                 }
                                 (ActionPhase::Submitted, ActionEffect::Unverified) => {
-                                    format!(
-                                        "操作 `{}` 已提交给系统但尚无目标结果证据，已停在第 {} 步并保留当前会话，请先核实目标，切勿重复执行。",
-                                        res.operation_id,
-                                        res.stopped_at.unwrap_or(1)
-                                    )
+                                    let stopped = res.stopped_at.unwrap_or(1);
+                                    match res.post_observe.as_ref() {
+                                        Some(po)
+                                            if po.image.is_some() && !po.elements.is_empty() =>
+                                        {
+                                            format!(
+                                                "操作 `{}` 第 {} 步已提交给系统，效果待核实，后续步骤未执行。请直接查看随附截图与新 `@ref` 核实，不要重复本步。",
+                                                res.operation_id, stopped
+                                            )
+                                        }
+                                        Some(po)
+                                            if po.image.is_some() || !po.elements.is_empty() =>
+                                        {
+                                            format!(
+                                                "操作 `{}` 第 {} 步已提交给系统，效果待核实，后续步骤未执行。请先查看随附观察核实，不要重复本步。",
+                                                res.operation_id, stopped
+                                            )
+                                        }
+                                        _ => format!(
+                                            "操作 `{}` 已提交给系统但尚无目标结果证据，已停在第 {} 步并保留当前会话，请先用 desktop_observe 核实目标，切勿重复执行。",
+                                            res.operation_id, stopped
+                                        ),
+                                    }
                                 }
                                 (ActionPhase::Cancelled, ActionEffect::Partial) => {
                                     "已立刻让出控制，第一步仅写入了一部分，请重新核对后再决定后续动作。"
@@ -1486,30 +1610,7 @@ impl McpStdioServer {
                                     .unwrap_or_else(|| format!("操作 `{}` 未完成。", res.operation_id)),
                             }
                         };
-                        if let Some(po) = res.post_observe.as_ref() {
-                            let win_title = po
-                                .window
-                                .as_ref()
-                                .map(|w| w.title.as_str())
-                                .unwrap_or("当前窗口");
-                            summary.push_str(&format!(
-                                "\n附带终态快照 `{}`（窗口：{}，控件 {} 项）。",
-                                po.snapshot_id,
-                                win_title,
-                                po.elements.len()
-                            ));
-                            if let Some(url) = po
-                                .page_url
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|u| !u.is_empty())
-                            {
-                                summary.push_str(" 当前页面：");
-                                summary.push_str(url);
-                                summary.push('。');
-                            }
-                            append_skill_hints(&mut summary, &po.skill_hints);
-                        }
+                        append_post_observe_summary(&mut summary, res.post_observe.as_ref());
                         return mcp_tool_reply(
                             summary,
                             serde_json::to_value(res).unwrap(),
@@ -1757,15 +1858,31 @@ impl McpStdioServer {
             Err(reply) => return reply,
         };
         let id = self.alloc_ipc_id();
+        // `resume` travels on the persistent business pipe so the daemon can verify same-owner +
+        // same-live-connection continuity for in-place rebind; `stop`/`pause`/`release` keep using
+        // the independent fast-lane control pipe so emergency stop never queues behind writes.
+        let use_business = parsed.action == ControlAction::Resume;
         let req = IpcRequest {
             id,
             method: "desktop_control".into(),
             params: serde_json::to_value(&parsed).unwrap(),
             caller: Some(self.config.caller.clone()),
-            channel: IpcChannelKind::Control,
+            channel: if use_business {
+                IpcChannelKind::Business
+            } else {
+                IpcChannelKind::Control
+            },
         };
 
-        match self.send_on_control(req) {
+        if matches!(parsed.action, ControlAction::Release | ControlAction::Stop) {
+            self.surfaced_skills.clear();
+        }
+        let send_res = if use_business {
+            self.send_on_business(req)
+        } else {
+            self.send_on_control(req)
+        };
+        match send_res {
             Ok(resp) => {
                 if let Some(val) = resp.result {
                     let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
@@ -1833,6 +1950,11 @@ fn extract_control_tool_call(line: &str) -> Option<(Value, Value)> {
         return None;
     }
     let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    // Keep `resume` on the persistent business connection so the daemon verifies same live connection.
+    // `pause`, `stop`, `release` (and invalid actions) stay on the independent fast-lane control pipe.
+    if args.get("action").and_then(Value::as_str) == Some("resume") {
+        return None;
+    }
     Some((id.clone(), args))
 }
 
@@ -2013,15 +2135,225 @@ fn append_skill_hints(summary: &mut String, hints: &[SkillHint]) {
     }
 }
 
-/// Builds a clean MCP `tools/call` result with concise Markdown text + structuredContent.
+/// Extracts the base64 image block from an optional `post_observe` snapshot and clears
+/// `data_base64` in-place so `structuredContent` never duplicates raw image bytes.
+fn take_post_observe_image(post_observe: &mut Option<PostObserveSnapshot>) -> Option<Value> {
+    let po = post_observe.as_mut()?;
+    let img = po.image.as_mut()?;
+    if img.data_base64.is_empty() {
+        return None;
+    }
+    let block = json!({
+        "type": "image",
+        "data": img.data_base64,
+        "mimeType": img.mime_type
+    });
+    img.data_base64.clear();
+    Some(block)
+}
+
+/// Appends concise post-observe metadata (snapshot id, elements count, image dimensions, URL, skill hints)
+/// to an action/launch text summary.
+fn append_post_observe_summary(summary: &mut String, post_observe: Option<&PostObserveSnapshot>) {
+    let Some(po) = post_observe else {
+        return;
+    };
+    let mut parts = Vec::new();
+    if !po.elements.is_empty() {
+        parts.push(format!("控件 {} 项", po.elements.len()));
+    }
+    if let Some(img) = po.image.as_ref() {
+        parts.push(format!("截图 `{}` {}x{}", img.image_id, img.width, img.height));
+    }
+    if parts.is_empty() {
+        summary.push_str(&format!(" 已附带终态快照 `{}`。", po.snapshot_id));
+    } else {
+        summary.push_str(&format!(
+            " 已附带终态快照 `{}`（{}）。",
+            po.snapshot_id,
+            parts.join("，")
+        ));
+    }
+    if let Some(url) = po
+        .page_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    {
+        summary.push_str(" 当前页面：");
+        summary.push_str(&compact_url_for_summary(url));
+        summary.push('。');
+    }
+    append_skill_hints(summary, &po.skill_hints);
+}
+
+/// Recursively removes any `data_base64` key from a structured JSON value so raw image bytes
+/// can NEVER leak back into `structuredContent` or the machine-readable JSON TextContent block
+/// (covering observe, zoom, post_observe, and raw fallback replies alike).
+fn strip_base64_recursively(val: &mut Value) {
+    match val {
+        Value::Object(map) => {
+            map.remove("data_base64");
+            for v in map.values_mut() {
+                strip_base64_recursively(v);
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                strip_base64_recursively(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Shortens long query strings (`?` + >24 chars) for the human summary in `content[0]`
+/// while keeping the full exact `page_url` untouched in the structured JSON payload.
+fn compact_url_for_summary(url: &str) -> String {
+    if let Some(q_idx) = url.find('?') {
+        let query_part = &url[q_idx + 1..];
+        if query_part.chars().count() > 24 {
+            let prefix: String = query_part.chars().take(24).collect();
+            return format!("{}?{prefix}…", &url[..q_idx]);
+        }
+    }
+    url.to_string()
+}
+
+/// Lossless MCP outbound compaction applied BEFORE building both `content[last]` and
+/// `structuredContent` (guaranteeing 100% parity for text-only MCP hosts):
+/// - strips internal-only fields never accepted by any MCP tool (`hwnd`, `pid`, `mime_type`,
+///   tray `bounds`/`chevron_bounds`, default `virtual_origin: [0, 0]`, default `scale: [1.0, 1.0]`,
+///   and `post_observe.window` ONLY when identical to top-level `window`),
+/// - removes redundant `aria_role` synonyms while preserving `selected: false` and `execution_attempts`,
+/// - preserves non-default `scale`/`virtual_origin`, `window_id`, `non_activating`, `wakeable`,
+///   `@ref`, `invokable`, `value_preview: ""`, `editable`, `focused`, `truncated`, `bounds`,
+///   `image_id`, `width`, `height`, `code`, `next`, `evidence`, and `confirmation`.
+fn compact_mcp_structured(val: &mut Value) {
+    strip_base64_recursively(val);
+    let Some(root) = val.as_object_mut() else {
+        return;
+    };
+
+    fn slim_window(w: &mut Value) {
+        if let Some(m) = w.as_object_mut() {
+            m.remove("hwnd");
+            m.remove("pid");
+        }
+    }
+    fn slim_image(img: &mut Value) {
+        if let Some(m) = img.as_object_mut() {
+            m.remove("mime_type");
+            let is_default_origin = m
+                .get("virtual_origin")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.len() == 2
+                        && arr[0].as_i64() == Some(0)
+                        && arr[1].as_i64() == Some(0)
+                });
+            if is_default_origin {
+                m.remove("virtual_origin");
+            }
+            let is_default_scale = m
+                .get("scale")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.len() == 2
+                        && arr[0].as_f64().is_some_and(|s| (s - 1.0).abs() < 1e-6)
+                        && arr[1].as_f64().is_some_and(|s| (s - 1.0).abs() < 1e-6)
+                });
+            if is_default_scale {
+                m.remove("scale");
+            }
+        }
+    }
+    fn slim_elements(elems: &mut Value) {
+        let Some(arr) = elems.as_array_mut() else {
+            return;
+        };
+        for el in arr {
+            let Some(m) = el.as_object_mut() else {
+                continue;
+            };
+            let role = m
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if let Some(aria) = m.get("aria_role").and_then(Value::as_str) {
+                let redundant = matches!(
+                    (role.as_str(), aria),
+                    ("Button", "button")
+                        | ("Edit", "textbox")
+                        | ("Hyperlink", "link")
+                        | ("TabItem", "tab")
+                        | ("CheckBox", "checkbox")
+                );
+                if redundant {
+                    m.remove("aria_role");
+                }
+            }
+        }
+    }
+
+    if let Some(w) = root.get_mut("window") {
+        slim_window(w);
+    }
+    let top_window_norm = root.get("window").cloned();
+    if let Some(wins) = root.get_mut("windows").and_then(Value::as_array_mut) {
+        for w in wins {
+            slim_window(w);
+        }
+    }
+    if let Some(trays) = root.get_mut("tray_items").and_then(Value::as_array_mut) {
+        for t in trays {
+            if let Some(tm) = t.as_object_mut() {
+                tm.remove("bounds");
+                tm.remove("chevron_bounds");
+            }
+        }
+    }
+    if let Some(img) = root.get_mut("image") {
+        slim_image(img);
+    }
+    if let Some(elems) = root.get_mut("elements") {
+        slim_elements(elems);
+    }
+    if let Some(po) = root.get_mut("post_observe").and_then(Value::as_object_mut) {
+        if let Some(pw) = po.get_mut("window") {
+            slim_window(pw);
+        }
+        if let (Some(top_w), Some(po_w)) = (top_window_norm.as_ref(), po.get("window")) {
+            if top_w == po_w {
+                po.remove("window");
+            }
+        }
+        if let Some(img) = po.get_mut("image") {
+            slim_image(img);
+        }
+        if let Some(elems) = po.get_mut("elements") {
+            slim_elements(elems);
+        }
+    }
+}
+
+/// Builds a clean MCP `tools/call` result carrying:
+/// - `content[0]`: concise human-readable summary & proactive hints,
+/// - optional `content[1]`: native MCP `image` content block,
+/// - final `TextContent` block: pure deserializable compact JSON (zero `data_base64`) so hosts that
+///   ignore MCP `structuredContent` still receive every `window_id`, `@ref`, `image_id`, `bounds`, and `next`,
+/// - `structuredContent`: identical base64-stripped structured JSON for 2025-06-18-aware clients.
 /// Expected business outcomes (`busy`, `user_control`, `outcome_unknown`, `daemon_offline`, etc.)
 /// keep `isError: false`; true protocol / invalid-params / internal errors retain `isError: true`.
 fn mcp_tool_reply(
     summary: impl Into<String>,
-    structured: Value,
+    mut structured: Value,
     image_block: Option<Value>,
     is_error: bool,
 ) -> Value {
+    compact_mcp_structured(&mut structured);
+    let compact_json = serde_json::to_string(&structured).unwrap_or_else(|_| "{}".into());
     let mut content = vec![json!({
         "type": "text",
         "text": summary.into()
@@ -2029,6 +2361,10 @@ fn mcp_tool_reply(
     if let Some(img) = image_block {
         content.push(img);
     }
+    content.push(json!({
+        "type": "text",
+        "text": compact_json
+    }));
     json!({
         "isError": is_error,
         "content": content,

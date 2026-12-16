@@ -7,7 +7,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetClassLongW, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo,
     GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsHungAppWindow,
     IsIconic, IsWindowVisible, WindowFromPoint, GA_PARENT, GA_ROOT, GCW_ATOM, GUITHREADINFO,
-    GWL_EXSTYLE, GWL_STYLE, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
+    GWL_EXSTYLE, GWL_STYLE, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT,
 };
 
 mod activate;
@@ -186,6 +187,43 @@ fn contains(bounds: [i32; 4], point: [i32; 2]) -> bool {
         && relative_y < i64::from(bounds[3])
 }
 
+fn root_at([x, y]: [i32; 2]) -> Option<HWND> {
+    let under = unsafe { WindowFromPoint(POINT { x, y }) };
+    if under.is_invalid() {
+        return None;
+    }
+    let root = unsafe { GetAncestor(under, GA_ROOT) };
+    (!root.is_invalid()).then_some(root)
+}
+
+fn blocking_window_hint(
+    original: u64,
+    blocker: &WindowSummary,
+    point: [i32; 2],
+    verified_root: u64,
+) -> Option<String> {
+    if original == blocker.hwnd
+        || blocker.hwnd == 0
+        || blocker.hwnd != verified_root
+        || !contains(blocker.bounds, point)
+        || aerodesk_protocol::is_hard_forbidden_process_name(&blocker.app)
+    {
+        return None;
+    }
+    let title: String = blocker.title.trim().chars().filter(|&ch| {
+        !ch.is_control() && !matches!(ch, '「' | '」' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    }).take(48).collect();
+    if title.is_empty() {
+        return None;
+    }
+    let hint = if blocker.non_activating {
+        "用 desktop_observe 指定该 window_id 查看遮挡窗，勿切焦"
+    } else {
+        "用 desktop_windows 核对遮挡窗"
+    };
+    Some(format!("当前点位被「{title}」遮挡（window_id={}）。{hint}，处理后重新观察原窗", blocker.window_id))
+}
+
 impl Target {
     pub fn foreground() -> Result<Self, String> {
         let handle = unsafe { GetForegroundWindow() };
@@ -221,6 +259,19 @@ impl Target {
 
     pub(crate) fn is_non_activating_tool(&self) -> bool {
         self.non_activating_tool
+    }
+
+    /// Strict qualification for reusing or confirming a non-activating floating tool window inside
+    /// `desktop_launch_app` (requires topmost + toolwindow + noactivate + non-click-through).
+    pub(super) fn is_strict_launch_tool(&self) -> bool {
+        if !self.non_activating_tool {
+            return false;
+        }
+        let exstyle = unsafe { GetWindowLongW(self.handle(), GWL_EXSTYLE) } as u32;
+        (exstyle & WS_EX_NOACTIVATE.0) != 0
+            && (exstyle & WS_EX_TOOLWINDOW.0) != 0
+            && (exstyle & WS_EX_TOPMOST.0) != 0
+            && (exstyle & WS_EX_TRANSPARENT.0) == 0
     }
 
     pub fn current(&self, require_focus: bool) -> bool {
@@ -266,6 +317,27 @@ impl Target {
         same_target
             && (under == handle || unsafe { GetAncestor(under, GA_ROOT) } == handle)
             && self.current(false)
+    }
+
+    pub(crate) fn obstruction_at(&self, point: [i32; 2]) -> Option<String> {
+        if !contains(self.window.bounds, point) || !self.current(false) {
+            return None;
+        }
+        let root = root_at(point)?;
+        if root == self.handle() || thread_and_pid(root).1 == std::process::id() {
+            return None;
+        }
+        let style = unsafe { GetWindowLongW(root, GWL_EXSTYLE) } as u32;
+        if style & WS_EX_TRANSPARENT.0 != 0
+            || !(catalog::offered(root) || catalog::offered_floating_tool(root))
+        {
+            return None;
+        }
+        let blocker = Self::from_handle(root).ok()?;
+        if !blocker.same_instance() || rect(root) != Some(blocker.window.bounds) || !self.current(false) {
+            return None;
+        }
+        blocking_window_hint(self.key.hwnd, &blocker.window, point, root_at(point)?.0 as u64)
     }
 
     fn is_embedded_webview2_child(&self, under: HWND, point: [i32; 2]) -> bool {
@@ -373,6 +445,7 @@ impl Target {
             app: process.app.clone(),
             title: title_str,
             focused: unsafe { GetForegroundWindow() } == handle,
+            non_activating: non_activating_tool,
             bounds,
         };
         let target = Self {
@@ -410,6 +483,31 @@ impl Target {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_stable_distinct_and_visible_blocker_gets_a_scoped_hint() {
+        let mut blocker = WindowSummary {
+            window_id: "w-test".into(),
+            hwnd: 11,
+            pid: 42,
+            app: "fixture-monitor.exe".into(),
+            title: "诊断\n面板\u{202e}".into(),
+            focused: false,
+            non_activating: true,
+            bounds: [-200, 11, 101, 33],
+        };
+        let point = [-150, 25];
+        let hint = blocking_window_hint(10, &blocker, point, 11).unwrap();
+        assert!(hint.contains("「诊断面板」") && hint.contains("window_id=w-test"));
+        assert!(hint.contains("desktop_observe") && hint.contains("勿切焦"));
+        assert!(blocking_window_hint(11, &blocker, point, 11).is_none());
+        assert!(blocking_window_hint(10, &blocker, point, 12).is_none());
+        assert!(blocking_window_hint(10, &blocker, [-99, 25], 11).is_none());
+        blocker.non_activating = false;
+        assert!(blocking_window_hint(10, &blocker, point, 11).unwrap().contains("desktop_windows"));
+        blocker.app = "KeePassXC.exe".into();
+        assert!(blocking_window_hint(10, &blocker, point, 11).is_none());
+    }
 
     #[test]
     fn window_id_distinguishes_process_birth_and_class() {

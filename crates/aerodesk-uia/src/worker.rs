@@ -1,4 +1,4 @@
-use crate::native::{unknown, NativeUia};
+use crate::native::{unknown, NativeUia, WriteStage};
 use aerodesk_protocol::{
     BeforeCondition, ElementRef, Evidence, ExpectCondition, UiElementSummary, WindowSummary,
     MAX_JSONL_LINE_BYTES,
@@ -71,7 +71,7 @@ enum Reply {
     Ready,
     Snapshot(Inspection),
     Text(String),
-    WriteReady { request_id: u64 },
+    WriteReady { request_id: u64, stage: WriteStage },
     Controlled(Evidence),
     Probed(UiElementSummary),
     Rejected(String),
@@ -80,6 +80,7 @@ enum Reply {
 #[derive(Serialize, Deserialize)]
 struct WriteDecision {
     request_id: u64,
+    stage: WriteStage,
     remaining: Option<Duration>,
 }
 
@@ -87,10 +88,11 @@ impl WriteDecision {
     fn accepted_until(
         self,
         request_id: u64,
+        stage: WriteStage,
         ready_at: Instant,
         now: Instant,
     ) -> io::Result<Option<Instant>> {
-        if self.request_id != request_id {
+        if self.request_id != request_id || self.stage != stage {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(self
@@ -133,12 +135,13 @@ fn request_write(
     input: &mut impl BufRead,
     output: &mut impl Write,
     request_id: u64,
+    stage: WriteStage,
 ) -> io::Result<Option<Instant>> {
     let ready_at = Instant::now();
-    send(output, &Reply::WriteReady { request_id })?;
+    send(output, &Reply::WriteReady { request_id, stage })?;
     receive::<WriteDecision>(input)?
         .ok_or(io::ErrorKind::UnexpectedEof)?
-        .accepted_until(request_id, ready_at, Instant::now())
+        .accepted_until(request_id, stage, ready_at, Instant::now())
 }
 
 fn receive_reply(output: &mut impl BufRead) -> io::Result<Reply> {
@@ -149,30 +152,43 @@ fn exchange_ipc(
     input: &mut impl Write,
     output: &mut impl BufRead,
     query: &Query,
-    approve: impl FnOnce() -> Option<Instant>,
+    mut approve: impl FnMut() -> Option<Instant>,
 ) -> io::Result<Reply> {
     let write_request = query.write_request();
+    let can_focus = matches!(query, Query::Control { action, .. } if action == "set_value");
     send(input, query)?;
-    let (reply, allowed) = match receive_reply(output)? {
-        Reply::WriteReady { request_id } if write_request == Some(request_id) => {
-            let remaining = approve()
-                .and_then(|deadline| deadline.checked_duration_since(Instant::now()))
-                .filter(|remaining| !remaining.is_zero());
-            let decision = WriteDecision {
-                request_id,
-                remaining,
-            };
-            send(input, &decision)?;
-            (receive_reply(output)?, remaining.is_some())
+    let mut decision = None;
+    loop {
+        match receive_reply(output)? {
+            Reply::WriteReady { request_id, stage } => {
+                let in_order = match (decision, stage) {
+                    (None, WriteStage::Focus) => can_focus,
+                    (None | Some((WriteStage::Focus, true)), WriteStage::Execute) => true,
+                    _ => false,
+                };
+                if write_request != Some(request_id) || !in_order {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                let remaining = approve()
+                    .and_then(|deadline| deadline.checked_duration_since(Instant::now()))
+                    .filter(|remaining| !remaining.is_zero());
+                send(
+                    input,
+                    &WriteDecision {
+                        request_id,
+                        stage,
+                        remaining,
+                    },
+                )?;
+                decision = Some((stage, remaining.is_some()));
+            }
+            Reply::Controlled(_)
+                if write_request.is_some() && decision != Some((WriteStage::Execute, true)) =>
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            reply => return Ok(reply),
         }
-        reply => (reply, false),
-    };
-    match reply {
-        Reply::WriteReady { .. } => Err(io::ErrorKind::InvalidData.into()),
-        Reply::Controlled(_) if write_request.is_some() && !allowed => {
-            Err(io::ErrorKind::InvalidData.into())
-        }
-        reply => Ok(reply),
     }
 }
 
@@ -230,7 +246,7 @@ fn serve_worker(input: &mut impl BufRead, output: &mut impl Write) -> Result<(),
                             value.as_deref(),
                             before.as_ref(),
                             expect.as_ref(),
-                            || match request_write(input, output, request_id) {
+                            |stage| match request_write(input, output, request_id, stage) {
                                 Ok(Some(deadline)) => Ok(deadline),
                                 Ok(None) => Err(unknown("控件写入未获许可或许可已超时")),
                                 Err(error) => {
@@ -780,20 +796,22 @@ mod tests {
     #[test]
     fn wrong_request_and_read_only_queries_never_receive_write_approval() {
         let cases = [
-            (control_query(8, "invoke"), 7),
-            (control_query(8, "check"), 8),
-            (Query::Probe { point: None }, 8),
+            (control_query(8, "invoke"), 7, WriteStage::Execute),
+            (control_query(8, "invoke"), 8, WriteStage::Focus),
+            (control_query(8, "check"), 8, WriteStage::Execute),
+            (Query::Probe { point: None }, 8, WriteStage::Execute),
             (
                 Query::Read {
                     target: ElementRef::parse("@s1:e1").unwrap(),
                     require_focus: false,
                 },
                 8,
+                WriteStage::Execute,
             ),
         ];
-        for (query, request_id) in cases {
+        for (query, request_id, stage) in cases {
             let mut replies = Vec::new();
-            send(&mut replies, &Reply::WriteReady { request_id }).unwrap();
+            send(&mut replies, &Reply::WriteReady { request_id, stage }).unwrap();
             let mut outgoing = Vec::new();
             let result = exchange_ipc(&mut outgoing, &mut replies.as_slice(), &query, || {
                 panic!("不应请求写入许可")
@@ -824,9 +842,37 @@ mod tests {
     }
 
     #[test]
+    fn focus_permission_alone_cannot_confirm_a_value_write() {
+        let mut replies = Vec::new();
+        send(
+            &mut replies,
+            &Reply::WriteReady {
+                request_id: 9,
+                stage: WriteStage::Focus,
+            },
+        )
+        .unwrap();
+        send(&mut replies, &Reply::Controlled(Evidence::default())).unwrap();
+        let result = exchange_ipc(
+            &mut Vec::new(),
+            &mut replies.as_slice(),
+            &control_query(9, "set_value"),
+            || Some(Instant::now() + Duration::from_secs(5)),
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
     fn takeover_before_ready_sends_stop_and_cannot_confirm_a_write() {
         let mut replies = Vec::new();
-        send(&mut replies, &Reply::WriteReady { request_id: 9 }).unwrap();
+        send(
+            &mut replies,
+            &Reply::WriteReady {
+                request_id: 9,
+                stage: WriteStage::Execute,
+            },
+        )
+        .unwrap();
         send(&mut replies, &Reply::Controlled(Evidence::default())).unwrap();
         let mut outgoing = Vec::new();
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -850,9 +896,56 @@ mod tests {
     }
 
     #[test]
+    fn address_focus_needs_a_separate_permit_and_cannot_confirm_value_on_takeover() {
+        for takeover in [false, true] {
+            let mut replies = Vec::new();
+            for stage in [WriteStage::Focus, WriteStage::Execute] {
+                send(
+                    &mut replies,
+                    &Reply::WriteReady {
+                        request_id: 9,
+                        stage,
+                    },
+                )
+                .unwrap();
+            }
+            send(&mut replies, &Reply::Controlled(Evidence::default())).unwrap();
+            let mut outgoing = Vec::new();
+            let mut checks = 0;
+            let result = exchange_ipc(
+                &mut outgoing,
+                &mut replies.as_slice(),
+                &control_query(9, "set_value"),
+                || {
+                    checks += 1;
+                    (!takeover || checks == 1).then(|| Instant::now() + Duration::from_secs(5))
+                },
+            );
+            assert_eq!(checks, 2);
+            assert_eq!(result.is_ok(), !takeover);
+            let mut sent = outgoing.as_slice();
+            assert!(receive::<Query>(&mut sent).unwrap().is_some());
+            let focus = receive::<WriteDecision>(&mut sent).unwrap().unwrap();
+            let value = receive::<WriteDecision>(&mut sent).unwrap().unwrap();
+            assert!(sent.is_empty());
+            assert_eq!(focus.stage, WriteStage::Focus);
+            assert!(focus.remaining.is_some());
+            assert_eq!(value.stage, WriteStage::Execute);
+            assert_eq!(value.remaining.is_some(), !takeover);
+        }
+    }
+
+    #[test]
     fn queued_and_delivered_late_approvals_both_expire() {
         let mut replies = Vec::new();
-        send(&mut replies, &Reply::WriteReady { request_id: 10 }).unwrap();
+        send(
+            &mut replies,
+            &Reply::WriteReady {
+                request_id: 10,
+                stage: WriteStage::Execute,
+            },
+        )
+        .unwrap();
         send(&mut replies, &Reply::Rejected("已停止".into())).unwrap();
         let mut outgoing = Vec::new();
         let expired = Instant::now();
@@ -873,20 +966,34 @@ mod tests {
         for (now, accepted) in [(ready_at, Some(deadline)), (deadline, None)] {
             let decision = WriteDecision {
                 request_id: 10,
+                stage: WriteStage::Execute,
                 remaining: Some(remaining),
             };
             assert_eq!(
-                decision.accepted_until(10, ready_at, now).unwrap(),
+                decision
+                    .accepted_until(10, WriteStage::Execute, ready_at, now)
+                    .unwrap(),
                 accepted
             );
         }
         let old_decision = WriteDecision {
             request_id: 9,
+            stage: WriteStage::Execute,
             remaining: Some(remaining),
         };
-        assert!(old_decision.accepted_until(10, ready_at, ready_at).is_err());
+        assert!(old_decision
+            .accepted_until(10, WriteStage::Execute, ready_at, ready_at)
+            .is_err());
+        let focus_decision = WriteDecision {
+            request_id: 10,
+            stage: WriteStage::Focus,
+            remaining: Some(remaining),
+        };
+        assert!(focus_decision
+            .accepted_until(10, WriteStage::Execute, ready_at, ready_at)
+            .is_err());
         let mut empty: &[u8] = &[];
-        assert!(request_write(&mut empty, &mut Vec::new(), 10).is_err());
+        assert!(request_write(&mut empty, &mut Vec::new(), 10, WriteStage::Execute).is_err());
     }
 
     #[test]
@@ -894,7 +1001,14 @@ mod tests {
         let mut replies = Vec::new();
         let mut requests = Vec::new();
         for _ in 0..2 {
-            send(&mut replies, &Reply::WriteReady { request_id: 11 }).unwrap();
+            send(
+                &mut replies,
+                &Reply::WriteReady {
+                    request_id: 11,
+                    stage: WriteStage::Execute,
+                },
+            )
+            .unwrap();
             send(&mut requests, &control_query(11, "invoke")).unwrap();
         }
 

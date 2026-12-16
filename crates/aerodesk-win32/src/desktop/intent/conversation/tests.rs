@@ -77,6 +77,7 @@ struct Probe {
     checks: usize,
     transfer: bool,
     covered: bool,
+    center_failure: Option<&'static str>,
 }
 
 #[test]
@@ -177,6 +178,9 @@ impl Accessibility for Probe {
         active: &dyn Fn() -> bool,
     ) -> Result<Evidence, String> {
         assert!(active());
+        if self.center_failure == Some(target.element_id.as_str()) {
+            return Err("stale_ref:无法核实控件中心，未按下".into());
+        }
         if self.transfer && target.element_id == "e2" {
             assert_eq!(action, ("check_at", None));
             return Ok(Evidence {
@@ -189,7 +193,7 @@ impl Accessibility for Probe {
             action,
             (
                 if self.transfer {
-                    "check_at"
+                    "check_heading"
                 } else {
                     "check_header"
                 },
@@ -247,6 +251,14 @@ fn transfer_preview_can_lose_focus_but_only_the_verified_button_can_send() {
     assert_eq!(recipient.as_deref(), Some("文件传输助手"));
     assert_eq!(reader.checks, 1);
     assert_eq!(verify(&mut reader, &items, &enter()).1, None);
+    for (node, label) in [("e2", "输入框"), ("e3", "会话标题")] {
+        reader.center_failure = Some(node);
+        let (failed, recipient) = verify(&mut reader, &items, &click());
+        let reason = failed.unwrap_err();
+        assert!(reason.starts_with("stale_ref:") && reason.contains(label));
+        assert!(recipient.is_none());
+    }
+    reader.center_failure = None;
     reader.covered = true;
     let (blocked, recipient) = verify(&mut reader, &items, &click());
     assert!(blocked.is_err() && recipient.is_none());
@@ -261,6 +273,13 @@ fn transfer_preview_can_lose_focus_but_only_the_verified_button_can_send() {
     items.pop();
     items[1].name = "同名会话副本".into();
     assert_eq!(verify(&mut reader, &items, &click()).1, None);
+}
+
+#[test]
+fn anchor_diagnostics_preserve_protection_and_unknown_codes() {
+    for reason in ["hard_forbidden:受保护的控件", "unknown:未获结果", "user_control:已接手"] {
+        assert_eq!(anchor_failure("原会话标题", reason.into()), reason);
+    }
 }
 
 #[test]

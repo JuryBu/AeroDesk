@@ -20,6 +20,10 @@ use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0
 
 use super::{mapped_span, Frame, PIXEL_BYTES};
 
+mod resample;
+
+use resample::downsample_bgr;
+
 pub(super) const DEFAULT_OVERVIEW_EDGE: u32 = 1_280;
 const JPEG_QUALITY: f32 = 0.82;
 const BGR_BYTES: usize = 3;
@@ -89,122 +93,6 @@ fn size_at(original: [u32; 2], max_edge: u32) -> [u32; 2] {
     original.map(|extent| {
         ((u64::from(extent) * u64::from(max_edge) + longest / 2) / longest).max(1) as u32
     })
-}
-
-#[derive(Clone, Copy)]
-struct SampleSpan {
-    start: usize,
-    end: usize,
-}
-
-impl SampleSpan {
-    fn for_pixel(index: usize, source_extent: usize) -> Self {
-        let start = index * source_extent;
-        Self {
-            start,
-            end: start + source_extent,
-        }
-    }
-
-    fn source_pixels(self, target_extent: usize) -> std::ops::Range<usize> {
-        self.start / target_extent..self.end.div_ceil(target_extent)
-    }
-
-    fn weight(self, source_index: usize, target_extent: usize) -> u64 {
-        let edge = source_index * target_extent;
-        (self.end.min(edge + target_extent) - self.start.max(edge)) as u64
-    }
-}
-
-fn average_strip(pixels: &[u8], original: [u32; 2], target: [u32; 2]) -> Result<Vec<u8>, String> {
-    let [source_width, source_height] = original.map(|extent| extent as usize);
-    let [target_width, target_height] = target.map(|extent| extent as usize);
-    let source_stride = source_width * PIXEL_BYTES;
-    if pixels.len() < source_stride * source_height {
-        return Err("原帧像素不足，不能生成概览".into());
-    }
-    let area = (source_width * source_height) as u64;
-    let columns: Vec<_> = (0..target_width)
-        .map(|column| SampleSpan::for_pixel(column, source_width))
-        .collect();
-    let mut reduced = Vec::new();
-    reduced
-        .try_reserve_exact(target_width * target_height * BGR_BYTES)
-        .map_err(|_| "不能为概览分配像素缓冲")?;
-    for row in 0..target_height {
-        let vertical = SampleSpan::for_pixel(row, source_height);
-        let covered_rows = vertical.source_pixels(target_height);
-        for &horizontal in &columns {
-            let covered_columns = horizontal.source_pixels(target_width);
-            let mut channels = [0u64; BGR_BYTES];
-            for source_row in covered_rows.clone() {
-                let row_weight = vertical.weight(source_row, target_height);
-                let row_start = source_row * source_stride;
-                for source_column in covered_columns.clone() {
-                    let weight = row_weight * horizontal.weight(source_column, target_width);
-                    let offset = row_start + source_column * PIXEL_BYTES;
-                    channels[0] += u64::from(pixels[offset]) * weight;
-                    channels[1] += u64::from(pixels[offset + 1]) * weight;
-                    channels[2] += u64::from(pixels[offset + 2]) * weight;
-                }
-            }
-            reduced.extend_from_slice(&channels.map(|sum| ((sum + area / 2) / area) as u8));
-        }
-    }
-    Ok(reduced)
-}
-
-fn downsample_bgr(pixels: &[u8], original: [u32; 2], target: [u32; 2]) -> Result<Vec<u8>, String> {
-    use windows::Win32::Graphics::Imaging::{
-        GUID_WICPixelFormat32bppBGR, IWICPalette, WICBitmapDitherTypeNone,
-        WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
-    };
-    let [width, height] = target;
-    let stride = original[0] * PIXEL_BYTES as u32;
-    if original.contains(&0)
-        || target.contains(&0)
-        || pixels.len() < stride as usize * original[1] as usize
-    {
-        return Err("原帧像素不足，不能生成概览".into());
-    }
-    if width.min(height) <= 16 {
-        return average_strip(pixels, original, target);
-    }
-    let fail = |error: WinError| format!("WIC 缩小概览失败：{error}");
-    let _com = ComScope::enter().map_err(fail)?;
-    let factory = wic_factory().map_err(fail)?;
-    let output_stride = width * BGR_BYTES as u32;
-    let mut reduced = vec![0; output_stride as usize * height as usize];
-    unsafe {
-        let source = factory
-            .CreateBitmapFromMemory(
-                original[0],
-                original[1],
-                &GUID_WICPixelFormat32bppBGR,
-                stride,
-                pixels,
-            )
-            .map_err(fail)?;
-        let scaler = factory.CreateBitmapScaler().map_err(fail)?;
-        scaler
-            .Initialize(&source, width, height, WICBitmapInterpolationModeFant)
-            .map_err(fail)?;
-        let converter = factory.CreateFormatConverter().map_err(fail)?;
-        converter
-            .Initialize(
-                &scaler,
-                &GUID_WICPixelFormat24bppBGR,
-                WICBitmapDitherTypeNone,
-                None::<&IWICPalette>,
-                0.0,
-                WICBitmapPaletteTypeCustom,
-            )
-            .map_err(fail)?;
-        converter
-            .CopyPixels(ptr::null(), output_stride, &mut reduced)
-            .map_err(fail)?;
-    }
-    Ok(reduced)
 }
 
 fn simple_background(pixels: &[u8]) -> bool {
@@ -418,11 +306,11 @@ fn encoded_bytes(
 
 #[cfg(test)]
 mod tests {
-    use std::{mem, time::Instant};
+    use std::{hint::black_box, mem, time::Instant};
 
     use windows::Win32::Graphics::Imaging::{
-        IWICPalette, WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom,
-        WICDecodeMetadataCacheOnLoad,
+        GUID_WICPixelFormat32bppBGR, IWICPalette, WICBitmapDitherTypeNone,
+        WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
     };
 
     use super::super::{Capture, Rect};
@@ -506,6 +394,121 @@ mod tests {
     }
 
     #[test]
+    fn fractional_overview_preserves_single_pixel_ui_separators() {
+        let frame = synthetic_frame([0, 0, 65, 49], |column, row| {
+            if column == 32 || row == 24 {
+                [0, 0, 0, 255]
+            } else {
+                [255, 128, 64, 0]
+            }
+        });
+        let reduced = downsample_bgr(&frame.pixels, [65, 49], [32, 24]).unwrap();
+        let pixel = |column: usize, row: usize| {
+            let offset = (row * 32 + column) * BGR_BYTES;
+            &reduced[offset..offset + BGR_BYTES]
+        };
+        assert_eq!(pixel(14, 10), [255, 128, 64]);
+        assert_eq!(pixel(15, 10), [192, 96, 48]);
+        assert_eq!(pixel(16, 10), [192, 96, 48]);
+        assert_eq!(pixel(14, 11), [193, 97, 48]);
+        assert_eq!(pixel(15, 11), [145, 73, 36]);
+        assert_eq!(pixel(31, 23), [255, 128, 64]);
+    }
+
+    fn wic_fant_reference(
+        pixels: &[u8],
+        original: [u32; 2],
+        [width, height]: [u32; 2],
+    ) -> Result<Vec<u8>, String> {
+        let fail = |error: WinError| error.to_string();
+        let _com = ComScope::enter().map_err(fail)?;
+        let factory = wic_factory().map_err(fail)?;
+        let stride = width * BGR_BYTES as u32;
+        let mut output = vec![0; stride as usize * height as usize];
+        unsafe {
+            let source = factory
+                .CreateBitmapFromMemory(
+                    original[0],
+                    original[1],
+                    &GUID_WICPixelFormat32bppBGR,
+                    original[0] * PIXEL_BYTES as u32,
+                    pixels,
+                )
+                .map_err(fail)?;
+            let scaler = factory.CreateBitmapScaler().map_err(fail)?;
+            scaler
+                .Initialize(&source, width, height, WICBitmapInterpolationModeFant)
+                .map_err(fail)?;
+            let converter = factory.CreateFormatConverter().map_err(fail)?;
+            converter
+                .Initialize(
+                    &scaler,
+                    &GUID_WICPixelFormat24bppBGR,
+                    WICBitmapDitherTypeNone,
+                    None::<&IWICPalette>,
+                    0.0,
+                    WICBitmapPaletteTypeCustom,
+                )
+                .map_err(fail)?;
+            converter
+                .CopyPixels(ptr::null(), stride, &mut output)
+                .map_err(fail)?;
+        }
+        Ok(output)
+    }
+
+    #[test]
+    #[ignore = "只在发布构建下单独运行，比较旧 WIC 与新路径的大图耗时及像素差"]
+    fn overview_resample_large_comparison() {
+        for (original, edge) in [([2560, 1549], 960), ([3840, 2160], 960), ([3840, 2160], 1280)] {
+            let target = size_at(original, edge);
+            let mut source = vec![0; original[0] as usize * original[1] as usize * PIXEL_BYTES];
+            for (index, pixel) in source.as_chunks_mut::<PIXEL_BYTES>().0.iter_mut().enumerate() {
+                let column = index % original[0] as usize;
+                let row = index / original[0] as usize;
+                *pixel = [(column * 7) as u8, (row * 3) as u8, (column ^ row) as u8, 255];
+            }
+            let (mean_delta, max_delta) = {
+                let previous = wic_fant_reference(&source, original, target).unwrap();
+                let current = downsample_bgr(&source, original, target).unwrap();
+                assert_eq!(current.len(), previous.len());
+                let mut total_delta = 0u64;
+                let mut max_delta = 0u8;
+                for (&left, &right) in current.iter().zip(&previous) {
+                    let delta = left.abs_diff(right);
+                    total_delta += u64::from(delta);
+                    max_delta = max_delta.max(delta);
+                }
+                (total_delta as f64 / current.len() as f64, max_delta)
+            };
+            let measure = |scaler: fn(&[u8], [u32; 2], [u32; 2]) -> Result<Vec<u8>, String>| {
+                let start = Instant::now();
+                let result = black_box(scaler(black_box(source.as_slice()), original, target).unwrap());
+                let elapsed = start.elapsed();
+                drop(result);
+                elapsed
+            };
+            let mut previous = Vec::new();
+            let mut current = Vec::new();
+            for sample in 0..7 {
+                if sample % 2 == 0 {
+                    previous.push(measure(wic_fant_reference));
+                    current.push(measure(downsample_bgr));
+                } else {
+                    current.push(measure(downsample_bgr));
+                    previous.push(measure(wic_fant_reference));
+                }
+            }
+            previous.sort_unstable();
+            current.sort_unstable();
+            eprintln!(
+                "{original:?} → {target:?} / 缩图中位数：旧 WIC {:?}，新路径 {:?}；像素通道差平均 {mean_delta:.3}，最大 {max_delta}",
+                previous[3], current[3],
+            );
+        }
+    }
+
+    #[test]
     fn small_overview_is_lossless_png_and_only_encodes_uncached_pixels() {
         let mut frame = synthetic_frame([-4, -5, 4, 2], |column, row| {
             if [column, row] == [0, 0] {
@@ -559,6 +562,43 @@ mod tests {
         eprintln!("简单界面：原图 {full} 字节，概览 {reduced} 字节 / {elapsed:?}");
         assert!(reduced < full);
         assert_eq!(decode_image(&overview).1, [1280, 669]);
+    }
+
+    #[test]
+    fn combined_overviews_preserve_point_and_crop_pixels_for_each_aspect_ratio() {
+        let default_edge = crate::capture::COMBINED_OVERVIEW_EDGE;
+        for (width, height, edge, shown, crop_size) in [
+            (1200, 1200, default_edge, [960, 960], 5),
+            (1200, 900, default_edge, [960, 720], 5),
+            (1536, 960, default_edge, [960, 600], 7),
+            (1536, 1024, default_edge, [960, 640], 7),
+            (1536, 960, 768, [768, 480], 8),
+        ] {
+            let bounds = [-1730, -544, width, height];
+            let mut frame = synthetic_frame(bounds, |column, row| {
+                [(column % 241) as u8, (row % 229) as u8, 70, 255]
+            });
+            let image = frame.overview_at("s1", edge).unwrap();
+            assert_eq!([image.width, image.height], shown);
+            let center = [image.width as i32 / 2, image.height as i32 / 2];
+            let original = [bounds[0] + width / 2, bounds[1] + height / 2];
+            assert_eq!(image.map_image_point_to_screen(center[0], center[1]).unwrap(), original);
+            let capture = Capture {
+                frame: Some(frame),
+                original: Some(("s1".into(), Instant::now())),
+                ..Capture::default()
+            };
+            let region = [center[0], center[1], 4, 4];
+            let crop = capture.zoom("s1", "z1".into(), region).unwrap();
+            assert_eq!(crop.virtual_origin, original);
+            let (format, size, pixels) = decode_image(&crop);
+            assert_eq!(format, GUID_ContainerFormatPng);
+            assert_eq!(size, [crop_size, crop_size]);
+            assert_eq!(pixels[..4], [(width / 2 % 241) as u8, (height / 2 % 229) as u8, 70, 255]);
+            let clipboard = capture.clipboard_image("s1", Some(region)).unwrap();
+            assert_eq!(u32::from_be_bytes(clipboard.png[16..20].try_into().unwrap()), crop_size);
+            assert_eq!(u32::from_be_bytes(clipboard.png[20..24].try_into().unwrap()), crop_size);
+        }
     }
 
     #[test]

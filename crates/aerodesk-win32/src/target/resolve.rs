@@ -20,6 +20,7 @@ const DRIVE_FIXED: u32 = 3;
 const MAX_PATH_UNITS: usize = 32_768;
 
 mod app_paths;
+mod display;
 
 pub(super) struct ResolveError {
     pub(super) code: ErrorCode,
@@ -47,14 +48,15 @@ impl ResolveError {
 
 #[derive(Debug, PartialEq, Eq)]
 enum AppSpec {
-    Named(String),
+    ExactExe(String),
+    DisplayOrStem { raw: String, stem_exe: String },
     Absolute(PathBuf),
 }
 
 pub(super) struct Executable {
     pub(super) path: PathBuf,
     pub(super) name: String,
-    file_id: (u32, u64),
+    pub(super) file_id: (u32, u64),
     _file: File,
 }
 
@@ -164,9 +166,12 @@ fn executable_spec(value: &str) -> Result<AppSpec, ResolveError> {
     }
     match path.extension().and_then(OsStr::to_str) {
         Some(extension) if extension.eq_ignore_ascii_case("exe") => {
-            Ok(AppSpec::Named(value.into()))
+            Ok(AppSpec::ExactExe(value.into()))
         }
-        None if !value.starts_with(['-', '@']) => Ok(AppSpec::Named(format!("{value}.exe"))),
+        None if !value.starts_with(['-', '@']) => Ok(AppSpec::DisplayOrStem {
+            raw: value.into(),
+            stem_exe: format!("{value}.exe"),
+        }),
         _ => Err(ResolveError::invalid(
             "app 不接受脚本、快捷方式或其他非 .exe 文件",
         )),
@@ -316,7 +321,7 @@ fn executable_subsystem(file: &mut File) -> Option<u16> {
     Some(u16::from_le_bytes([header[92], header[93]]))
 }
 
-fn checked_executable(
+pub(super) fn checked_executable(
     path: &Path,
     name: &str,
     with_document: bool,
@@ -426,6 +431,34 @@ fn search_group(
     Ok(resolved)
 }
 
+fn resolve_exact_exe(
+    name: &str,
+    with_document: bool,
+    allowed: &impl Fn() -> bool,
+) -> Result<Option<Executable>, ResolveError> {
+    let system = [
+        system_dir(GetSystemDirectoryW),
+        system_dir(GetWindowsDirectoryW),
+    ];
+    if let Some(found) = search_group(system.into_iter().flatten(), name, with_document, allowed)? {
+        return Ok(Some(found));
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    if let Some(found) = search_group(std::env::split_paths(&path), name, with_document, allowed)? {
+        return Ok(Some(found));
+    }
+    if let Some(path) = allowed().then(|| app_paths::registered_path(name)).flatten() {
+        return Ok(Some(checked_executable(&path, name, with_document)?));
+    }
+    match super::shell::find_unique_running_image_path(name, allowed) {
+        Ok(Some(live_path)) => Ok(Some(checked_executable(&live_path, name, with_document)?)),
+        Err(super::catalog::ScanError::Stopped) => {
+            Err(ResolveError::invalid("控制已撤销，未解析应用路径"))
+        }
+        _ => Ok(None),
+    }
+}
+
 pub(super) fn resolve(
     app: &str,
     document: Option<&str>,
@@ -433,7 +466,8 @@ pub(super) fn resolve(
 ) -> Result<(Executable, Option<PathBuf>), ResolveError> {
     let spec = executable_spec(app)?;
     let name = match &spec {
-        AppSpec::Named(name) => name.as_str(),
+        AppSpec::ExactExe(name) => name.as_str(),
+        AppSpec::DisplayOrStem { stem_exe, .. } => stem_exe.as_str(),
         AppSpec::Absolute(path) => path.file_name().and_then(OsStr::to_str).unwrap_or_default(),
     };
     if forbidden_image(name) {
@@ -450,38 +484,19 @@ pub(super) fn resolve(
     }
     let executable = match &spec {
         AppSpec::Absolute(path) => checked_executable(path, name, with_document)?,
-        AppSpec::Named(_) => {
-            let system = [
-                system_dir(GetSystemDirectoryW),
-                system_dir(GetWindowsDirectoryW),
-            ];
-            if let Some(found) =
-                search_group(system.into_iter().flatten(), name, with_document, allowed)?
-            {
+        AppSpec::ExactExe(exe) => match resolve_exact_exe(exe, with_document, allowed)? {
+            Some(found) => found,
+            None => {
+                return Err(ResolveError::invalid(
+                    "系统目录、本地 PATH、已注册应用与当前运行进程中均无法唯一解析这个 .exe 名称，请指定实际 .exe 的绝对路径",
+                ))
+            }
+        },
+        AppSpec::DisplayOrStem { raw, stem_exe } => {
+            if let Some(found) = resolve_exact_exe(stem_exe, with_document, allowed)? {
                 found
             } else {
-                let path = std::env::var_os("PATH").unwrap_or_default();
-                if let Some(found) =
-                    search_group(std::env::split_paths(&path), name, with_document, allowed)?
-                {
-                    found
-                } else if let Some(path) =
-                    allowed().then(|| app_paths::machine_path(name)).flatten()
-                {
-                    checked_executable(&path, name, with_document)?
-                } else {
-                    match super::shell::find_unique_running_image_path(name, allowed) {
-                        Ok(Some(live_path)) => checked_executable(&live_path, name, with_document)?,
-                        Err(super::catalog::ScanError::Stopped) => {
-                            return Err(ResolveError::invalid("控制已撤销，未解析应用路径"))
-                        }
-                        _ => {
-                            return Err(ResolveError::invalid(
-                                "系统目录、本地 PATH、已注册应用与当前运行进程中均无法唯一解析这个应用名，请指定实际 .exe 的绝对路径",
-                            ))
-                        }
-                    }
-                }
+                display::resolve_by_display_name(raw, with_document, allowed)?
             }
         }
     };
@@ -504,7 +519,21 @@ mod tests {
     fn accepts_only_single_app_names_and_local_executable_paths() {
         assert_eq!(
             executable_spec("notepad").ok(),
-            Some(AppSpec::Named("notepad.exe".into()))
+            Some(AppSpec::DisplayOrStem {
+                raw: "notepad".into(),
+                stem_exe: "notepad.exe".into(),
+            })
+        );
+        assert_eq!(
+            executable_spec("notepad.exe").ok(),
+            Some(AppSpec::ExactExe("notepad.exe".into()))
+        );
+        assert_eq!(
+            executable_spec("Google Chrome").ok(),
+            Some(AppSpec::DisplayOrStem {
+                raw: "Google Chrome".into(),
+                stem_exe: "Google Chrome.exe".into(),
+            })
         );
         assert!(executable_spec(r"C:\Program Files\普通编辑器\Editor.exe").is_ok());
         for invalid in [

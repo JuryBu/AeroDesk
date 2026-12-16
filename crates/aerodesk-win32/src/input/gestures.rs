@@ -85,15 +85,17 @@ pub(crate) fn gesture(
     };
     let hit = |at| pointer::on_monitor(at) && hit(at);
     let mut send = |events: &[Event]| {
+        let release = matches!(events, [Event::Up(_)]);
         if !is_input_desktop(desktop) {
-            return 0;
+            return super::check_release(release, 0, || monitor.stop());
         }
         let mut native = [INPUT::default(); 2];
         let native = &mut native[..events.len()];
         for (event, input) in events.iter().zip(native.iter_mut()) {
             *input = event.native(monitor.marker);
         }
-        unsafe { SendInput(native, size_of::<INPUT>() as i32) as usize }
+        let accepted = unsafe { SendInput(native, size_of::<INPUT>() as i32) as usize };
+        super::check_release(release, accepted, || monitor.stop())
     };
     let mut sequence = Sequence::new(&check, &hit, &pointer::cursor, &mut send);
     sequence.target = Some(&original_target);

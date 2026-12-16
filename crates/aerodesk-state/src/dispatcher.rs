@@ -9,10 +9,10 @@ use aerodesk_protocol::{
     DetailLevel, DisconnectSignal, ErrorCode, Evidence, GlowVisualState, HelloParams, HelloResult,
     IpcChannelKind, IpcRequest, IpcResponse, LaunchAppRequest, LaunchAppResult, NextHint,
     ObserveRequest, ObserveResult, ObserveView, OperationTarget, PostObserveMode,
-    PostObserveSnapshot, ResolvedActStep, ResolvedTarget, SkillAction, SkillHint, SkillRequest,
-    SkillResult, StatusRequest, StatusResult, StepExecutionOutcome, TargetInspection,
-    VisualBannerUpdate, WindowSummary, WindowsRequest, WindowsResult, ZoomRequest, ZoomResult,
-    PROTOCOL_VERSION,
+    PostObserveSnapshot, ResolvedActStep, ResolvedTarget, ShellTrayItem, SkillAction, SkillHint,
+    SkillRequest, SkillResult, StatusRequest, StatusResult, StepExecutionOutcome,
+    TargetInspection, UiElementSummary, VisualBannerUpdate, WindowSummary, WindowsRequest,
+    WindowsResult, ZoomRequest, ZoomResult, PROTOCOL_VERSION,
 };
 use serde_json::{json, Value};
 
@@ -23,7 +23,9 @@ use crate::remote_guard::{
     process_hold_enabled_from_env, RemoteControlGuard, CATLINK_REMOTE_GLOBAL_EVENT_NAME,
     CATLINK_REMOTE_LOCAL_EVENT_NAME,
 };
-use crate::session::{GlobalMutexProvider, SessionManager, SessionState};
+use crate::session::{
+    GlobalMutexProvider, ResumeOutcome, SessionManager, SessionState,
+};
 use crate::skill_store::SkillStore;
 
 #[derive(Debug, Clone)]
@@ -52,15 +54,28 @@ const DEFAULT_POST_OBSERVE_SETTLE_DELAY: Duration = Duration::from_millis(180);
 /// Poll slice during `post_observe` settle wait so user takeover / remote control / disconnect abort within ~15ms.
 const POST_OBSERVE_SETTLE_SLICE: Duration = Duration::from_millis(15);
 
+/// Authoritative overview frame metadata for bounded same-window `desktop_zoom` validation.
+#[derive(Debug, Clone)]
+struct FrameMeta {
+    snapshot_id: String,
+    epoch: u64,
+    window_id: String,
+    image_id: String,
+    width: u32,
+    height: u32,
+    scale: [f64; 2],
+    zoom_count: u8,
+}
+
 struct DaemonInner {
     session: SessionManager,
     ledger: OperationLedger,
     skills: SkillStore,
     /// Tracks active snapshot_id -> epoch so stale references after takeover/release are rejected.
     last_snapshot_epoch: Option<(String, u64)>,
-    /// Bounded short-term cache (`<= 4`) of recent image-bearing snapshots `(snapshot_id, epoch, window_id, image_id)`
-    /// for the currently active window. Cleared on window switch, epoch bump, takeover, pause, or release.
-    recent_image_snapshots: VecDeque<(String, u64, String, String)>,
+    /// Bounded short-term cache (`<= 4`) of recent image-bearing snapshots for the currently active window.
+    /// Cleared on window switch, epoch bump, takeover, pause, or release. Zoom crops NEVER overwrite these entries.
+    recent_image_snapshots: VecDeque<FrameMeta>,
     /// Window ID of the latest successful observation so window switches evict prior-window image caches.
     last_observed_window_id: Option<String>,
     /// Epoch-bound image coordinate mappings for `desktop_observe` and `desktop_zoom`.
@@ -73,13 +88,22 @@ struct DaemonInner {
     /// Unbound tray item IDs (`app == None && hidden_window_id == None`) surfaced in `desktop_windows`,
     /// mapped to their display name so `focus` fails with a direct `desktop_launch_app` instruction instead of misleading `stale_ref`.
     unbound_tray_items: HashMap<String, String>,
+    /// Monotonic sequence bumped on every snapshot registration, window switch, write completion, or ref clear
+    /// within the same control epoch so a slower in-flight `post_observe` never overwrites a newer snapshot.
+    surface_seq: u64,
     /// Deduplicates proactive `skill_hints` by `(control_epoch, window_id, title, skill_id)` so repeated
     /// observations on the same unchanged window never repeat the same hint while newly relevant context hints still surface.
     surfaced_skill_hints: HashSet<(u64, String, String, String)>,
 }
 
 impl DaemonInner {
+    fn bump_surface_seq(&mut self) -> u64 {
+        self.surface_seq = self.surface_seq.wrapping_add(1);
+        self.surface_seq
+    }
+
     fn clear_ephemeral_refs(&mut self) {
+        self.bump_surface_seq();
         self.last_snapshot_epoch = None;
         self.recent_image_snapshots.clear();
         self.last_observed_window_id = None;
@@ -95,8 +119,8 @@ impl DaemonInner {
     /// strictly for clearer diagnostics (never generalizing unrelated/unknown/stale-epoch image IDs).
     fn evict_window_images_for_switch(&mut self) {
         let mut evicted = self.images.image_ids();
-        for (_, _, _, img_id) in &self.recent_image_snapshots {
-            evicted.push(img_id.clone());
+        for meta in &self.recent_image_snapshots {
+            evicted.push(meta.image_id.clone());
         }
         if !evicted.is_empty() {
             if self.evicted_window_image_ids.len() + evicted.len() > MAX_EVICTED_WINDOW_IMAGE_IDS {
@@ -108,6 +132,7 @@ impl DaemonInner {
         }
         self.recent_image_snapshots.clear();
         self.images.clear();
+        self.bump_surface_seq();
     }
 }
 
@@ -166,6 +191,7 @@ impl DaemonDispatcher {
                 evicted_window_image_ids: HashSet::new(),
                 known_window_ids: HashSet::new(),
                 unbound_tray_items: HashMap::new(),
+                surface_seq: 0,
                 surfaced_skill_hints: HashSet::new(),
             }),
         }
@@ -334,6 +360,7 @@ impl DaemonDispatcher {
         caller: &CallerCard,
         task_summary: String,
         step_note: Option<String>,
+        require_explicit_regrant: bool,
         disconnect: &DisconnectSignal,
     ) {
         self.backend.update_visual_banner(VisualBannerUpdate {
@@ -342,10 +369,114 @@ impl DaemonDispatcher {
             task_summary,
             step_note,
             preauthorized: self.preauthorized_default,
-            require_approval: None,
+            require_approval: require_explicit_regrant.then_some(true),
             expanded_panel: None,
             disconnect: disconnect.clone(),
         });
+    }
+
+    /// Pure in-lock state transition for `UnknownInFlight` (`E -> P`).
+    /// Caller MUST sample `disconnect.is_triggered()` OUTSIDE `inner` and pass
+    /// `still_connected = !disconnected_before && !disconnect.is_latched()`.
+    fn begin_unknown_pause_locked(
+        &self,
+        guard: &mut DaemonInner,
+        caller: &CallerCard,
+        control_epoch: u64,
+        still_connected: bool,
+    ) -> Option<(u64, bool)> {
+        if guard.session.is_owner(caller)
+            && guard.session.current_epoch() == control_epoch
+            && guard.session.state() == SessionState::Active
+            && !guard.session.is_remote_held()
+        {
+            guard.clear_ephemeral_refs();
+            let can_soft = still_connected && guard.session.can_soft_rebind_on_unknown();
+            let paused_epoch = guard.session.pause_on_unknown_in_flight();
+            Some((paused_epoch, can_soft))
+        } else {
+            None
+        }
+    }
+
+    /// Out-of-lock backend companion to `begin_unknown_pause_locked`: attempts `rebind_epoch(E, P)`
+    /// for live approved sessions or falls back to epoch-gated teardown.
+    fn finish_unknown_pause(
+        &self,
+        caller: &CallerCard,
+        control_epoch: u64,
+        paused_epoch: u64,
+        can_soft: bool,
+        disconnect: &DisconnectSignal,
+    ) {
+        if can_soft
+            && !disconnect.is_triggered()
+            && self.backend.rebind_epoch(control_epoch, paused_epoch)
+        {
+            let disconnected_after = disconnect.is_triggered();
+            let still_valid = {
+                let mut guard = self.inner.lock().expect("daemon state poisoned");
+                self.sync_pending_takeover_locked(&mut guard);
+                !disconnected_after
+                    && !disconnect.is_latched()
+                    && guard.session.mark_soft_pause_rebound(caller, paused_epoch)
+            };
+            if still_valid {
+                return;
+            }
+            // Backend had already migrated active presence onto `paused_epoch`; we MUST bump to `P + 1`
+            // strictly if still same owner & still on `paused_epoch` so `emergency_stop_and_release_keys(P+1)`
+            // tears down the live presence on `P` without ever interrupting a newer owner/epoch.
+            let cleanup_epoch = {
+                let mut guard = self.inner.lock().expect("daemon state poisoned");
+                self.sync_pending_takeover_locked(&mut guard);
+                guard
+                    .session
+                    .mark_soft_rebind_failed_for_epoch(caller, paused_epoch, true, true)
+            };
+            if let Some(ep) = cleanup_epoch {
+                self.backend.emergency_stop_and_release_keys(ep);
+                self.backend.set_glow_state(GlowVisualState::Hidden);
+            }
+            return;
+        }
+
+        // Default/fallback path: backend rejected soft rebind (or session wasn't eligible) ->
+        // tear down old guard/glow strictly if still same owner on `paused_epoch` and sever old ticket.
+        let cleanup_epoch = {
+            let mut guard = self.inner.lock().expect("daemon state poisoned");
+            self.sync_pending_takeover_locked(&mut guard);
+            guard
+                .session
+                .mark_soft_rebind_failed_for_epoch(caller, paused_epoch, can_soft, false)
+        };
+        if let Some(ep) = cleanup_epoch {
+            self.backend.emergency_stop_and_release_keys(ep);
+            self.backend.set_glow_state(GlowVisualState::Hidden);
+        }
+    }
+
+    /// Unified out-of-lock soft pause handler for `UnknownInFlight` in `act_batch`.
+    fn handle_unknown_in_flight_pause(
+        &self,
+        caller: &CallerCard,
+        control_epoch: u64,
+        disconnect: &DisconnectSignal,
+    ) {
+        let disconnected_before = disconnect.is_triggered();
+        let transition = {
+            let mut guard = self.inner.lock().expect("daemon state poisoned");
+            self.sync_pending_takeover_locked(&mut guard);
+            self.begin_unknown_pause_locked(
+                &mut guard,
+                caller,
+                control_epoch,
+                !disconnected_before && !disconnect.is_latched(),
+            )
+        };
+        if let Some((paused_epoch, can_soft)) = transition {
+            self.finish_unknown_pause(caller, control_epoch, paused_epoch, can_soft, disconnect);
+        }
     }
 
     fn active_glow_state(&self) -> GlowVisualState {
@@ -443,10 +574,16 @@ impl DaemonDispatcher {
     }
 
     fn end_faulted_control(&self, guard: &mut DaemonInner, epoch: u64) -> bool {
-        if guard.session.current_epoch() != epoch || guard.session.state() != SessionState::Active {
+        if guard.session.current_epoch() != epoch
+            || !matches!(
+                guard.session.state(),
+                SessionState::Active | SessionState::Paused
+            )
+        {
             return false;
         }
         guard.clear_ephemeral_refs();
+        guard.session.mark_explicit_regrant_required();
         let next_epoch = guard.session.force_release_for_shutdown();
         self.backend.emergency_stop_and_release_keys(next_epoch);
         self.backend.set_glow_state(GlowVisualState::Hidden);
@@ -587,7 +724,7 @@ impl DaemonDispatcher {
     ) -> IpcResponse {
         match req.method.as_str() {
             "hello" => self.handle_hello(req.id, req.params),
-            "desktop_status" => self.handle_status(req.id, req.params, req.caller),
+            "desktop_status" => self.handle_status(req.id, req.params, req.caller, connection_id),
             "desktop_windows" => {
                 self.handle_windows(req.id, req.params, req.caller, connection_id, disconnect)
             }
@@ -604,7 +741,14 @@ impl DaemonDispatcher {
                 self.handle_act_batch(req.id, req.params, req.caller, connection_id, disconnect)
             }
             "desktop_skill" => self.handle_skill(req.id, req.params, req.caller),
-            "desktop_control" => self.handle_control(req.id, req.params, req.caller, req.channel),
+            "desktop_control" => self.handle_control(
+                req.id,
+                req.params,
+                req.caller,
+                req.channel,
+                connection_id,
+                disconnect,
+            ),
             "daemon_shutdown" => {
                 if req.channel != IpcChannelKind::Control {
                     return IpcResponse::err(
@@ -654,7 +798,13 @@ impl DaemonDispatcher {
     }
 
     /// `desktop_status` NEVER claims desktop control and NEVER captures screens.
-    fn handle_status(&self, id: u64, params: Value, caller: Option<CallerCard>) -> IpcResponse {
+    fn handle_status(
+        &self,
+        id: u64,
+        params: Value,
+        caller: Option<CallerCard>,
+        connection_id: Option<u64>,
+    ) -> IpcResponse {
         let parsed: StatusRequest = match serde_json::from_value(if params.is_null() {
             json!({})
         } else {
@@ -685,6 +835,19 @@ impl DaemonDispatcher {
             None => (None, Vec::new()),
         };
 
+        let (can_resume, pause_reason) = match caller.as_ref() {
+            Some(card) if guard.session.is_owner(card) => {
+                let can_res = guard.session.can_owner_resume(card, connection_id);
+                let reason = if guard.session.state() == SessionState::UserTakeover {
+                    Some("user_takeover".to_string())
+                } else {
+                    guard.session.pause_reason().map(|r| r.as_str().to_string())
+                };
+                (can_res, reason)
+            }
+            _ => (None, None),
+        };
+
         let res = StatusResult {
             ok: true,
             online: true,
@@ -694,6 +857,8 @@ impl DaemonDispatcher {
             owner,
             operation,
             pending_operations,
+            can_resume,
+            pause_reason,
             code: None,
             message: None,
             next: None,
@@ -734,12 +899,12 @@ impl DaemonDispatcher {
             }
         };
 
-        let (control_epoch, acquired_from_idle) = {
+        let (control_epoch, acquired_from_idle, require_explicit_regrant) = {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
             let was_idle = guard.session.state() == SessionState::Idle;
             match guard.session.ensure_active_for_caller(&caller, connection_id) {
-                Ok(epoch) => (epoch, was_idle),
+                Ok(epoch) => (epoch, was_idle, guard.session.requires_explicit_regrant()),
                 Err(err) => {
                     let res = WindowsResult {
                         ok: false,
@@ -765,31 +930,43 @@ impl DaemonDispatcher {
             &caller,
             "列出桌面窗口".into(),
             step_note,
+            require_explicit_regrant,
             disconnect,
         );
         self.backend.set_glow_state(self.active_glow_state());
 
         let mut listed = self.backend.list_windows(&parsed, control_epoch);
+        let disconnected_now = disconnect.is_triggered();
         {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
             let session_still_valid = guard.session.current_epoch() == control_epoch
                 && guard.session.state() == SessionState::Active
                 && guard.session.is_owner(&caller)
-                && !disconnect.is_triggered();
+                && !disconnected_now
+                && !disconnect.is_latched();
             if listed.ok {
                 if session_still_valid {
+                    guard.session.confirm_live_approved(&caller, control_epoch);
                     for w in &listed.windows {
                         guard.known_window_ids.insert(w.window_id.clone());
                     }
-                    // Register only tray items that are uniquely bound to a verified live target
-                    // (unbound shell/system icons remain inspectable; track them separately so `focus`
-                    // returns a direct `desktop_launch_app` instruction rather than a misleading `stale_ref`).
+                    // On an unfiltered full tray scan, drop stale tray:* ids that are no longer wakeable
+                    // so degraded tray items cannot linger in `known_window_ids`.
+                    let is_unfiltered_tray = parsed.include_tray
+                        && parsed.query.as_deref().map(str::trim).unwrap_or_default().is_empty();
+                    if is_unfiltered_tray {
+                        guard.known_window_ids.retain(|id| !id.starts_with("tray:"));
+                    }
                     guard.unbound_tray_items.clear();
                     for item in &listed.tray_items {
-                        if item.app.is_some() || item.hidden_window_id.is_some() {
+                        let is_bound = item.wakeable
+                            || item.app.is_some()
+                            || item.hidden_window_id.is_some();
+                        if is_bound {
                             guard.known_window_ids.insert(item.item_id.clone());
                         } else {
+                            guard.known_window_ids.remove(&item.item_id);
                             guard
                                 .unbound_tray_items
                                 .insert(item.item_id.clone(), item.name.clone());
@@ -825,6 +1002,35 @@ impl DaemonDispatcher {
                             }
                         }
                         listed.skill_hints = collected;
+                    }
+                    let (tray_total, tray_omitted) = compact_tray_items_for_budget(
+                        &mut listed.tray_items,
+                        parsed.query.as_deref(),
+                    );
+                    listed.tray_total = listed.tray_total.max(tray_total);
+                    listed.tray_omitted = listed.tray_omitted.saturating_add(tray_omitted);
+                    if listed.tray_omitted > 0 || listed.windows_omitted > 0 {
+                        let mut notes = Vec::new();
+                        if listed.windows_omitted > 0 {
+                            notes.push(format!("另有 {} 个窗口未列全", listed.windows_omitted));
+                        }
+                        if listed.tray_omitted > 0 {
+                            notes.push(format!(
+                                "另有 {} 个托盘项未展示（共 {} 个）",
+                                listed.tray_omitted, listed.tray_total
+                            ));
+                        }
+                        let hint = format!(
+                            "{}；请用 desktop_windows(include_tray=true, query=\"关键词\") 筛选。",
+                            notes.join("，")
+                        );
+                        match &mut listed.message {
+                            Some(existing) if !existing.is_empty() => {
+                                existing.push(' ');
+                                existing.push_str(&hint);
+                            }
+                            _ => listed.message = Some(hint),
+                        }
                     }
                 } else {
                     let (code, next, msg) = self.stale_read_error(&guard);
@@ -908,12 +1114,14 @@ impl DaemonDispatcher {
                 };
                 return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
             }
-            if parsed.view != ObserveView::Image && parsed.region.is_none() {
+            if !matches!(parsed.view, ObserveView::Image | ObserveView::Both)
+                && parsed.region.is_none()
+            {
                 let res = ObserveResult {
                     ok: false,
                     code: Some(ErrorCode::InvalidParams),
                     message: Some(
-                        "copy_to_clipboard=true 必须明确指定 view=\"image\" 或 region 裁片区域。"
+                        "copy_to_clipboard=true 必须明确指定 view=\"image\"、\"both\" 或 region 裁片区域。"
                             .into(),
                     ),
                     next: Some(NextHint::FixRequest),
@@ -923,12 +1131,12 @@ impl DaemonDispatcher {
             }
         }
 
-        let (control_epoch, acquired_from_idle) = {
+        let (control_epoch, acquired_from_idle, require_explicit_regrant) = {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
             let was_idle = guard.session.state() == SessionState::Idle;
             match guard.session.ensure_active_for_caller(&caller, connection_id) {
-                Ok(epoch) => (epoch, was_idle),
+                Ok(epoch) => (epoch, was_idle, guard.session.requires_explicit_regrant()),
                 Err(err) => {
                     let res = ObserveResult {
                         ok: false,
@@ -954,21 +1162,32 @@ impl DaemonDispatcher {
             &caller,
             "观察桌面界面".into(),
             step_note,
+            require_explicit_regrant,
             disconnect,
         );
         self.backend.set_glow_state(self.active_glow_state());
 
         let mut observed = self.backend.observe(&parsed, control_epoch);
+        let disconnected_now = disconnect.is_triggered();
         if observed.ok {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
             let session_still_valid = guard.session.current_epoch() == control_epoch
                 && guard.session.state() == SessionState::Active
                 && guard.session.is_owner(&caller)
-                && !disconnect.is_triggered();
+                && !disconnected_now
+                && !disconnect.is_latched();
             if session_still_valid {
+                guard.session.confirm_live_approved(&caller, control_epoch);
                 let effective_scope = parsed.scope.clone().unwrap_or_default();
                 register_observe_into_inner(&mut guard, control_epoch, &mut observed, &effective_scope);
+                compact_observe_elements_for_budget(
+                    &mut observed.elements,
+                    &mut observed.truncated,
+                    parsed.detail,
+                    false,
+                    parsed.view == ObserveView::Both,
+                );
             } else {
                 let clipboard_written = observed.copied_to_clipboard;
                 let (code, next, mut msg) = self.stale_read_error(&guard);
@@ -1102,16 +1321,14 @@ impl DaemonDispatcher {
             let is_latest_image = guard
                 .recent_image_snapshots
                 .back()
-                .is_some_and(|(snap_id, snap_epoch, _, _)| {
-                    snap_id == &parsed.snapshot_id && *snap_epoch == epoch
-                });
-            let is_cached_older_image = !is_latest_image
-                && guard
-                    .recent_image_snapshots
-                    .iter()
-                    .any(|(snap_id, snap_epoch, _, _)| {
-                        snap_id == &parsed.snapshot_id && *snap_epoch == epoch
-                    });
+                .is_some_and(|meta| meta.snapshot_id == parsed.snapshot_id && meta.epoch == epoch);
+            let matched_frame = guard
+                .recent_image_snapshots
+                .iter()
+                .rev()
+                .find(|meta| meta.snapshot_id == parsed.snapshot_id && meta.epoch == epoch)
+                .cloned();
+            let is_cached_older_image = !is_latest_image && matched_frame.is_some();
 
             if !is_latest_snapshot && !is_latest_image && !is_cached_older_image {
                 let res = ZoomResult {
@@ -1141,6 +1358,19 @@ impl DaemonDispatcher {
                 };
                 return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
             }
+            if let Some(frame) = matched_frame.as_ref().filter(|f| f.width > 0 && f.height > 0) {
+                if let Some(reason) = validate_zoom_region_against_frame(&parsed.snapshot_id, parsed.region, frame) {
+                    let res = ZoomResult {
+                        ok: false,
+                        control_epoch: Some(epoch),
+                        code: Some(ErrorCode::InvalidParams),
+                        message: Some(reason),
+                        next: Some(NextHint::FixRequest),
+                        ..Default::default()
+                    };
+                    return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
+                }
+            }
             (epoch, is_latest_snapshot)
         };
 
@@ -1153,22 +1383,54 @@ impl DaemonDispatcher {
             } else {
                 "裁切原帧细节".into()
             }),
+            false,
             disconnect,
         );
 
         let mut zoomed = self.backend.zoom(&parsed, control_epoch);
+        let disconnected_after_zoom = disconnect.is_triggered();
         {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
             let session_still_valid = guard.session.current_epoch() == control_epoch
                 && guard.session.state() == SessionState::Active
                 && guard.session.is_owner(&caller)
-                && !disconnect.is_triggered();
+                && !disconnected_after_zoom
+                && !disconnect.is_latched();
             if zoomed.ok {
                 if session_still_valid {
-                    if register_zoom_coords {
+                    // Re-verify that this snapshot is STILL the active latest snapshot on return
+                    // so a concurrent newer observe during backend.zoom never has its click map revived by an older crop.
+                    let still_latest_snapshot = matches!(
+                        &guard.last_snapshot_epoch,
+                        Some((snap_id, snap_epoch)) if snap_id == &parsed.snapshot_id && *snap_epoch == control_epoch
+                    );
+                    if register_zoom_coords && still_latest_snapshot {
                         if let Some(img) = zoomed.image.as_ref() {
-                            guard.images.register(&parsed.snapshot_id, control_epoch, img);
+                            let inherited_non_act = guard
+                                .images
+                                .non_activating_window_for_snapshot(&parsed.snapshot_id, control_epoch);
+                            guard.images.register_with_window(
+                                &parsed.snapshot_id,
+                                control_epoch,
+                                img,
+                                inherited_non_act,
+                            );
+                        }
+                    }
+                    if !parsed.copy_to_clipboard {
+                        if let Some(meta) = guard
+                            .recent_image_snapshots
+                            .iter_mut()
+                            .rev()
+                            .find(|m| m.snapshot_id == parsed.snapshot_id && m.epoch == control_epoch)
+                        {
+                            meta.zoom_count = meta.zoom_count.saturating_add(1);
+                            if meta.zoom_count >= 3 && zoomed.message.is_none() {
+                                zoomed.message = Some(
+                                    "同一快照已连续放大多次；若需通读整窗小字请改调 desktop_observe(max_edge=1920)，找控件请用 detail='full'，勿网格切条。".into(),
+                                );
+                            }
                         }
                     }
                 } else {
@@ -1240,6 +1502,7 @@ impl DaemonDispatcher {
                 ),
                 next: Some(NextHint::FixRequest),
                 owner: None,
+                post_observe: None,
             };
             return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
         }
@@ -1257,6 +1520,7 @@ impl DaemonDispatcher {
                     message: Some(msg),
                     next: Some(NextHint::FixRequest),
                     owner: None,
+                    post_observe: None,
                 };
                 return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
             }
@@ -1291,11 +1555,12 @@ impl DaemonDispatcher {
                 message: Some(reason),
                 next: Some(next),
                 owner: None,
+                post_observe: None,
             };
             return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
         }
 
-        let (control_epoch, acquired_from_idle) = {
+        let (control_epoch, acquired_from_idle, require_explicit_regrant) = {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
 
@@ -1320,6 +1585,7 @@ impl DaemonDispatcher {
                         message: Some(err.message),
                         next: Some(err.next),
                         owner: err.owner,
+                        post_observe: None,
                     };
                     return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
                 }
@@ -1341,6 +1607,7 @@ impl DaemonDispatcher {
                     message: Some(err.message),
                     next: Some(err.next),
                     owner: err.owner,
+                    post_observe: None,
                 };
                 return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
             }
@@ -1372,7 +1639,7 @@ impl DaemonDispatcher {
                 }
             }
 
-            (epoch, was_idle)
+            (epoch, was_idle, guard.session.requires_explicit_regrant())
         };
 
         self.emit_visual_banner(
@@ -1380,15 +1647,22 @@ impl DaemonDispatcher {
             &caller,
             format!("打开应用：{}", parsed.app.trim()),
             Some(format!("启动或唤醒 {}", parsed.app.trim())),
+            require_explicit_regrant,
             disconnect,
         );
         self.backend.set_glow_state(self.active_glow_state());
 
         let mut launched = self.backend.launch_app(&parsed, control_epoch, disconnect);
-        {
+        launched.post_observe = None;
+        let disconnected_after_launch = disconnect.is_triggered();
+        let (launch_post_observe_target, launch_unknown_pause): (
+            Option<(String, u64)>,
+            Option<(u64, bool)>,
+        ) = {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
             guard.session.finish_write(&oid);
+            let still_connected = !disconnected_after_launch && !disconnect.is_latched();
             let ledger_res = ActBatchResult {
                 ok: launched.ok,
                 operation_id: oid.clone(),
@@ -1415,10 +1689,16 @@ impl DaemonDispatcher {
                     "[aerodesk daemon] error: failed to persist launch outcome for '{oid}': {err}"
                 );
             }
+            let mut target_for_post_observe = None;
+            let mut unknown_pause = None;
             if launched.ok {
                 if guard.session.current_epoch() == control_epoch
                     && guard.session.state() == SessionState::Active
+                    && guard.session.is_owner(&caller)
                 {
+                    if still_connected {
+                        guard.session.confirm_live_approved(&caller, control_epoch);
+                    }
                     // Switching/launching an app invalidates prior window snapshots/image caches
                     // while preserving known_window_ids for immediate follow-up focus/observe.
                     guard.last_snapshot_epoch = None;
@@ -1426,9 +1706,16 @@ impl DaemonDispatcher {
                     guard.last_observed_window_id = None;
                     if let Some(win) = launched.window.as_ref() {
                         guard.known_window_ids.insert(win.window_id.clone());
-                        if launched.skill_hints.is_empty() {
-                            // Do NOT consume `surfaced_skill_hints` on launch so the first real
-                            // `desktop_observe` inside the window still receives contextual hints.
+                        if parsed.post_observe != PostObserveMode::None
+                            && !self.remote_guard.is_active()
+                            && still_connected
+                        {
+                            let expected_seq = guard.bump_surface_seq();
+                            target_for_post_observe = Some((win.window_id.clone(), expected_seq));
+                        } else if launched.skill_hints.is_empty() {
+                            // Do NOT consume `surfaced_skill_hints` on launch when no post_observe
+                            // runs so the first real `desktop_observe` inside the window still
+                            // receives contextual hints.
                             launched.skill_hints =
                                 guard.skills.recall_hints(&win.app, &win.title, &scope, 2);
                         }
@@ -1441,14 +1728,80 @@ impl DaemonDispatcher {
                     self.mark_takeover_if_same_session(&mut guard, &caller, control_epoch);
                 }
             } else if launched.phase == ActionPhase::Unknown {
-                if guard.session.is_owner(&caller) && guard.session.current_epoch() == control_epoch {
-                    guard.clear_ephemeral_refs();
-                    let new_epoch = guard.session.pause_on_unknown_in_flight();
-                    self.backend.emergency_stop_and_release_keys(new_epoch);
-                    self.backend.set_glow_state(GlowVisualState::Hidden);
-                }
+                // Atomically transition Active -> Paused inside the SAME critical section as
+                // `finish_write(&oid)` so no concurrent caller ever sees an Active/E window
+                // with the write slot already released.
+                unknown_pause = self.begin_unknown_pause_locked(
+                    &mut guard,
+                    &caller,
+                    control_epoch,
+                    still_connected,
+                );
             } else if acquired_from_idle && launched.effect == ActionEffect::None {
                 self.rollback_idle_session_if_same(&mut guard, &caller, control_epoch);
+            }
+            (target_for_post_observe, unknown_pause)
+        };
+
+        if let Some((paused_epoch, can_soft)) = launch_unknown_pause {
+            self.finish_unknown_pause(&caller, control_epoch, paused_epoch, can_soft, disconnect);
+        }
+
+        if let Some((target_win_id, expected_seq)) = launch_post_observe_target {
+            if self.wait_for_post_observe_settle(control_epoch, disconnect)
+                && self.is_post_observe_slot_still_fresh(
+                    &caller,
+                    control_epoch,
+                    expected_seq,
+                    disconnect,
+                )
+            {
+                let obs_req = build_post_observe_request(
+                    parsed.post_observe,
+                    parsed.scope.clone(),
+                    Some(target_win_id.clone()),
+                );
+                let mut obs = self.backend.observe(&obs_req, control_epoch);
+                let disconnected_after_obs = disconnect.is_triggered();
+                let mut guard = self.inner.lock().expect("daemon state poisoned");
+                self.sync_pending_takeover_locked(&mut guard);
+                if obs.ok {
+                    let window_matches = obs
+                        .window
+                        .as_ref()
+                        .is_some_and(|w| w.window_id == target_win_id);
+                    let still_valid = window_matches
+                        && guard.surface_seq == expected_seq
+                        && guard.session.current_epoch() == control_epoch
+                        && guard.session.state() == SessionState::Active
+                        && guard.session.is_owner(&caller)
+                        && !self.remote_guard.is_active()
+                        && !disconnected_after_obs
+                        && !disconnect.is_latched();
+                    if still_valid {
+                        register_observe_into_inner(&mut guard, control_epoch, &mut obs, &scope);
+                        compact_observe_elements_for_budget(
+                            &mut obs.elements,
+                            &mut obs.truncated,
+                            obs_req.detail,
+                            true,
+                            obs_req.view == ObserveView::Both,
+                        );
+                        if let Some(snapshot_id) = obs.snapshot_id {
+                            launched.post_observe = Some(PostObserveSnapshot {
+                                snapshot_id,
+                                window: obs.window,
+                                page_url: obs.page_url,
+                                elements: obs.elements,
+                                image: obs.image,
+                                skill_hints: obs.skill_hints,
+                                truncated: obs.truncated,
+                            });
+                        }
+                    }
+                } else if obs.code == Some(ErrorCode::UserControl) {
+                    self.mark_takeover_if_same_session(&mut guard, &caller, control_epoch);
+                }
             }
         }
         IpcResponse::ok(id, serde_json::to_value(launched).unwrap())
@@ -1715,7 +2068,7 @@ impl DaemonDispatcher {
         }
 
         // 6. Lock write slot & atomically register operation intent before first step executes.
-        {
+        let require_explicit_regrant = {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
 
@@ -1774,7 +2127,8 @@ impl DaemonDispatcher {
                     );
                 }
             }
-        }
+            guard.session.requires_explicit_regrant()
+        };
 
         let first_action_summary = resolved_steps
             .first()
@@ -1785,6 +2139,7 @@ impl DaemonDispatcher {
             &caller,
             "执行桌面动作".into(),
             Some(first_action_summary),
+            require_explicit_regrant,
             disconnect,
         );
         self.backend.set_glow_state(self.active_glow_state());
@@ -1793,6 +2148,7 @@ impl DaemonDispatcher {
         let mut completed = 0usize;
         let mut last_evidence: Option<Evidence> = None;
         let mut final_result: Option<ActBatchResult> = None;
+        let mut last_committed_image_id: Option<String> = None;
 
         for (idx, step) in resolved_steps.iter().enumerate() {
             let step_num = idx + 1;
@@ -1883,6 +2239,8 @@ impl DaemonDispatcher {
                 StepExecutionOutcome::Confirmed { evidence } => {
                     completed += 1;
                     last_evidence = Some(evidence);
+                    last_committed_image_id =
+                        committed_image_point_id(step).map(str::to_owned);
                     if matches!(step, ResolvedActStep::Focus { .. }) {
                         let mut guard = self.inner.lock().expect("daemon state poisoned");
                         guard.last_snapshot_epoch = None;
@@ -1894,6 +2252,8 @@ impl DaemonDispatcher {
                     // Cleanly submitted to OS without disconnect/takeover, but no target effect proof:
                     // stop the current batch here WITHOUT bumping control_epoch, WITHOUT hiding glow,
                     // WITHOUT claiming Confirmed, and WITHOUT replaying on retry.
+                    last_committed_image_id =
+                        committed_image_point_id(step).map(str::to_owned);
                     final_result = Some(ActBatchResult {
                         ok: false,
                         operation_id: req.operation_id.clone(),
@@ -1961,7 +2321,7 @@ impl DaemonDispatcher {
                         step_num,
                         ErrorCode::StaleRef,
                         NextHint::Reobserve,
-                        reason,
+                        sanitize_occlusion_reason_for_scope(reason, &scope),
                         Some(1),
                     ));
                     break;
@@ -2042,18 +2402,7 @@ impl DaemonDispatcher {
                     break;
                 }
                 StepExecutionOutcome::UnknownInFlight { reason } => {
-                    {
-                        let mut guard = self.inner.lock().expect("daemon state poisoned");
-                        self.sync_pending_takeover_locked(&mut guard);
-                        if guard.session.is_owner(&caller)
-                            && guard.session.current_epoch() == control_epoch
-                        {
-                            guard.clear_ephemeral_refs();
-                            let new_epoch = guard.session.pause_on_unknown_in_flight();
-                            self.backend.emergency_stop_and_release_keys(new_epoch);
-                            self.backend.set_glow_state(GlowVisualState::Hidden);
-                        }
-                    }
+                    self.handle_unknown_in_flight_pause(&caller, control_epoch, disconnect);
                     final_result = Some(batch_error(
                         req.operation_id.clone(),
                         ActionPhase::Unknown,
@@ -2078,7 +2427,7 @@ impl DaemonDispatcher {
                         step_num,
                         ErrorCode::InternalError,
                         NextHint::Reobserve,
-                        reason,
+                        sanitize_occlusion_reason_for_scope(reason, &scope),
                         Some(1),
                     ));
                     break;
@@ -2117,10 +2466,22 @@ impl DaemonDispatcher {
             post_observe: None,
         });
 
-        let can_post_observe = {
+        let disconnected_now = disconnect.is_triggered();
+        let (post_observe_expected_seq, post_observe_non_activating_window): (
+            Option<u64>,
+            Option<String>,
+        ) = {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
             guard.session.finish_write(&req.operation_id);
+            if !disconnected_now
+                && !disconnect.is_latched()
+                && (result.ok
+                    || result.phase == ActionPhase::Submitted
+                    || result.code == Some(ErrorCode::ValueMismatch))
+            {
+                guard.session.confirm_live_approved(&caller, control_epoch);
+            }
             let stripped = result.without_post_observe();
             if let Err(err) = guard.ledger.record_outcome(&caller, &stripped) {
                 eprintln!(
@@ -2128,49 +2489,72 @@ impl DaemonDispatcher {
                     req.operation_id
                 );
             }
-            should_run_post_observe(req.post_observe, &result, &resolved_steps)
+            let can_run = should_run_post_observe(req.post_observe, &result, &resolved_steps)
                 && guard.session.current_epoch() == control_epoch
                 && guard.session.state() == SessionState::Active
                 && guard.session.is_owner(&caller)
                 && !self.remote_guard.is_active()
-                && !disconnect.is_triggered()
+                && !disconnected_now
+                && !disconnect.is_latched();
+            if can_run {
+                let non_act_win = last_committed_image_id.as_deref().and_then(|img_id| {
+                    guard
+                        .images
+                        .non_activating_window_for_image(img_id, control_epoch)
+                });
+                (Some(guard.bump_surface_seq()), non_act_win)
+            } else {
+                guard.bump_surface_seq();
+                (None, None)
+            }
         };
 
-        if can_post_observe {
+        if let Some(expected_seq) = post_observe_expected_seq {
             let needs_settle = result.code != Some(ErrorCode::ValueMismatch)
                 && (completed > 0 || result.phase == ActionPhase::Submitted)
-                && should_settle_before_post_observe(&resolved_steps, &result);
+                && should_settle_before_post_observe(&resolved_steps, &result, req.post_observe);
             let proceed_observe = !needs_settle
                 || self.wait_for_post_observe_settle(control_epoch, disconnect);
-            if proceed_observe {
-                let obs_req = ObserveRequest {
-                    view: if req.post_observe == PostObserveMode::Image {
-                        ObserveView::Image
-                    } else {
-                        ObserveView::Tree
-                    },
-                    detail: if req.post_observe == PostObserveMode::Image {
-                        DetailLevel::Normal
-                    } else {
-                        DetailLevel::Brief
-                    },
-                    // Always cap post_observe fallback images at 960px so sparse/non-activating windows
-                    // never inflate to 1280px during Auto/Tree post-action snapshots.
-                    max_edge: Some(960),
-                    scope: req.scope.clone(),
-                    ..Default::default()
-                };
+            if proceed_observe
+                && self.is_post_observe_slot_still_fresh(
+                    &caller,
+                    control_epoch,
+                    expected_seq,
+                    disconnect,
+                )
+            {
+                let obs_req = build_post_observe_request(
+                    req.post_observe,
+                    req.scope.clone(),
+                    post_observe_non_activating_window.clone(),
+                );
                 let mut obs = self.backend.observe(&obs_req, control_epoch);
+                let disconnected_after_obs = disconnect.is_triggered();
                 let mut guard = self.inner.lock().expect("daemon state poisoned");
                 self.sync_pending_takeover_locked(&mut guard);
+                let session_ok = guard.surface_seq == expected_seq
+                    && guard.session.current_epoch() == control_epoch
+                    && guard.session.state() == SessionState::Active
+                    && guard.session.is_owner(&caller)
+                    && !self.remote_guard.is_active()
+                    && !disconnected_after_obs
+                    && !disconnect.is_latched();
                 if obs.ok {
-                    let still_valid = guard.session.current_epoch() == control_epoch
-                        && guard.session.state() == SessionState::Active
-                        && guard.session.is_owner(&caller)
-                        && !self.remote_guard.is_active()
-                        && !disconnect.is_triggered();
-                    if still_valid {
+                    let window_matches = match post_observe_non_activating_window.as_deref() {
+                        Some(target_win) => {
+                            obs.window.as_ref().is_some_and(|w| w.window_id == target_win)
+                        }
+                        None => true,
+                    };
+                    if session_ok && window_matches {
                         register_observe_into_inner(&mut guard, control_epoch, &mut obs, &scope);
+                        compact_observe_elements_for_budget(
+                            &mut obs.elements,
+                            &mut obs.truncated,
+                            obs_req.detail,
+                            true,
+                            obs_req.view == ObserveView::Both,
+                        );
                         if let Some(snapshot_id) = obs.snapshot_id {
                             result.post_observe = Some(PostObserveSnapshot {
                                 snapshot_id,
@@ -2182,14 +2566,38 @@ impl DaemonDispatcher {
                                 truncated: obs.truncated,
                             });
                         }
+                    } else if session_ok && post_observe_non_activating_window.is_some() {
+                        append_non_activating_missing_note(&mut result.message);
                     }
                 } else if obs.code == Some(ErrorCode::UserControl) {
                     self.mark_takeover_if_same_session(&mut guard, &caller, control_epoch);
+                } else if session_ok && post_observe_non_activating_window.is_some() {
+                    append_non_activating_missing_note(&mut result.message);
                 }
             }
         }
 
         IpcResponse::ok(id, serde_json::to_value(result).unwrap())
+    }
+
+    fn is_post_observe_slot_still_fresh(
+        &self,
+        caller: &CallerCard,
+        control_epoch: u64,
+        expected_seq: u64,
+        disconnect: &DisconnectSignal,
+    ) -> bool {
+        if self.remote_guard.is_active() || disconnect.is_triggered() {
+            return false;
+        }
+        let mut guard = self.inner.lock().expect("daemon state poisoned");
+        self.sync_pending_takeover_locked(&mut guard);
+        guard.surface_seq == expected_seq
+            && guard.session.current_epoch() == control_epoch
+            && guard.session.state() == SessionState::Active
+            && guard.session.is_owner(caller)
+            && !self.remote_guard.is_active()
+            && !disconnect.is_latched()
     }
 
     fn evaluate_step_policy(
@@ -2204,7 +2612,11 @@ impl DaemonDispatcher {
             TargetInspection::Target(info) => Some(info),
             TargetInspection::NotApplicable => None,
             TargetInspection::Unavailable { code, next, reason } => {
-                return PolicyDecision::Deny { code, next, reason };
+                return PolicyDecision::Deny {
+                    code,
+                    next,
+                    reason: sanitize_occlusion_reason_for_scope(reason, scope),
+                };
             }
         };
         let decision = self.policy.evaluate_step_for_caller(
@@ -2537,6 +2949,8 @@ impl DaemonDispatcher {
         params: Value,
         caller: Option<CallerCard>,
         channel: IpcChannelKind,
+        connection_id: Option<u64>,
+        disconnect: &DisconnectSignal,
     ) -> IpcResponse {
         let req: ControlRequest = match serde_json::from_value(params) {
             Ok(r) => r,
@@ -2625,6 +3039,12 @@ impl DaemonDispatcher {
             }
         };
 
+        enum ControlOpResult {
+            Epoch(u64),
+            Resume(ResumeOutcome),
+        }
+
+        let disconnected_before = disconnect.is_triggered();
         let (op_res, prev_epoch_for_visual_release, final_state, fallback_epoch) = {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
@@ -2638,13 +3058,28 @@ impl DaemonDispatcher {
             };
 
             let op_res = match req.action {
-                ControlAction::Pause => guard.session.pause(&caller),
-                ControlAction::Resume => guard.session.resume_paused(&caller),
-                ControlAction::Stop | ControlAction::Release => guard.session.release(&caller),
+                ControlAction::Pause => guard.session.pause(&caller).map(ControlOpResult::Epoch),
+                ControlAction::Resume => guard
+                    .session
+                    .resume_paused(
+                        &caller,
+                        connection_id,
+                        disconnected_before || disconnect.is_latched(),
+                    )
+                    .map(ControlOpResult::Resume),
+                ControlAction::Stop | ControlAction::Release => {
+                    guard.session.release(&caller).map(ControlOpResult::Epoch)
+                }
                 ControlAction::RemoteHold | ControlAction::RemoteRelease => unreachable!(),
             };
-            if op_res.is_ok() {
-                guard.clear_ephemeral_refs();
+            match &op_res {
+                Ok(ControlOpResult::Resume(ResumeOutcome::AlreadyActive(_))) => {
+                    // Repeated resume on an already-active live connection keeps existing refs/glow intact.
+                }
+                Ok(_) => {
+                    guard.clear_ephemeral_refs();
+                }
+                Err(_) => {}
             }
             (
                 op_res,
@@ -2655,24 +3090,91 @@ impl DaemonDispatcher {
         };
 
         match op_res {
-            Ok(epoch) => {
-                match req.action {
-                    ControlAction::Release => {
+            Ok(outcome) => {
+                let epoch = match (req.action, outcome) {
+                    (ControlAction::Release, ControlOpResult::Epoch(epoch)) => {
                         if let Some(released_epoch) = prev_epoch_for_visual_release {
                             self.backend.mark_visual_release(released_epoch);
                         }
                         self.backend.emergency_stop_and_release_keys(epoch);
                         self.backend.set_glow_state(GlowVisualState::Hidden);
+                        epoch
                     }
-                    ControlAction::Pause | ControlAction::Stop => {
+                    (ControlAction::Pause | ControlAction::Stop, ControlOpResult::Epoch(epoch)) => {
                         self.backend.emergency_stop_and_release_keys(epoch);
                         self.backend.set_glow_state(GlowVisualState::Hidden);
+                        epoch
                     }
-                    ControlAction::Resume => {
+                    (
+                        ControlAction::Resume,
+                        ControlOpResult::Resume(ResumeOutcome::AlreadyActive(epoch)),
+                    ) => epoch,
+                    (
+                        ControlAction::Resume,
+                        ControlOpResult::Resume(ResumeOutcome::SoftRebind {
+                            prev_epoch,
+                            new_epoch,
+                        }),
+                    ) => {
+                        let rebound = !disconnect.is_triggered()
+                            && self.backend.rebind_epoch(prev_epoch, new_epoch);
+                        let disconnected_after = disconnect.is_triggered();
+                        let still_clean = if rebound && !disconnected_after {
+                            let mut guard = self.inner.lock().expect("daemon state poisoned");
+                            self.sync_pending_takeover_locked(&mut guard);
+                            guard.session.current_epoch() == new_epoch
+                                && guard.session.state() == SessionState::Active
+                                && guard.session.is_owner(&caller)
+                                && !disconnect.is_latched()
+                        } else {
+                            false
+                        };
+                        if !still_clean {
+                            let (abort_epoch_opt, final_ep, final_st, owner_summary) = {
+                                let mut guard = self.inner.lock().expect("daemon state poisoned");
+                                self.sync_pending_takeover_locked(&mut guard);
+                                let ab =
+                                    guard.session.abort_failed_resume_rebind(&caller, new_epoch);
+                                (
+                                    ab,
+                                    guard.session.current_epoch(),
+                                    guard.session.state(),
+                                    guard.session.public_owner_summary(),
+                                )
+                            };
+                            if let Some(abort_epoch) = abort_epoch_opt {
+                                self.backend.emergency_stop_and_release_keys(abort_epoch);
+                                self.backend.set_glow_state(GlowVisualState::Hidden);
+                            }
+                            let res = ControlResult {
+                                ok: false,
+                                action: req.action,
+                                state: final_st.as_str().into(),
+                                control_epoch: final_ep,
+                                code: Some(ErrorCode::UserControl),
+                                message: Some(
+                                    "原会话监视或提示已失效，已安全停止并切断旧票，无法原位恢复；请释放后重新由本人确认开启。"
+                                        .into(),
+                                ),
+                                next: Some(NextHint::HandoffToUser),
+                                owner: owner_summary,
+                            };
+                            return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
+                        }
+                        new_epoch
+                    }
+                    (
+                        ControlAction::Resume,
+                        ControlOpResult::Resume(ResumeOutcome::StandardResume(new_epoch)),
+                    ) => {
+                        // Standard resume (non-soft-rebind) tears down any old visual/guard presence cleanly
+                        // so no stale pre-authorization or active glow leaks across pause/resume.
+                        self.backend.emergency_stop_and_release_keys(new_epoch);
                         self.backend.set_glow_state(GlowVisualState::Hidden);
+                        new_epoch
                     }
-                    ControlAction::RemoteHold | ControlAction::RemoteRelease => unreachable!(),
-                }
+                    _ => unreachable!(),
+                };
                 let res = ControlResult {
                     ok: true,
                     action: req.action,
@@ -2717,6 +3219,53 @@ impl DaemonDispatcher {
                 "control_epoch": new_epoch
             }),
         )
+    }
+}
+
+fn committed_image_point_id(step: &ResolvedActStep) -> Option<&str> {
+    match step {
+        ResolvedActStep::Click {
+            target: ResolvedTarget::ScreenPoint(pt),
+            ..
+        }
+        | ResolvedActStep::Scroll {
+            target: Some(ResolvedTarget::ScreenPoint(pt)),
+            ..
+        } => Some(pt.image_id.as_str()),
+        _ => None,
+    }
+}
+
+fn sanitize_occlusion_reason_for_scope(reason: String, scope: &AuthorizationScope) -> String {
+    let restrict_titles = matches!(scope, AuthorizationScope::ReadOnly)
+        || matches!(
+            scope,
+            AuthorizationScope::Restricted { allowed_apps, .. } if !allowed_apps.is_empty()
+        );
+    if !restrict_titles {
+        return reason;
+    }
+    const MARKER: &str = "当前点位被「";
+    const GENERIC: &str = "当前点位被其它窗口遮挡，请在授权范围核对。";
+    if let Some(idx) = reason.find(MARKER) {
+        let mut out = reason[..idx].to_string();
+        out.push_str(GENERIC);
+        out
+    } else {
+        reason
+    }
+}
+
+fn append_non_activating_missing_note(message: &mut Option<String>) {
+    const NOTE: &str = "未再观察到目标窗，请调 desktop_windows 确认";
+    match message {
+        Some(existing) if !existing.is_empty() => {
+            if !existing.contains(NOTE) {
+                existing.push('；');
+                existing.push_str(NOTE);
+            }
+        }
+        _ => *message = Some(NOTE.to_string()),
     }
 }
 
@@ -2991,6 +3540,7 @@ fn register_observe_into_inner(
     observed: &mut ObserveResult,
     scope: &AuthorizationScope,
 ) {
+    guard.bump_surface_seq();
     let win_id_opt = observed.window.as_ref().map(|w| w.window_id.clone());
     if guard.last_observed_window_id != win_id_opt {
         guard.evict_window_images_for_switch();
@@ -3002,20 +3552,31 @@ fn register_observe_into_inner(
         guard.images.retain_only_snapshot(snap_id);
         if let Some(img) = observed.image.as_ref() {
             guard.evicted_window_image_ids.remove(&img.image_id);
-            guard.images.register(snap_id, control_epoch, img);
+            let non_act_win = observed
+                .window
+                .as_ref()
+                .filter(|w| w.non_activating)
+                .map(|w| w.window_id.clone());
+            guard
+                .images
+                .register_with_window(snap_id, control_epoch, img, non_act_win);
             let win_key = win_id_opt.clone().unwrap_or_default();
             guard
                 .recent_image_snapshots
-                .retain(|(s, ep, w, _)| *ep == control_epoch && w == &win_key && s != snap_id);
+                .retain(|m| m.epoch == control_epoch && m.window_id == win_key && m.snapshot_id != *snap_id);
             while guard.recent_image_snapshots.len() >= MAX_RECENT_IMAGE_SNAPSHOTS {
                 guard.recent_image_snapshots.pop_front();
             }
-            guard.recent_image_snapshots.push_back((
-                snap_id.clone(),
-                control_epoch,
-                win_key,
-                img.image_id.clone(),
-            ));
+            guard.recent_image_snapshots.push_back(FrameMeta {
+                snapshot_id: snap_id.clone(),
+                epoch: control_epoch,
+                window_id: win_key,
+                image_id: img.image_id.clone(),
+                width: img.width,
+                height: img.height,
+                scale: img.scale,
+                zoom_count: 0,
+            });
         }
     }
 
@@ -3038,6 +3599,443 @@ fn register_observe_into_inner(
     }
 }
 
+fn validate_zoom_region_against_frame(
+    snapshot_id: &str,
+    region: [i32; 4],
+    frame: &FrameMeta,
+) -> Option<String> {
+    let fw = i64::from(frame.width);
+    let fh = i64::from(frame.height);
+    if fw <= 0 || fh <= 0 {
+        return None;
+    }
+    let [left, top, w, h] = region.map(i64::from);
+    if left >= 0 && top >= 0 && left + w <= fw && top + h <= fh {
+        return None;
+    }
+    let range_hint = if w <= fw && h <= fh {
+        format!(
+            "该宽高 {w}x{h} 的合法左上角须在 x=0..{}、y=0..{}",
+            fw - w,
+            fh - h
+        )
+    } else {
+        format!("请先将裁切宽高缩小至不超过 {fw}x{fh}")
+    };
+    let [sx, sy] = frame.scale;
+    let scale_hint = if (sx - 1.0).abs() > 0.05
+        && sx.is_finite()
+        && sy.is_finite()
+        && sx > 0.0
+        && sy > 0.0
+        && left >= 0
+        && top >= 0
+        && (left + w) as f64 <= (fw as f64 * sx + 4.0)
+        && (top + h) as f64 <= (fh as f64 * sy + 4.0)
+    {
+        format!(
+            "；疑似误传屏幕物理 bounds（缩放 {:.2}x，折算图坐标约 [{},{},{},{}]）",
+            sx,
+            (left as f64 / sx).round() as i64,
+            (top as f64 / sy).round() as i64,
+            ((w as f64 / sx).round() as i64).max(1),
+            ((h as f64 / sy).round() as i64).max(1),
+        )
+    } else if (fw < 1000 || fh < 1000) && left >= 0 && top >= 0 && left + w <= 1000 && top + h <= 1000 {
+        "；勿用 0..1000 归一化坐标".to_string()
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "invalid_params: region [{left},{top},{w},{h}] 超出快照 `{snapshot_id}` 概览图范围 0..{fw} x 0..{fh}（{range_hint}{scale_hint}；请用概览图像素勿乘 scale，整页字小请提高 max_edge 重观）"
+    ))
+}
+
+fn build_post_observe_request(
+    mode: PostObserveMode,
+    scope: Option<AuthorizationScope>,
+    window_id: Option<String>,
+) -> ObserveRequest {
+    let (view, detail, max_edge) = match mode {
+        // Leave `max_edge: None` for Both and pass `DetailLevel::Normal` so Win32 samples up to 16
+        // items and chooses the default 960px combined overview without shadowing explicit max_edge.
+        PostObserveMode::Both => (ObserveView::Both, DetailLevel::Normal, None),
+        PostObserveMode::Image => (ObserveView::Image, DetailLevel::Normal, Some(960)),
+        PostObserveMode::None | PostObserveMode::Auto | PostObserveMode::Tree => {
+            (ObserveView::Tree, DetailLevel::Brief, Some(960))
+        }
+    };
+    ObserveRequest {
+        view,
+        window_id,
+        detail,
+        max_edge,
+        scope,
+        ..Default::default()
+    }
+}
+
+fn collapse_display_whitespace(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_ws = false;
+    for ch in input.trim().chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    out
+}
+
+fn ellipsize_middle_utf8(input: &str, max_bytes: usize) -> String {
+    const ELLIPSIS: &str = "…";
+    if input.len() <= max_bytes || max_bytes <= ELLIPSIS.len() + 2 {
+        return input.to_string();
+    }
+    let avail = max_bytes - ELLIPSIS.len();
+    let head_budget = avail / 2;
+    let tail_budget = avail - head_budget;
+
+    let mut head_end = 0;
+    for (idx, ch) in input.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > head_budget {
+            break;
+        }
+        head_end = next;
+    }
+
+    let mut tail_start = input.len();
+    for (idx, ch) in input.char_indices().rev() {
+        let span = input.len() - idx;
+        if span > tail_budget {
+            break;
+        }
+        if idx < head_end {
+            break;
+        }
+        tail_start = idx;
+        let _ = ch;
+    }
+
+    if head_end == 0 || tail_start >= input.len() || head_end >= tail_start {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(head_end + ELLIPSIS.len() + (input.len() - tail_start));
+    out.push_str(&input[..head_end]);
+    out.push_str(ELLIPSIS);
+    out.push_str(&input[tail_start..]);
+    out
+}
+
+fn is_protected_address_bar(el: &UiElementSummary) -> bool {
+    el.editable && is_verified_address_bar_name(&el.name)
+}
+
+fn is_protected_heading(el: &UiElementSummary) -> bool {
+    el.role.eq_ignore_ascii_case("Heading")
+        || el
+            .aria_role
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case("heading"))
+}
+
+/// Compacts model-facing `elements` ONLY AFTER full-fidelity URL extraction, hint recall, and snapshot
+/// registration have completed.
+/// - Preserves address bar names/values and primary conversation heading verbatim.
+/// - Never folds whitespace or drops `value_preview` on `editable` controls (preserving empty `Some("")`,
+///   whitespace-only drafts `Some("   ")`, and values identical to the field label).
+/// - Detects name collisions against ORIGINAL raw names (so `"a  b"` and `"a b"` never collide).
+/// - Bounds protected anchors (first address bar, first focused control, first heading) and packs
+///   duplicate-name non-protected sibling groups atomically in pairs within budget (never fabricating
+///   fake uniqueness by leaving a single non-protected survivor, and never silently exceeding budget).
+/// - Honestly marks `truncated = true` whenever any preview, anchor overflow, or trailing element is trimmed.
+fn compact_observe_elements_for_budget(
+    elements: &mut Vec<UiElementSummary>,
+    truncated: &mut bool,
+    detail: DetailLevel,
+    is_post_observe: bool,
+    is_both: bool,
+) {
+    if elements.is_empty() {
+        return;
+    }
+    let (byte_budget, max_items) = if is_post_observe {
+        if is_both {
+            (2_048usize, 16usize)
+        } else {
+            (1_152usize, 8usize)
+        }
+    } else {
+        match (detail, is_both) {
+            (DetailLevel::Brief, _) => (1_280usize, 8usize),
+            (DetailLevel::Normal, true) => (2_560usize, 16usize),
+            (DetailLevel::Normal, false) => (2_560usize, 32usize),
+            (DetailLevel::Full, _) => (6_400usize, 80usize),
+        }
+    };
+
+    // 1. Compute candidate shortened names while checking collisions against ORIGINAL raw names
+    //    (catching whitespace-only differences such as `"a  b"` vs `"a b"` as well as shared-affix names).
+    let raw_names: Vec<String> = elements.iter().map(|el| el.name.clone()).collect();
+    let mut candidate_names: Vec<String> = Vec::with_capacity(elements.len());
+    let mut cand_to_raws: HashMap<String, HashSet<String>> = HashMap::new();
+
+    for (idx, el) in elements.iter().enumerate() {
+        let keep_verbatim = is_protected_address_bar(el) || is_protected_heading(el);
+        let cand = if keep_verbatim {
+            raw_names[idx].clone()
+        } else {
+            let folded = collapse_display_whitespace(&raw_names[idx]);
+            let limit = if el.focused { 192 } else { 96 };
+            if folded.len() <= limit {
+                folded
+            } else {
+                ellipsize_middle_utf8(&folded, limit)
+            }
+        };
+        cand_to_raws
+            .entry(cand.clone())
+            .or_default()
+            .insert(raw_names[idx].clone());
+        candidate_names.push(cand);
+    }
+
+    for (idx, el) in elements.iter_mut().enumerate() {
+        let keep_verbatim = is_protected_address_bar(el) || is_protected_heading(el);
+        let cand = &candidate_names[idx];
+        let collides = cand_to_raws.get(cand).is_some_and(|set| set.len() > 1);
+        let final_name = if keep_verbatim || collides {
+            raw_names[idx].clone()
+        } else {
+            cand.clone()
+        };
+        if !keep_verbatim && !collides && final_name.contains('…') && final_name != raw_names[idx] {
+            *truncated = true;
+        }
+        el.name = final_name;
+
+        if !is_protected_address_bar(el) {
+            if el.editable {
+                // Editable controls: NEVER fold whitespace and NEVER drop value_preview when equal to name
+                // (preserving `Some("")`, whitespace-only drafts `Some("   ")`, and label-matching drafts).
+                // Only middle-ellipsize genuinely oversized previews and honestly mark `truncated = true`.
+                if let Some(vp) = el.value_preview.as_mut() {
+                    let vp_limit = if el.focused { 96 } else { 64 };
+                    if vp.len() > vp_limit {
+                        *vp = ellipsize_middle_utf8(vp, vp_limit);
+                        *truncated = true;
+                    }
+                }
+            } else if let Some(vp) = el.value_preview.as_mut() {
+                let vp_folded = collapse_display_whitespace(vp);
+                if !vp_folded.is_empty() && vp_folded == el.name {
+                    el.value_preview = None;
+                } else {
+                    let vp_limit = if el.focused { 96 } else { 64 };
+                    if vp_folded.len() > vp_limit {
+                        *vp = ellipsize_middle_utf8(&vp_folded, vp_limit);
+                        *truncated = true;
+                    } else {
+                        *vp = vp_folded;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Pack elements by real UTF-8 JSON byte cost.
+    let item_bytes: Vec<usize> = elements
+        .iter()
+        .map(|el| serde_json::to_vec(el).map(|v| v.len() + 1).unwrap_or(160))
+        .collect();
+    let array_overhead = 1usize;
+    let total_bytes = array_overhead + item_bytes.iter().sum::<usize>();
+    if total_bytes <= byte_budget && elements.len() <= max_items {
+        return;
+    }
+
+    // Build final display-name sibling groups so we never turn a >=2 duplicate-name group
+    // into a fake-unique single non-protected survivor.
+    let mut name_groups: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, el) in elements.iter().enumerate() {
+        if !el.name.is_empty() {
+            name_groups.entry(el.name.clone()).or_default().push(idx);
+        }
+    }
+
+    let mut chosen = vec![false; elements.len()];
+    let mut used_bytes = array_overhead;
+    let mut used_count = 0usize;
+
+    // Pass A: Bound protected anchors to at most one primary address bar, one focused control,
+    // and one primary heading (preventing unbounded anchor lists from blowing up the budget).
+    // Additional headings/controls still compete normally in Pass B.
+    let mut kept_addr = false;
+    let mut kept_focused = false;
+    let mut kept_heading = false;
+    for (idx, el) in elements.iter().enumerate() {
+        let pick_addr = !kept_addr && is_protected_address_bar(el);
+        let pick_focused = !kept_focused && el.focused;
+        let pick_heading = !kept_heading && is_protected_heading(el);
+        if pick_addr || pick_focused || pick_heading {
+            chosen[idx] = true;
+            used_bytes += item_bytes[idx];
+            used_count += 1;
+            if is_protected_address_bar(el) {
+                kept_addr = true;
+            }
+            if el.focused {
+                kept_focused = true;
+            }
+            if is_protected_heading(el) {
+                kept_heading = true;
+            }
+        }
+    }
+    if used_bytes > byte_budget {
+        // Oversized core anchor(s) are preserved honestly rather than dropped silently,
+        // and `truncated` is forced true to signal that remaining items were omitted.
+        *truncated = true;
+    }
+
+    // If a protected anchor selected in Pass A belongs to a duplicate-name group (>= 2),
+    // try to fit one sibling within the remaining budget so ambiguity stays visible.
+    let mut group_chosen_counts: HashMap<String, usize> = HashMap::new();
+    for (idx, is_chosen) in chosen.iter().enumerate() {
+        if *is_chosen && !elements[idx].name.is_empty() {
+            *group_chosen_counts.entry(elements[idx].name.clone()).or_insert(0) += 1;
+        }
+    }
+    for (name, indices) in &name_groups {
+        if indices.len() >= 2 && group_chosen_counts.get(name).copied().unwrap_or(0) == 1 {
+            if let Some(&sib_idx) = indices.iter().find(|&&i| !chosen[i]) {
+                let cost = item_bytes[sib_idx];
+                if used_count < max_items && used_bytes + cost <= byte_budget {
+                    chosen[sib_idx] = true;
+                    used_bytes += cost;
+                    used_count += 1;
+                    *group_chosen_counts.entry(name.clone()).or_insert(0) += 1;
+                } else {
+                    *truncated = true;
+                }
+            }
+        }
+    }
+
+    // Pass B: Pack remaining elements strictly within `(byte_budget, max_items)` in priority order.
+    // Non-protected duplicate-name groups with 0 chosen members are admitted atomically as a pair (>= 2)
+    // or skipped together so truncation never fabricates a fake-unique single survivor.
+    let mut skipped_dup_groups: HashSet<String> = HashSet::new();
+    for idx in 0..elements.len() {
+        if chosen[idx] {
+            continue;
+        }
+        let name = &elements[idx].name;
+        let is_dup_group = !name.is_empty()
+            && name_groups.get(name).is_some_and(|g| g.len() >= 2);
+        if is_dup_group {
+            let already = group_chosen_counts.get(name).copied().unwrap_or(0);
+            if already == 0 {
+                if skipped_dup_groups.contains(name) {
+                    continue;
+                }
+                let siblings = &name_groups[name];
+                let unchosen: Vec<usize> = siblings.iter().copied().filter(|&i| !chosen[i]).collect();
+                if unchosen.len() >= 2 {
+                    let i1 = unchosen[0];
+                    let i2 = unchosen[1];
+                    let pair_cost = item_bytes[i1] + item_bytes[i2];
+                    if used_count + 2 <= max_items && used_bytes + pair_cost <= byte_budget {
+                        chosen[i1] = true;
+                        chosen[i2] = true;
+                        used_bytes += pair_cost;
+                        used_count += 2;
+                        *group_chosen_counts.entry(name.clone()).or_insert(0) += 2;
+                    } else {
+                        skipped_dup_groups.insert(name.clone());
+                        *truncated = true;
+                    }
+                }
+                continue;
+            }
+        }
+
+        let cost = item_bytes[idx];
+        if used_count < max_items && used_bytes + cost <= byte_budget {
+            chosen[idx] = true;
+            used_bytes += cost;
+            used_count += 1;
+            if !name.is_empty() {
+                *group_chosen_counts.entry(name.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+
+    if chosen.iter().any(|c| !*c) {
+        *truncated = true;
+    }
+    let mut kept = Vec::with_capacity(elements.len());
+    for (idx, el) in elements.drain(..).enumerate() {
+        if chosen[idx] {
+            kept.push(el);
+        }
+    }
+    *elements = kept;
+}
+
+/// Keeps `desktop_windows` tray listings compact after all items have been registered in daemon state,
+/// returning `(total_matched, omitted_count)` so callers are NEVER left with silent truncation:
+/// - Non-empty `query`: preserves exact `item_id` lookup and Unicode case-insensitive name/app match, capped at 8.
+/// - Empty `query`: prioritizes bound/wakeable tray items ahead of unbound system icons, capped at 10.
+fn compact_tray_items_for_budget(
+    tray_items: &mut Vec<ShellTrayItem>,
+    query: Option<&str>,
+) -> (u32, u32) {
+    if tray_items.is_empty() {
+        return (0, 0);
+    }
+    let raw_q = query.map(str::trim).unwrap_or_default();
+    let q = raw_q.to_lowercase();
+    if !q.is_empty() {
+        tray_items.retain(|item| {
+            item.item_id == raw_q
+                || item.item_id.to_lowercase() == q
+                || item.name.to_lowercase().contains(&q)
+                || item
+                    .app
+                    .as_deref()
+                    .is_some_and(|a| a.to_lowercase().contains(&q))
+        });
+        let total = tray_items.len() as u32;
+        tray_items.sort_by_key(|item| {
+            let bound = item.wakeable || item.app.is_some() || item.hidden_window_id.is_some();
+            if bound { 0u8 } else { 1u8 }
+        });
+        const QUERY_CAP: usize = 8;
+        let omitted = tray_items.len().saturating_sub(QUERY_CAP) as u32;
+        tray_items.truncate(QUERY_CAP);
+        (total, omitted)
+    } else {
+        let total = tray_items.len() as u32;
+        const UNFILTERED_CAP: usize = 10;
+        let omitted = tray_items.len().saturating_sub(UNFILTERED_CAP) as u32;
+        if tray_items.len() > UNFILTERED_CAP {
+            tray_items.sort_by_key(|item| {
+                let bound = item.wakeable || item.app.is_some() || item.hidden_window_id.is_some();
+                if bound { 0u8 } else { 1u8 }
+            });
+            tray_items.truncate(UNFILTERED_CAP);
+        }
+        (total, omitted)
+    }
+}
+
 fn should_run_post_observe(
     mode: PostObserveMode,
     result: &ActBatchResult,
@@ -3054,7 +4052,7 @@ fn should_run_post_observe(
     }
     match mode {
         PostObserveMode::None => false,
-        PostObserveMode::Tree | PostObserveMode::Image => true,
+        PostObserveMode::Tree | PostObserveMode::Image | PostObserveMode::Both => true,
         PostObserveMode::Auto => {
             if result.phase == ActionPhase::Submitted
                 || result.code == Some(ErrorCode::ValueMismatch)
@@ -3079,6 +4077,7 @@ fn should_run_post_observe(
 fn should_settle_before_post_observe(
     resolved_steps: &[ResolvedActStep],
     result: &ActBatchResult,
+    mode: PostObserveMode,
 ) -> bool {
     let last_executed = if result.phase == ActionPhase::Submitted {
         result
@@ -3090,6 +4089,14 @@ fn should_settle_before_post_observe(
     } else {
         None
     };
+    if mode == PostObserveMode::Both
+        && matches!(
+            last_executed,
+            Some(ResolvedActStep::TypeText { .. } | ResolvedActStep::SetValue { .. })
+        )
+    {
+        return true;
+    }
     matches!(
         last_executed,
         Some(
@@ -3164,6 +4171,7 @@ fn launch_result_from_ledger_outcome(outcome: BeginOperationOutcome) -> LaunchAp
             }),
             next: res.next,
             owner: res.owner,
+            post_observe: None,
         },
         BeginOperationOutcome::ProceedNew => unreachable!("caller checks ProceedNew separately"),
     }
@@ -3373,7 +4381,7 @@ fn resolve_target_against_epoch(
                         ErrorCode::ProtocolError,
                         NextHint::FixRequest,
                         format!(
-                            "托盘项 '{window_id}'（{tray_name}）未绑定可唤醒窗口，无法直接 focus；请改用 desktop_launch_app 按应用名唤醒。"
+                            "托盘项 '{window_id}'（{tray_name}）未绑定到唯一运行进程，无法直接 focus；请先调 desktop_windows(query=\"{tray_name}\") 核实目标窗口或改用 desktop_launch_app。"
                         ),
                     ));
                 }
@@ -3405,6 +4413,13 @@ fn resolve_step_against_epoch(
             expect,
         } => {
             let resolved_target = resolve_target_against_epoch(target, guard, epoch)?;
+            if !matches!(resolved_target, ResolvedTarget::Element(_)) {
+                return Err((
+                    ErrorCode::InvalidParams,
+                    NextHint::FixRequest,
+                    "type_text 仅支持元素 ref 目标，请先观察并选择可编辑输入框的 @ref。".into(),
+                ));
+            }
             Ok(ResolvedActStep::TypeText {
                 target: resolved_target,
                 text: text.clone(),
@@ -3434,6 +4449,26 @@ fn resolve_step_against_epoch(
             expect,
         } => {
             let resolved_target = resolve_target_against_epoch(target, guard, epoch)?;
+            if matches!(resolved_target, ResolvedTarget::ScreenPoint(_)) {
+                if *prefer_control {
+                    return Err((
+                        ErrorCode::InvalidParams,
+                        NextHint::FixRequest,
+                        "prefer_control 仅适用于元素 ref；像素坐标点击请去掉 prefer_control 或改用元素 ref。"
+                            .into(),
+                    ));
+                }
+                if before.as_ref().is_some_and(|b| b.element_selected.is_some())
+                    || expect.as_ref().is_some_and(|e| e.element_selected.is_some())
+                {
+                    return Err((
+                        ErrorCode::InvalidParams,
+                        NextHint::FixRequest,
+                        "像素坐标目标不支持 element_selected 条件，请改用元素 ref 或移除该条件。"
+                            .into(),
+                    ));
+                }
+            }
             Ok(ResolvedActStep::Click {
                 target: resolved_target,
                 button: *button,

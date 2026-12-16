@@ -191,7 +191,7 @@ impl SkillStore {
                 ],
                 required_scope: SkillScopeTag::DraftOnly,
                 requests_permission_expansion: false,
-                summary_hint: "地址栏会自动补全，整段写网址优先 set_value + value_equals，核实际网址后再回车；有站点入口可直点。".into(),
+                summary_hint: "地址栏会自动补全，先聚焦地址栏再整段 set_value + value_equals，核对实际网址完全匹配后再回车；有站点入口可直点。".into(),
                 steps: vec![
                     "若页面已有明确站点快捷入口，优先直接点击进入".into(),
                     "需向浏览器地址栏写网址时，优先对地址栏控件执行 set_value 并配 value_equals 核对整段网址，避免逐字输入触发历史补全高亮".into(),

@@ -264,6 +264,9 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
                     );
                 }
                 if !known.target.hit([point.x, point.y]) {
+                    if let Some(reason) = known.target.obstruction_at([point.x, point.y]) {
+                        return Err(format!("stale_ref:{reason}"));
+                    }
                     return Err(
                         "stale_ref:该点当前未命中已核实的目标窗口，请检查遮挡和控件归属".into(),
                     );

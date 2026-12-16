@@ -201,11 +201,13 @@ impl DesktopBackend for SimNotepadBackend {
                 app: "notepad.exe".into(),
                 title: "无标题 - 记事本".into(),
                 focused: true,
+                non_activating: false,
                 bounds: [0, 0, 800, 600],
             }),
             elements: vec![UiElementSummary {
                 element_ref: ElementRef::parse("@s8:e2").unwrap(),
                 role: "Document".into(),
+                invokable: None,
                 enabled: None,
                 selected: None,
                 checked: None,
