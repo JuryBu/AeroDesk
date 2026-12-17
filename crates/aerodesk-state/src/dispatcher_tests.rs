@@ -6106,3 +6106,330 @@ fn session_mode_normal_turbo_enforces_lock_scope_lifecycle_soft_rebind_and_old_o
 
     let _ = std::fs::remove_file(&ledger_path);
 }
+
+#[test]
+fn act_batch_prevalidates_window_focused_before_execution_to_avoid_outcome_unknown() {
+    struct WfBackend {
+        exec_calls: AtomicU64,
+    }
+    impl WfBackend {
+        fn new() -> Self {
+            Self {
+                exec_calls: AtomicU64::new(0),
+            }
+        }
+    }
+    impl DesktopBackend for WfBackend {
+        fn ocr_available(&self) -> bool {
+            false
+        }
+        fn execute_type_text(
+            &self,
+            _: &ElementRef,
+            _: &str,
+            _: Option<&BeforeCondition>,
+            _: Option<&ExpectCondition>,
+            _: u64,
+            _: &DisconnectSignal,
+        ) -> TypeTextExecutionOutcome {
+            panic!("unused in window_focused precheck test")
+        }
+        fn emergency_stop_and_release_keys(&self, _: u64) {}
+        fn set_glow_state(&self, _: GlowVisualState) {}
+        fn capabilities(&self) -> Vec<String> {
+            aerodesk_protocol::PHASE1B_FULL_CAPABILITIES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        }
+        fn observe(&self, _req: &ObserveRequest, control_epoch: u64) -> ObserveResult {
+            ObserveResult {
+                ok: true,
+                snapshot_id: Some("s_wf".into()),
+                control_epoch: Some(control_epoch),
+                window: Some(WindowSummary {
+                    window_id: "w1b58-2c04-1a08-1dc8f901-c018-h3e8-1dc8f902".into(),
+                    hwnd: 0x2c04,
+                    pid: 0x1b58,
+                    app: "catlink.exe".into(),
+                    title: "猫猫连线".into(),
+                    focused: true,
+                    non_activating: false,
+                    bounds: [0, 0, 960, 640],
+                }),
+                page_url: None,
+                elements: vec![UiElementSummary {
+                    element_ref: ElementRef::parse("@s_wf:e1").unwrap(),
+                    role: "Button".into(),
+                    name: "打开".into(),
+                    value_preview: None,
+                    editable: false,
+                    focused: false,
+                    enabled: Some(true),
+                    selected: None,
+                    checked: None,
+                    expanded: None,
+                    aria_role: None,
+                    invokable: Some(true),
+                    bounds: [800, 560, 900, 600],
+                }],
+                image: None,
+                copied_to_clipboard: false,
+                skill_hints: Vec::new(),
+                truncated: false,
+                code: None,
+                message: None,
+                next: None,
+                owner: None,
+            }
+        }
+        fn execute_step(
+            &self,
+            _step: &ResolvedActStep,
+            _control_epoch: u64,
+            _disconnect: &DisconnectSignal,
+        ) -> StepExecutionOutcome {
+            self.exec_calls.fetch_add(1, Ordering::SeqCst);
+            StepExecutionOutcome::Confirmed {
+                evidence: Evidence {
+                    check: Some("clicked".into()),
+                    matched: Some(true),
+                    verified_prefix_chars: None,
+                    note: None,
+                },
+            }
+        }
+        fn check_hard_forbidden(&self, _target: &OperationTarget) -> Option<String> {
+            None
+        }
+    }
+
+    let backend = Arc::new(WfBackend::new());
+    let ledger_path = test_ledger("window_focused_precheck");
+    let owner = CallerCard::new("antigravity", "c-wf", Some("Antigravity".into()), true);
+
+    // Pre-seed a legacy historical `outcome_unknown` ledger entry carrying an old Chinese title
+    // in expect.window_focused to verify receipt lookup takes precedence over new validation.
+    let legacy_req = ActBatchRequest {
+        operation_id: "op-legacy-unknown".into(),
+        steps: vec![ActStep::Click {
+            target: OperationTarget::Element {
+                element_ref: ElementRef::parse("@s_wf:e1").unwrap(),
+            },
+            button: aerodesk_protocol::MouseButton::Left,
+            count: 1,
+            prefer_control: false,
+            before: None,
+            expect: Some(aerodesk_protocol::ExpectCondition {
+                window_focused: Some("猫猫连线".into()),
+                ..Default::default()
+            }),
+        }],
+        scope: None,
+        post_observe: PostObserveMode::None,
+        caller_label: None,
+        mode: None,
+    };
+    {
+        let mut seeded = OperationLedger::load_or_new(&ledger_path);
+        let fp = legacy_req.request_fingerprint();
+        assert!(matches!(
+            seeded.begin_operation(&owner, &legacy_req.operation_id, &fp, Some("@s_wf:e1".into())),
+            Ok(BeginOperationOutcome::ProceedNew)
+        ));
+        seeded
+            .record_outcome(
+                &owner,
+                &ActBatchResult {
+                    ok: false,
+                    operation_id: legacy_req.operation_id.clone(),
+                    phase: ActionPhase::Unknown,
+                    effect: ActionEffect::Unverified,
+                    completed: 0,
+                    stopped_at: Some(1),
+                    code: Some(ErrorCode::OutcomeUnknown),
+                    evidence: None,
+                    next: Some(NextHint::CheckOperationDiff),
+                    message: Some("历史未知操作必须保留原回执".into()),
+                    owner: None,
+                    execution_attempts: Some(1),
+                    confirmation: None,
+                    post_observe: None,
+                },
+            )
+            .unwrap();
+    }
+
+    let dispatcher = DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        Arc::new(LocalTestMutexProvider::new()),
+        OperationLedger::load_or_new(&ledger_path),
+        backend.clone(),
+    );
+    let disc = DisconnectSignal::new();
+
+    // 0. Historical ledger receipt MUST be returned verbatim even though the legacy payload fails new static checks.
+    let r_legacy: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(
+                    99,
+                    "desktop_act_batch",
+                    serde_json::to_value(&legacy_req).unwrap(),
+                    Some(owner.clone()),
+                ),
+                Some(10),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!r_legacy.ok);
+    assert_eq!(r_legacy.phase, ActionPhase::Unknown);
+    assert_eq!(r_legacy.code, Some(ErrorCode::OutcomeUnknown));
+    assert_eq!(backend.exec_calls.load(Ordering::SeqCst), 0);
+
+    // Observe to enter active epoch and register known hosted window_id.
+    let obs: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(
+                    1,
+                    "desktop_observe",
+                    json!({"view": "tree", "mode": "normal"}),
+                    Some(owner.clone()),
+                ),
+                Some(10),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(obs.ok);
+    let snap = obs.snapshot_id.as_deref().unwrap();
+    let known_win = obs.window.as_ref().unwrap().window_id.clone();
+
+    let run_steps = |req_id: u64, op_id: &str, steps: Value| -> ActBatchResult {
+        serde_json::from_value(
+            dispatcher
+                .handle_request_on_connection(
+                    make_req(
+                        req_id,
+                        "desktop_act_batch",
+                        json!({
+                            "operation_id": op_id,
+                            "steps": steps
+                        }),
+                        Some(owner.clone()),
+                    ),
+                    Some(10),
+                    &disc,
+                )
+                .result
+                .unwrap(),
+        )
+        .unwrap()
+    };
+
+    let make_click = |before: Option<&str>, expect: Option<&str>| -> Value {
+        let mut step = json!({
+            "action": "click",
+            "target": {"ref": format!("@{snap}:e1")}
+        });
+        if let Some(b) = before {
+            step["before"] = json!({"window_focused": b});
+        }
+        if let Some(e) = expect {
+            step["expect"] = json!({"window_focused": e});
+        }
+        step
+    };
+
+    let exec_before = backend.exec_calls.load(Ordering::SeqCst);
+
+    // 1. Chinese window title in expect.window_focused -> InvalidParams BEFORE click (0 writes, no outcome_unknown, never echoes raw title).
+    let r_cn = run_steps(2, "op-wf-cn", json!([make_click(None, Some("猫猫连线"))]));
+    assert!(!r_cn.ok);
+    assert_eq!(r_cn.phase, ActionPhase::Failed);
+    assert_eq!(r_cn.effect, ActionEffect::None);
+    assert_eq!(r_cn.code, Some(ErrorCode::InvalidParams));
+    assert_eq!(r_cn.next, Some(NextHint::FixRequest));
+    assert_eq!(r_cn.execution_attempts, Some(0));
+    assert!(
+        !r_cn.message.as_deref().unwrap_or("").contains("猫猫连线"),
+        "error message must not echo raw mistyped window title"
+    );
+    assert_eq!(backend.exec_calls.load(Ordering::SeqCst), exec_before);
+
+    // 2. ASCII app name ("CatLink") not in known_window_ids -> InvalidParams BEFORE click (no raw echo).
+    let r_ascii = run_steps(3, "op-wf-ascii", json!([make_click(None, Some("CatLink"))]));
+    assert!(!r_ascii.ok);
+    assert_eq!(r_ascii.code, Some(ErrorCode::InvalidParams));
+    assert_eq!(r_ascii.next, Some(NextHint::FixRequest));
+    assert!(
+        !r_ascii.message.as_deref().unwrap_or("").contains("CatLink"),
+        "error message must not echo raw mistyped app name"
+    );
+    assert_eq!(backend.exec_calls.load(Ordering::SeqCst), exec_before);
+
+    // 3. Tray pseudo-id in before.window_focused -> InvalidParams BEFORE click.
+    let r_tray = run_steps(4, "op-wf-tray", json!([make_click(Some("tray:catlink"), None)]));
+    assert!(!r_tray.ok);
+    assert_eq!(r_tray.code, Some(ErrorCode::InvalidParams));
+    assert_eq!(r_tray.next, Some(NextHint::FixRequest));
+    assert_eq!(backend.exec_calls.load(Ordering::SeqCst), exec_before);
+
+    // 4. Blank / padded window_focused -> InvalidParams BEFORE click.
+    let r_blank = run_steps(5, "op-wf-blank", json!([make_click(None, Some("  "))]));
+    assert!(!r_blank.ok);
+    assert_eq!(r_blank.code, Some(ErrorCode::InvalidParams));
+    assert_eq!(r_blank.next, Some(NextHint::FixRequest));
+    assert_eq!(backend.exec_calls.load(Ordering::SeqCst), exec_before);
+
+    // 5. Stale real 5-part & hosted UWP window_id shapes not in current epoch -> StaleRef/Reobserve BEFORE click.
+    let r_stale5 = run_steps(
+        6,
+        "op-wf-stale5",
+        json!([make_click(None, Some("w1a-2b-3c-4d-5e"))]),
+    );
+    assert!(!r_stale5.ok);
+    assert_eq!(r_stale5.code, Some(ErrorCode::StaleRef));
+    assert_eq!(r_stale5.next, Some(NextHint::Reobserve));
+    let r_stale_uwp = run_steps(
+        61,
+        "op-wf-stale-uwp",
+        json!([make_click(None, Some("w1a-2b-3c-4d-5e-h6f-70"))]),
+    );
+    assert!(!r_stale_uwp.ok);
+    assert_eq!(r_stale_uwp.code, Some(ErrorCode::StaleRef));
+    assert_eq!(r_stale_uwp.next, Some(NextHint::Reobserve));
+    assert_eq!(backend.exec_calls.load(Ordering::SeqCst), exec_before);
+
+    // 6. Multi-step batch where step 2 has invalid expect.window_focused -> step 1 is NOT executed either.
+    let r_multi = run_steps(
+        7,
+        "op-wf-multi",
+        json!([
+            make_click(Some(&known_win), Some(&known_win)),
+            make_click(None, Some("Google Chrome"))
+        ]),
+    );
+    assert!(!r_multi.ok);
+    assert_eq!(r_multi.code, Some(ErrorCode::InvalidParams));
+    assert_eq!(r_multi.stopped_at, Some(2));
+    assert_eq!(backend.exec_calls.load(Ordering::SeqCst), exec_before);
+
+    // 7. Real known hosted window_id in before/expect.window_focused -> passes precheck and executes cleanly.
+    let r_ok = run_steps(
+        8,
+        "op-wf-ok",
+        json!([make_click(Some(&known_win), Some(&known_win))]),
+    );
+    assert!(r_ok.ok, "known window_id must pass precheck: {r_ok:?}");
+    assert_eq!(backend.exec_calls.load(Ordering::SeqCst), exec_before + 1);
+
+    let _ = std::fs::remove_file(&ledger_path);
+}

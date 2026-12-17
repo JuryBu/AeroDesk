@@ -1,4 +1,4 @@
-use super::activate::{activate, FocusError};
+use super::activate::{activate, activate_until, FocusError};
 use super::catalog::{self, ScanError};
 use super::process::{birth_time, image_path, standard_launcher, verify_access};
 use super::resolve::{self, Executable, LaunchTarget};
@@ -18,6 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+mod handoff;
 mod packaged;
 mod scope;
 
@@ -355,11 +356,14 @@ fn wait_for_window(
     with_document: bool,
     allowed: &impl Fn() -> bool,
 ) -> LaunchAppResult {
+    use handoff::{Decision, Handoff};
+
     let process = HANDLE(child.as_raw_handle());
     let pid = child.id();
     let deadline = Instant::now() + timeout;
-    let mut handoff_deadline: Option<Instant> = None;
-    let mut previous = None;
+    let within_budget = || allowed() && Instant::now() < deadline;
+    let mut handoff = Handoff::new(deadline);
+    let mut ambiguous = false;
     let interrupted = || {
         unknown(
             epoch,
@@ -375,15 +379,12 @@ fn wait_for_window(
         if !allowed() {
             return interrupted();
         }
-        if !process_alive && handoff_deadline.is_none() {
-            // Single-instance launchers (e.g. QQ / Edge / Chrome) often hand off activation to an
-            // existing background/tray instance and exit immediately; allow a bounded handoff window
-            // to verify a genuinely newly-visible foreground window of the exact same image.
-            handoff_deadline = Some((Instant::now() + Duration::from_millis(1_500)).min(deadline));
+        if !handoff.start_scan(Instant::now(), process_alive) {
+            break;
         }
-        let targets = match catalog::scan_launchable(allowed) {
+        let targets = match catalog::scan_launchable(&within_budget) {
             Ok(targets) => targets,
-            Err(ScanError::Stopped) => return interrupted(),
+            Err(ScanError::Stopped) => break,
             Err(ScanError::Windows(message)) => {
                 return unknown(epoch, ActionEffect::Partial, message)
             }
@@ -391,8 +392,8 @@ fn wait_for_window(
         let mut ready_child = Vec::new();
         let mut ready_reused = Vec::new();
         for target in targets {
-            if !allowed() {
-                return interrupted();
+            if !within_budget() {
+                break;
             }
             let same_img = resolve::same_image(&target.process.path, executable)
                 && target.same_instance()
@@ -405,121 +406,116 @@ fn wait_for_window(
                     ready_reused.push(target);
                 }
             }
-            if !allowed() {
-                return interrupted();
-            }
         }
-        if !allowed() {
-            return interrupted();
+        if !within_budget() {
+            break;
         }
         let (ready, reused_handoff) = if !ready_child.is_empty() {
             (ready_child, false)
         } else {
             (ready_reused, true)
         };
-        let ambiguous = ready.len() > 1;
-        if let [target] = ready.as_slice() {
-            if previous == Some(target.key)
-                && target.same_instance()
-                && !unsafe { IsIconic(target.handle()) }.as_bool()
-            {
-                if !allowed() {
-                    return interrupted();
-                }
-                if target.is_strict_launch_tool() {
-                    let refreshed = Target::from_handle(target.handle())
-                        .ok()
-                        .filter(|candidate| {
-                            candidate.key == target.key
-                                && candidate.is_strict_launch_tool()
-                                && candidate.responsive()
-                                && candidate.current(false)
-                                && !candidate.window.focused
-                        });
-                    if !allowed() {
-                        return interrupted();
-                    }
-                    return match refreshed {
-                        Some(candidate) => success_non_activating(
-                            epoch,
-                            candidate.window,
-                            reused_handoff,
-                            with_document,
-                        ),
-                        None => unknown(
-                            epoch,
-                            ActionEffect::Partial,
-                            "非激活悬浮工具窗在最后核对时变化，不重复启动",
-                        ),
-                    };
-                }
-                if unsafe { GetForegroundWindow() } != target.handle()
-                    && activate(target, allowed).is_err()
-                {
-                    return unknown(
-                        epoch,
-                        ActionEffect::Partial,
-                        "窗口已经出现，但未能验证它切到前台，不再次启动",
-                    );
-                }
-                let refreshed = Target::from_handle(target.handle())
-                    .ok()
-                    .filter(|candidate| {
-                        candidate.key == target.key
-                            && candidate.responsive()
-                            && candidate.current(false)
-                    });
-                if !allowed() {
-                    return interrupted();
-                }
-                return match refreshed {
-                    Some(candidate) => {
-                        success(epoch, candidate.window, reused_handoff, with_document)
-                    }
-                    None => unknown(
-                        epoch,
-                        ActionEffect::Partial,
-                        "窗口在最后核对时变化，不重复启动",
-                    ),
-                };
+        ambiguous = ready.len() > 1;
+        let candidate = match ready.as_slice() {
+            [target] if target.is_strict_launch_tool() => Some((target.key, true)),
+            [target] if !target.is_non_activating_tool() => Some((target.key, false)),
+            _ => None,
+        };
+        match handoff.after_scan(Instant::now(), candidate) {
+            Decision::Wait(delay) => {
+                sleep(delay);
+                continue;
             }
-            previous = Some(target.key);
-        } else {
-            previous = None;
+            Decision::Expired => break,
+            Decision::Verify => {}
         }
-        if !allowed() {
-            return interrupted();
+        let [target] = ready.as_slice() else {
+            break;
+        };
+        if !within_budget()
+            || !target.same_instance()
+            || unsafe { IsIconic(target.handle()) }.as_bool()
+        {
+            break;
         }
-        let effective_deadline = handoff_deadline.unwrap_or(deadline);
-        let remaining = effective_deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return if !process_alive {
-                unknown(
+        if target.is_strict_launch_tool() {
+            let refreshed = Target::from_handle(target.handle())
+                .ok()
+                .filter(|candidate| {
+                    candidate.key == target.key
+                        && candidate.is_strict_launch_tool()
+                        && candidate.responsive()
+                        && candidate.current(false)
+                        && !candidate.window.focused
+                });
+            if !within_budget() {
+                break;
+            }
+            return match refreshed {
+                Some(candidate) => {
+                    success_non_activating(epoch, candidate.window, reused_handoff, with_document)
+                }
+                None => unknown(
                     epoch,
                     ActionEffect::Partial,
-                    "启动进程已退出，无法确认是否把请求交给了别的窗口",
-                )
-            } else if ambiguous {
-                result(
-                    epoch,
-                    ActionPhase::Unknown,
-                    ActionEffect::Partial,
-                    ErrorCode::AmbiguousTarget,
-                    NextHint::Disambiguate,
-                    "进程已启动，但有多个可用窗口，无法确定目标窗口；不要重启应用",
-                )
-            } else {
-                unknown(
-                    epoch,
-                    ActionEffect::Partial,
-                    "进程已启动，但等待超时，没有核实到可用窗口",
-                )
+                    "非激活悬浮工具窗在最后核对时变化，不重复启动",
+                ),
             };
         }
-        sleep(remaining.min(POLL_INTERVAL));
-        if !allowed() {
-            return interrupted();
+        if target.is_non_activating_tool() {
+            break;
         }
+        if unsafe { GetForegroundWindow() } != target.handle()
+            && activate_until(target, &within_budget, Some(deadline)).is_err()
+        {
+            return unknown(
+                epoch,
+                ActionEffect::Partial,
+                "窗口已经出现，但未能验证它切到前台，不再次启动",
+            );
+        }
+        let refreshed = Target::from_handle(target.handle())
+            .ok()
+            .filter(|candidate| {
+                candidate.key == target.key
+                    && !candidate.is_non_activating_tool()
+                    && candidate.responsive()
+                    && candidate.current(false)
+            });
+        if !within_budget() {
+            break;
+        }
+        return match refreshed {
+            Some(candidate) => success(epoch, candidate.window, reused_handoff, with_document),
+            None => unknown(
+                epoch,
+                ActionEffect::Partial,
+                "窗口在最后核对时变化，不重复启动",
+            ),
+        };
+    }
+    if !allowed() {
+        return interrupted();
+    }
+    if ambiguous {
+        result(
+            epoch,
+            ActionPhase::Unknown,
+            ActionEffect::Partial,
+            ErrorCode::AmbiguousTarget,
+            NextHint::Disambiguate,
+            "进程已启动，但有多个可用窗口，无法确定目标窗口；不要重启应用",
+        )
+    } else {
+        unknown(
+            epoch,
+            ActionEffect::Partial,
+            if handoff.launcher_exited() {
+                "启动进程已退出，未能连续核实唯一接手窗口，请检查窗口现状，不重复启动"
+            } else {
+                "进程已启动，但等待超时，没有核实到可用窗口"
+            },
+        )
     }
 }
 
@@ -593,8 +589,9 @@ pub(crate) fn launch(
         Ok(targets) => Some(
             targets
                 .into_iter()
-                .filter(|t| resolve::same_image(&t.process.path, &executable))
-                .map(|t| t.key)
+                .filter(|target| resolve::same_image(&target.process.path, &executable))
+                .filter(|target| !unsafe { IsIconic(target.handle()) }.as_bool())
+                .map(|target| target.key)
                 .collect(),
         ),
         Err(ScanError::Stopped) => return stopped(epoch),

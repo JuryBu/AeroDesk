@@ -140,7 +140,7 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
             "properties": {
                 "value_equals": { "type": "string" },
                 "value_contains": { "type": "string" },
-                "window_focused": { "type": "string" },
+                "window_focused": { "type": "string", "description": "window_id only (not title)" },
                 "element_selected": { "type": "boolean" }
             },
             "additionalProperties": false
@@ -617,6 +617,13 @@ mod tests {
         assert_eq!(focus_expect_props.len(), 1);
         assert!(focus_expect_props.contains_key("window_focused"));
         assert_eq!(focus_v["properties"]["expect"]["additionalProperties"], false);
+        assert!(
+            act_tool["inputSchema"]["properties"]["steps"]["items"]["properties"]["expect"]
+                ["properties"]["window_focused"]["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("window_id")),
+            "window_focused schema must guide models to pass window_id rather than title"
+        );
 
         // desktop_windows exposes include_tray for compact-by-default taskbar/tray inspection
         let win_tool = tools

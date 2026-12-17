@@ -5,14 +5,14 @@ use std::time::{Duration, Instant};
 
 use aerodesk_protocol::{
     ActBatchRequest, ActBatchResult, ActStep, ActionEffect, ActionPhase, AuthorizationScope,
-    CallerCard, ConfirmationPrompt, ControlAction, ControlRequest, ControlResult, DesktopBackend,
-    DetailLevel, DisconnectSignal, ErrorCode, Evidence, GlowVisualState, HelloParams, HelloResult,
-    IpcChannelKind, IpcRequest, IpcResponse, LaunchAppRequest, LaunchAppResult, NextHint,
-    ObserveRequest, ObserveResult, ObserveView, OperationTarget, PostObserveMode,
-    PostObserveSnapshot, ResolvedActStep, ResolvedTarget, SessionMode, ShellTrayItem, SkillAction,
-    SkillHint, SkillRequest, SkillResult, StatusRequest, StatusResult, StepExecutionOutcome,
-    TargetInspection, UiElementSummary, VisualBannerUpdate, WindowSummary, WindowsRequest,
-    WindowsResult, ZoomRequest, ZoomResult, PROTOCOL_VERSION,
+    BeforeCondition, CallerCard, ConfirmationPrompt, ControlAction, ControlRequest, ControlResult,
+    DesktopBackend, DetailLevel, DisconnectSignal, ErrorCode, Evidence, ExpectCondition,
+    GlowVisualState, HelloParams, HelloResult, IpcChannelKind, IpcRequest, IpcResponse,
+    LaunchAppRequest, LaunchAppResult, NextHint, ObserveRequest, ObserveResult, ObserveView,
+    OperationTarget, PostObserveMode, PostObserveSnapshot, ResolvedActStep, ResolvedTarget,
+    SessionMode, ShellTrayItem, SkillAction, SkillHint, SkillRequest, SkillResult, StatusRequest,
+    StatusResult, StepExecutionOutcome, TargetInspection, UiElementSummary, VisualBannerUpdate,
+    WindowSummary, WindowsRequest, WindowsResult, ZoomRequest, ZoomResult, PROTOCOL_VERSION,
 };
 use serde_json::{json, Value};
 
@@ -4409,7 +4409,113 @@ fn confirmation_stop_result(
     }
 }
 
+fn step_conditions(step: &ActStep) -> (Option<&BeforeCondition>, Option<&ExpectCondition>) {
+    match step {
+        ActStep::TypeText { before, expect, .. }
+        | ActStep::Click { before, expect, .. }
+        | ActStep::Hotkey { before, expect, .. }
+        | ActStep::Scroll { before, expect, .. }
+        | ActStep::Drag { before, expect, .. }
+        | ActStep::Invoke { before, expect, .. }
+        | ActStep::SetValue { before, expect, .. }
+        | ActStep::Select { before, expect, .. } => (before.as_ref(), expect.as_ref()),
+        ActStep::Focus { expect, .. } => (None, expect.as_ref()),
+    }
+}
+
+fn is_shell_pseudo_window_id(id: &str) -> bool {
+    id.starts_with("tray:")
+        || id.starts_with("tray_overflow:")
+        || id.starts_with("taskbar:")
+}
+
+fn is_plausible_window_id_shape(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix('w') else {
+        return false;
+    };
+    if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    let mut buf = [""; 8];
+    let mut len = 0usize;
+    for part in rest.split('-').take(8) {
+        buf[len] = part;
+        len += 1;
+    }
+    let is_hex = |s: &str| !s.is_empty() && s.bytes().all(|ch| ch.is_ascii_hexdigit());
+    match &buf[..len] {
+        [a, b, c] => is_hex(a) && is_hex(b) && is_hex(c),
+        [a, b, c, d, e] => is_hex(a) && is_hex(b) && is_hex(c) && is_hex(d) && is_hex(e),
+        [a, b, c, d, e, h, s] => {
+            is_hex(a)
+                && is_hex(b)
+                && is_hex(c)
+                && is_hex(d)
+                && is_hex(e)
+                && h.strip_prefix('h').is_some_and(is_hex)
+                && is_hex(s)
+        }
+        _ => false,
+    }
+}
+
+fn validate_window_focused_static(field: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() || value.trim() != value {
+        return Err(format!(
+            "{field} 必须是非空且不含首尾空白的 window_id（如 desktop_windows/desktop_observe 返回的 w...），不要填窗口标题。"
+        ));
+    }
+    if is_shell_pseudo_window_id(value) {
+        return Err(format!(
+            "{field} 不接受托盘或任务栏项编号作为焦点窗口条件；请填真实窗口 window_id 或省略该条件。"
+        ));
+    }
+    if !value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!(
+            "{field} 不是合法的 window_id（只接受 desktop_windows/desktop_observe 返回的 window_id，不要填中文或带空格的窗口标题，或省略该条件）。"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_window_focused_epoch(
+    field: &str,
+    value: &str,
+    guard: &DaemonInner,
+) -> Result<(), (ErrorCode, NextHint, String)> {
+    if !is_shell_pseudo_window_id(value) && guard.known_window_ids.contains(value) {
+        return Ok(());
+    }
+    if is_plausible_window_id_shape(value) {
+        Err((
+            ErrorCode::StaleRef,
+            NextHint::Reobserve,
+            format!(
+                "{field} 中的 window_id 不在当前控制代次的已知窗口中；请先调用 desktop_windows 或 desktop_observe 刷新窗口编号，未执行任何操作。"
+            ),
+        ))
+    } else {
+        Err((
+            ErrorCode::InvalidParams,
+            NextHint::FixRequest,
+            format!(
+                "{field} 不是已知的 window_id（请填 desktop_windows/desktop_observe 返回的 window_id，不要填窗口标题或应用名，或省略该条件），未执行任何操作。"
+            ),
+        ))
+    }
+}
+
 fn validate_step_static(step: &ActStep) -> Result<(), String> {
+    let (before, expect) = step_conditions(step);
+    if let Some(value) = before.and_then(|c| c.window_focused.as_deref()) {
+        validate_window_focused_static("before.window_focused", value)?;
+    }
+    if let Some(value) = expect.and_then(|c| c.window_focused.as_deref()) {
+        validate_window_focused_static("expect.window_focused", value)?;
+    }
     match step {
         ActStep::Focus { window_id, .. } => {
             if window_id.trim().is_empty() {
@@ -4540,6 +4646,13 @@ fn resolve_step_against_epoch(
     guard: &DaemonInner,
     epoch: u64,
 ) -> Result<ResolvedActStep, (ErrorCode, NextHint, String)> {
+    let (before_cond, expect_cond) = step_conditions(step);
+    if let Some(value) = before_cond.and_then(|c| c.window_focused.as_deref()) {
+        validate_window_focused_epoch("before.window_focused", value, guard)?;
+    }
+    if let Some(value) = expect_cond.and_then(|c| c.window_focused.as_deref()) {
+        validate_window_focused_epoch("expect.window_focused", value, guard)?;
+    }
     match step {
         ActStep::TypeText {
             target,
@@ -4785,6 +4898,23 @@ fn validate_resolved_step_epoch(
                 check_target(&t)?;
             }
         }
+    }
+    let (before_cond, expect_cond) = match step {
+        ResolvedActStep::TypeText { before, expect, .. }
+        | ResolvedActStep::Click { before, expect, .. }
+        | ResolvedActStep::Hotkey { before, expect, .. }
+        | ResolvedActStep::Scroll { before, expect, .. }
+        | ResolvedActStep::Drag { before, expect, .. }
+        | ResolvedActStep::Invoke { before, expect, .. }
+        | ResolvedActStep::SetValue { before, expect, .. }
+        | ResolvedActStep::Select { before, expect, .. } => (before.as_ref(), expect.as_ref()),
+        ResolvedActStep::Focus { expect, .. } => (None, expect.as_ref()),
+    };
+    if let Some(value) = before_cond.and_then(|c| c.window_focused.as_deref()) {
+        validate_window_focused_epoch("before.window_focused", value, guard)?;
+    }
+    if let Some(value) = expect_cond.and_then(|c| c.window_focused.as_deref()) {
+        validate_window_focused_epoch("expect.window_focused", value, guard)?;
     }
     Ok(())
 }

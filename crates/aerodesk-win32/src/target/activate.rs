@@ -3,7 +3,8 @@ use aerodesk_protocol::{Evidence, StepExecutionOutcome};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, IsIconic, SetForegroundWindow, ShowWindowAsync, SW_RESTORE,
+    GetForegroundWindow, GetWindowLongW, IsIconic, SetForegroundWindow, ShowWindowAsync,
+    GWL_EXSTYLE, SW_RESTORE, WS_EX_NOACTIVATE,
 };
 
 const SWITCH_TIMEOUT: Duration = Duration::from_millis(600);
@@ -92,6 +93,10 @@ fn sample(
     })
 }
 
+fn permits_activation(style: u32) -> bool {
+    style & WS_EX_NOACTIVATE.0 == 0
+}
+
 fn ready_to_act(
     target: &Target,
     allowed: &impl Fn() -> bool,
@@ -111,6 +116,10 @@ fn ready_to_act(
         } else {
             FocusError::Stale(STALE.into())
         });
+    }
+    let style = unsafe { GetWindowLongW(target.handle(), GWL_EXSTYLE) } as u32;
+    if !permits_activation(style) {
+        return Err(progress.no_switch("该窗口不接受前台激活，请按窗口编号观察"));
     }
     verified.map_err(|reason| {
         if progress.submitted() {
@@ -144,6 +153,19 @@ pub(super) fn activate(
     target: &Target,
     allowed: &impl Fn() -> bool,
 ) -> Result<Progress, FocusError> {
+    activate_until(target, allowed, None)
+}
+
+fn switch_deadline(now: Instant, outer: Option<Instant>) -> Instant {
+    let limit = now + SWITCH_TIMEOUT;
+    outer.map_or(limit, |end| end.min(limit))
+}
+
+pub(super) fn activate_until(
+    target: &Target,
+    allowed: &impl Fn() -> bool,
+    outer: Option<Instant>,
+) -> Result<Progress, FocusError> {
     let mut progress = Progress::default();
     let mut state = sample(target, allowed, progress)?;
     if !state.responsive && !state.iconic {
@@ -161,7 +183,7 @@ pub(super) fn activate(
         if !progress.restore_queued {
             return Err(FocusError::None("Windows 未接受还原最小化窗口"));
         }
-        let deadline = Instant::now() + SWITCH_TIMEOUT;
+        let deadline = switch_deadline(Instant::now(), outer);
         loop {
             state = sample(target, allowed, progress)?;
             if !state.iconic {
@@ -184,7 +206,10 @@ pub(super) fn activate(
     if !allowed() {
         return Err(progress.stopped());
     }
-    if !progress.switch_accepted {
+    if !progress.switch_accepted
+        && outer.is_none_or(|end| end.saturating_duration_since(Instant::now()) >= SWITCH_TIMEOUT)
+    {
+        ready_to_act(target, allowed, progress)?;
         match super::shell::invoke_unique_taskbar_for_target(target, allowed) {
             super::shell::TaskbarFallback::Submitted => {
                 progress.switch_accepted = true;
@@ -203,7 +228,7 @@ pub(super) fn activate(
             super::shell::TaskbarFallback::NotSubmitted => {}
         }
     }
-    let deadline = Instant::now() + SWITCH_TIMEOUT;
+    let deadline = switch_deadline(Instant::now(), outer);
     loop {
         let state = sample(target, allowed, progress)?;
         if state.foreground && !state.iconic && state.responsive {
@@ -277,6 +302,25 @@ pub(crate) fn focus(window_id: &str, allowed: impl Fn() -> bool) -> StepExecutio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn foreground_switch_respects_an_earlier_launch_deadline() {
+        let now = Instant::now();
+        let end = now + Duration::from_millis(1);
+        assert_eq!(switch_deadline(now, Some(end)), end);
+        assert_eq!(switch_deadline(now, None), now + SWITCH_TIMEOUT);
+        assert_eq!(
+            switch_deadline(now, Some(now + Duration::from_secs(4))),
+            now + SWITCH_TIMEOUT
+        );
+    }
+
+    #[test]
+    fn application_window_style_cannot_override_noactivate() {
+        let app = windows::Win32::UI::WindowsAndMessaging::WS_EX_APPWINDOW.0;
+        assert!(permits_activation(app));
+        assert!(!permits_activation(app | WS_EX_NOACTIVATE.0));
+    }
 
     #[test]
     fn restoring_then_refused_foreground_never_reports_no_effect() {
