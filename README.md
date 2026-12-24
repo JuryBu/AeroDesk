@@ -3,7 +3,12 @@
 面向 Windows 的轻量、高速、人类绝对优先的原生常驻桌面操控引擎（Rust 优先）。
 
 - **一核双用**：单一常驻本地守护进程，既对外提供极简薄 MCP 接口（服务名 `aero-desk`，供 Antigravity / Codex / Claude Code / Windsurf 及外部 API Agent 运行时共享），也作为「AI 虚拟助手（冬）」活体大脑（`winter-kernel`）的唯一桌面操控执行器。
-- **当前状态（2026-12-17 · V4.5 正式装盘版 `A28C181E…`，8 工具现役、423/423 常规全绿、0 警告，`tools/list` 含 `ocr=true` 稳守 `6,654 B`；联合外部 API 模型单轮真机端到端刷新至 `2 分 54.8 秒` 新纪录）**：
+- **当前状态（2026-12-24 · V4.6 正式装盘版 `4A56E93B…`，8 工具现役、447/447 常规全绿、0 警告，`tools/list` 零增长稳守 `6,654 B`，常驻空闲私有 `1.73 MiB` / WS `7.46 MiB`；联合外部 API 模型单轮真机端到端保持 `2 分 54.8 秒` 纪录）**：
+  - **V4.6 状态码正交纠偏、工具原生中断引导与升级兼容加固（`4A56E93B…`，`4,140,032 B`，447/447 常规全绿、`tools/list` `6,654 B`）**：
+    1. **9 类状态/错误码误导缺陷统一清零**：新增 `session_paused`、`user_declined`、`approval_unavailable` 三枚独立错误码（`tools/list` 零增长），严格将 `user_control` 收口到真人快捷键/物理接管、控制条停止与远控 `remote_hold`；`PublicOwnerSummary` 透出 `pause_reason` 明确区分保护性软暂停（`unknown_in_flight`）与主动暂停；补齐开跑确认点「暂不」与遮挡/超时/未就绪分流、非 `Idle` 点暂不释放全局锁防幽灵锁、同主异连 `busy`/断连 `stale_ref`/监视失效 `internal_error`、`remote_hold` 零捏造 `owner` 并如实回报非空闲、非空编辑框等写前参数要求在该步输入前拦截报 `invalid_params`（整批若有已完成前序动作按 `completed`/`effect` 核对）与短暂物理让手/剪贴板占用/UIA 只读或权限拒焦精准分型；MCP 握手保留 `busy`/`protocol_error` 不再误折为 `internal_error/start_daemon`，控制通道 `busy` 保持 `isError=false` 防上层适配器误锁整场运行。
+    2. **启动未核焦分型与工具原生统一中断引导**：`desktop_launch_app` 仅在已提交启动、末次独立复核确认唯一响应普通窗稳定出现且符合范围、仅未能验证切前台时返回 `phase: "submitted"` / `effect: "unverified"`（清旧图、记 `window_visible_unfocused` 防重放、不跑 `post_observe` 不误软暂停、历史回放不复活旧句柄；若拿锁前已撤权/断连转 `unknown/unverified` 剥窗禁切窗）；在协议层单源内置精简中断互动引导并统一输出至接管/远控/接管写入未核/`desktop_status` 的 `message` 与 MCP `content[0].text`，提示先让出桌面、不立即重试、继续后台工作、向本人确认一次并按约定安排主动回查，确认意外且桌面空闲、授权仍有效时先查 `desktop_status(operation_id)` 核现场再继续、严禁重放，明确叫停或远控仍占用时绝不抢回。
+    3. **1 项双端热更新与回退兼容加固**：新版 MCP 桥 `hello.params` 附 `"extended_error_codes": true`，守护进程对未重启的驻留旧桥自动降级新错误码并在 `message` 保留精确码与说明；持久化台账对新增三码双写 V4.5 安全占位 `code` 与可选 `v2_code`，保障版本回退零坏账；旧未决 `operation_id` 遇连接失败或协议拒绝时不误清。
+    4. **诚实验收状态**：全仓 `447/447` 常规测试通过（5 项本机/发布计时默认跳过、0 警告），隔离真实命名管道验证覆盖新旧 `hello`、接管引导字面文本与 JSON、软暂停同连接恢复、同操作号防重放与未核焦续查；正式固定目录（`4A56E93B…`）已无损热更上线，7 个存量旧桥维持原 PID 在线、122 条操作台账 SHA-256 前后一致、旧版冷备与干测回退脚本已留存（本轮未重放浏览器原题、未改自启配置，登录后重启自启留待自然重登复核）。
   - **Phase 1A（基础核心与真人优先）**：单一原生 Rust 二进制 `aerodesk.exe`（`daemon` / `mcp` / `uia-worker` / `shutdown`），同会话受限命名管道 + 全机互斥锁 + 持久化幂等台账 + 极薄 stdio MCP 桥（服务名 `aero-desk`）+ DXGI 抓帧 + 无窗 MTA UIA3 + 逐字读回背压与 Yogo 淡粉无自污染边缘荧光（`WDA_EXCLUDEFROMCAPTURE`）。
   - **Phase 1B（复杂桌面实战与三大硬骨头）**：基于 `Shell_NotifyIconGetRect` 的只读托盘图标物理绑定与双安装消歧、右键托盘菜单安全唤醒（跳过未读预览浮层）、36 层深层空壳穿透 UIA 扫描、双锚点收件人/草稿核验与任务栏应用名后缀双向唯一绑定；已完成闪烁未读托盘唤醒（906.8 ms）、深层桌面通信客户端读写滚屏（127.94 s 单会话常亮）与桌面浏览器嵌套模型/速度菜单实时视觉选档（259.02 s 单会话常亮）实机验证。
   - **V4.5 假「结果未知」双处根治与联合真机满贯（`A28C181E…`，423/423 常规全绿、`tools/list` `6,654 B`，常驻空闲私有 `9.09 MiB` / WS `16.55 MiB`）**：

@@ -16,21 +16,39 @@ fn reject(reason: String) -> ResultStep {
         ResultStep::StaleRef { reason }
     } else if reason.starts_with("unknown:") {
         ResultStep::UnknownInFlight { reason }
+    } else if reason.starts_with("busy:") {
+        ResultStep::Busy { reason }
+    } else if reason.starts_with("invalid_params:") {
+        ResultStep::InvalidParams { reason }
     } else if reason.starts_with("precondition_failed:") {
         ResultStep::PreconditionFailed {
             actual_preview: reason,
         }
-    } else if reason.starts_with("unsupported:") {
+    } else if reason.starts_with("unsupported:") || reason.starts_with("text_limit:") {
         ResultStep::Unsupported { reason }
     } else {
         ResultStep::FailedNoEffect { reason }
     }
 }
 
-fn reject_inspection(reason: String) -> ResultStep {
+fn inspection_error(reason: String) -> String {
     if let Some(detail) = reason.strip_prefix("unknown:") {
-        return ResultStep::StaleRef {
-            reason: format!("写入前无法核实目标，本步尚未执行，请重新观察：{detail}"),
+        return format!("stale_ref:写入前无法核实目标，本步尚未执行，请重新观察：{detail}");
+    }
+    reason
+}
+
+fn reject_inspection(reason: String) -> ResultStep {
+    reject(inspection_error(reason))
+}
+
+fn reject_activation(reason: String) -> ResultStep {
+    if reason.starts_with("user_control:") {
+        return handed_off_before_input();
+    }
+    if let Some(detail) = reason.strip_prefix("unknown:") {
+        return ResultStep::FailedNoEffect {
+            reason: format!("控制尚未启用，未执行桌面动作：{detail}"),
         };
     }
     reject(reason)
@@ -305,6 +323,11 @@ fn perform_control(
                 "hard_forbidden:",
                 "stale_ref:",
                 "precondition_failed:",
+                "busy:",
+                "invalid_params:",
+                "text_limit:",
+                "failed_no_effect:",
+                "unknown:",
             ]
             .iter()
             .any(|prefix| reason.starts_with(prefix)) =>
@@ -362,7 +385,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
             );
         }
         let Ok(mut work) = self.work.try_lock() else {
-            return ResultStep::FailedNoEffect {
+            return ResultStep::Busy {
                 reason: "已有桌面动作正在执行".into(),
             };
         };
@@ -381,8 +404,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
         }
         let (cancel, handoff) = match self.activate(epoch) {
             Ok(signals) => signals,
-            Err(reason) if reason.starts_with("user_control:") => return handed_off_before_input(),
-            Err(reason) => return reject(reason),
+            Err(reason) => return reject_activation(reason),
         };
         let active =
             || !cancel.load(Ordering::Acquire) && self.current(epoch) && !disconnect.is_triggered();
@@ -395,7 +417,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
         }
         if let Step::Focus { window_id, expect } = step {
             if !valid_focus(expect.as_ref(), window_id) {
-                return ResultStep::FailedNoEffect {
+                return ResultStep::InvalidParams {
                     reason: "切窗只能验证指定窗口已经位于前台".into(),
                 };
             }
@@ -428,16 +450,26 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
             ),
         };
         if !active() {
-            if handoff.detected()
-                && matches!(
-                    outcome,
-                    ResultStep::StaleRef { .. }
-                        | ResultStep::PreconditionFailed { .. }
-                        | ResultStep::FailedNoEffect { .. }
-                        | ResultStep::Unsupported { .. }
-                )
-            {
-                return handed_off_before_input();
+            if matches!(outcome, ResultStep::HardForbidden { .. }) {
+                return outcome;
+            }
+            if matches!(
+                outcome,
+                ResultStep::StaleRef { .. }
+                    | ResultStep::PreconditionFailed { .. }
+                    | ResultStep::FailedNoEffect { .. }
+                    | ResultStep::Busy { .. }
+                    | ResultStep::InvalidParams { .. }
+                    | ResultStep::Unsupported { .. }
+            ) {
+                return if handoff.detected() {
+                    handed_off_before_input()
+                } else {
+                    outcome
+                };
+            }
+            if !handoff.detected() && matches!(outcome, ResultStep::UnknownInFlight { .. }) {
+                return outcome;
             }
             return stopped(&handoff);
         }

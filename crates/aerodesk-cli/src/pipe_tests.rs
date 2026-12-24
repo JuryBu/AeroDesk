@@ -321,8 +321,21 @@ fn authorized_edits_complete_but_reconnecting_after_takeover_does_not_resume() {
     let mut reopened = Bridge::start(client.clone(), &paths, "allowed");
     let attempted = reopened.call("desktop_control", json!({"action":"resume"}));
     assert_ne!(attempted["ok"], true, "{attempted}");
-    let denied = reopened.call("desktop_observe", json!({"view":"tree"}));
+    let answer = reopened.call_reply("desktop_observe", json!({"view":"tree"}));
+    let denied = &answer["structuredContent"];
     assert_eq!(denied["code"], "user_control", "{denied}");
+    for message in [&answer["content"][0]["text"], &denied["message"]] {
+        let guidance = message.as_str().unwrap();
+        assert!(guidance.contains("猫猫连线") && guidance.contains("后台"), "{guidance}");
+        assert!(guidance.contains("误") || guidance.contains("意外"), "{guidance}");
+        assert!(guidance.contains("复查") || guidance.contains("回查"), "{guidance}");
+    }
+    let status = reopened.call("desktop_status", json!({}));
+    assert_ne!(status["can_resume"], true, "{status}");
+    let lookup = reopened.call_reply("desktop_status", json!({"operation_id":"authorized-2"}));
+    assert_eq!(lookup["structuredContent"]["operation"]["phase"], "succeeded", "{lookup}");
+    assert!(lookup["content"][0]["text"].as_str().unwrap()
+        .contains(aerodesk_protocol::INTERRUPT_INTERACTION_GUIDANCE), "{lookup}");
     assert_eq!(*backend.glow.lock().unwrap(), GlowVisualState::Hidden);
     assert_eq!(backend.writes.load(Ordering::SeqCst), 3);
     reopened.end();

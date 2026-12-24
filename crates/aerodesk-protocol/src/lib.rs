@@ -13,8 +13,9 @@ pub use caller::{
 };
 pub use constants::{
     data_dir, is_hard_forbidden_hotkey, is_hard_forbidden_process_name, normalize_executable_name,
-    normalize_hotkey_chord, normalize_process_basename, pipe_name_for_session, DataPaths,
-    DEFAULT_EMERGENCY_HOTKEY, GLOBAL_ACTIVE_MUTEX_NAME, HARD_FORBIDDEN_PROCESSES, MCP_SERVER_NAME,
+    normalize_hotkey_chord, normalize_process_basename, pipe_name_for_session,
+    with_interrupt_guidance, DataPaths, DEFAULT_EMERGENCY_HOTKEY, GLOBAL_ACTIVE_MUTEX_NAME,
+    HARD_FORBIDDEN_PROCESSES, INTERRUPT_INTERACTION_GUIDANCE, MCP_SERVER_NAME,
     PHASE1A_BASE_CAPABILITIES, PHASE1B_FULL_CAPABILITIES, PIPE_NAME_PREFIX, PROTOCOL_VERSION,
     YOGO_GLOW_CORE_HEX, YOGO_GLOW_FEATHER_HEX,
 };

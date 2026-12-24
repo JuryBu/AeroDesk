@@ -28,6 +28,21 @@ fn chord(tokens: &[&str]) -> Result<keys::Chord, String> {
 }
 
 #[test]
+fn only_hover_keeps_the_specific_reason_for_not_pressing() {
+    for reason in ["busy:短暂让手", "hard_forbidden:拒绝", "text_limit:超限", "unsupported:无此能力"] {
+        for pressed in [false, true] {
+            let mut emit = |events: &[Event]| events.len();
+            let mut sequence = Sequence::new(&|_| Ok(()), &|_| true, &|| Ok([9, 3]), &mut emit);
+            sequence.sent = true;
+            sequence.sent_action = pressed;
+            let error = sequence.finish(Err(reason.into())).unwrap_err();
+            assert_eq!(error.starts_with("unknown:"), pressed);
+            assert_eq!(error == reason, !pressed);
+        }
+    }
+}
+
+#[test]
 fn replacement_after_hover_rejects_the_first_or_second_press_without_clicking_the_replacement() {
     for accepted in 0..=2 {
         let trace = RefCell::new(Vec::new());

@@ -198,6 +198,12 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
             Err(reason) => {
                 let (code, next) = if reason.starts_with("hard_forbidden:") {
                     (ErrorCode::HardForbidden, NextHint::HandoffToUser)
+                } else if reason.starts_with("busy:") || reason.starts_with("unknown:") {
+                    (ErrorCode::Busy, NextHint::Reobserve)
+                } else if reason.starts_with("unsupported:") || reason.starts_with("text_limit:") {
+                    (ErrorCode::ProtocolError, NextHint::FixRequest)
+                } else if reason.starts_with("invalid_params:") {
+                    (ErrorCode::InvalidParams, NextHint::FixRequest)
                 } else {
                     (ErrorCode::StaleRef, NextHint::Reobserve)
                 };

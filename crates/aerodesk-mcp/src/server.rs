@@ -6,12 +6,12 @@ use std::thread;
 use std::time::Duration;
 
 use aerodesk_protocol::{
-    decode_jsonl_line, encode_jsonl_line, ActBatchRequest, ActBatchResult, ActionEffect,
-    ActionPhase, AuthorizationScope, CallerCard, ControlAction, ControlRequest, DataPaths,
-    DisconnectSignal, ErrorCode, HelloParams, HelloResult, IpcChannelKind, IpcRequest,
+    decode_jsonl_line, encode_jsonl_line, with_interrupt_guidance, ActBatchRequest, ActBatchResult,
+    ActionEffect, ActionPhase, AuthorizationScope, CallerCard, ControlAction, ControlRequest,
+    DataPaths, DisconnectSignal, ErrorCode, HelloParams, HelloResult, IpcChannelKind, IpcRequest,
     IpcResponse, LaunchAppRequest, LaunchAppResult, NextHint, ObserveRequest, ObserveResult,
     OperationRecordSummary, PipeClientFactory, PipeConnection, PipeError, PostObserveSnapshot,
-    SkillAction, SkillHint,
+    PublicOwnerSummary, SkillAction, SkillHint,
     SkillRequest, SkillResult, SkillStatus, StatusRequest, StatusResult, WindowsRequest,
     WindowsResult, ZoomRequest, ZoomResult, MCP_SERVER_NAME, PROTOCOL_VERSION,
 };
@@ -371,15 +371,19 @@ impl McpStdioServer {
             return Err(PipeError::Disconnected("stdin EOF before hello".into()));
         }
         let hello_id = self.alloc_ipc_id();
+        let mut hello_params = serde_json::to_value(HelloParams {
+            version: PROTOCOL_VERSION,
+            channel: IpcChannelKind::Business,
+            caller: Some(self.config.caller.clone()),
+        })
+        .unwrap();
+        if let Some(obj) = hello_params.as_object_mut() {
+            obj.insert("extended_error_codes".into(), json!(true));
+        }
         let req = IpcRequest {
             id: hello_id,
             method: "hello".into(),
-            params: serde_json::to_value(HelloParams {
-                version: PROTOCOL_VERSION,
-                channel: IpcChannelKind::Business,
-                caller: Some(self.config.caller.clone()),
-            })
-            .unwrap(),
+            params: hello_params,
             caller: Some(self.config.caller.clone()),
             channel: IpcChannelKind::Business,
         };
@@ -416,10 +420,10 @@ impl McpStdioServer {
         }
         if let Some(err) = resp.error {
             conn.close();
-            return Err(PipeError::Io(format!(
-                "daemon hello rejected ({:?}): {}",
-                err.code, err.message
-            )));
+            return Err(PipeError::DaemonError {
+                code: err.code,
+                message: err.message,
+            });
         }
         if let Some(val) = resp.result {
             if let Ok(hello) = serde_json::from_value::<HelloResult>(val) {
@@ -672,17 +676,13 @@ impl McpStdioServer {
                             }
                             append_skill_hints(&mut text, &res.skill_hints);
                             text
-                        } else if res.code == Some(ErrorCode::Busy) {
-                            let holder = res
-                                .owner
-                                .as_ref()
-                                .map(|o| o.label.as_str())
-                                .unwrap_or("其他助手");
-                            format!("桌面正由「{holder}」使用中，暂无法枚举窗口。")
                         } else {
-                            res.message
-                                .clone()
-                                .unwrap_or_else(|| "枚举窗口未成功，请按提示重试。".into())
+                            format_non_ok_summary(
+                                res.code,
+                                res.owner.as_ref(),
+                                res.message.as_deref(),
+                                "枚举窗口未成功，请按提示重试。",
+                            )
                         };
                         return mcp_tool_reply(
                             summary,
@@ -810,10 +810,12 @@ impl McpStdioServer {
                             }
                             text
                         } else {
-                            zoomed
-                                .message
-                                .clone()
-                                .unwrap_or_else(|| "局部放大未成功，请重新观察后再试。".into())
+                            format_non_ok_summary(
+                                zoomed.code,
+                                zoomed.owner.as_ref(),
+                                zoomed.message.as_deref(),
+                                "局部放大未成功，请重新观察后再试。",
+                            )
                         };
                         return mcp_tool_reply(
                             summary,
@@ -900,6 +902,7 @@ impl McpStdioServer {
                 false,
             );
         }
+        let was_unresolved = self.op_store.is_unresolved(&op_id);
         if let Err(e) = self.op_store.record_before_forward(&op_id) {
             return mcp_tool_reply(
                 format!("本地操作台账异常，拒绝盲目启动应用：{e}"),
@@ -932,7 +935,10 @@ impl McpStdioServer {
                     if let Ok(mut res) = serde_json::from_value::<LaunchAppResult>(val.clone()) {
                         if matches!(
                             res.phase,
-                            ActionPhase::Succeeded | ActionPhase::Failed | ActionPhase::Cancelled
+                            ActionPhase::Succeeded
+                                | ActionPhase::Submitted
+                                | ActionPhase::Failed
+                                | ActionPhase::Cancelled
                         ) {
                             self.op_store.mark_resolved(&op_id);
                         }
@@ -955,10 +961,28 @@ impl McpStdioServer {
                             };
                             append_skill_hints(&mut text, &res.skill_hints);
                             text
-                        } else {
+                        } else if res.phase == ActionPhase::Submitted
+                            && res.effect == ActionEffect::Unverified
+                        {
                             res.message
-                                .clone()
-                                .unwrap_or_else(|| "启动应用未完成，请核对后重试。".into())
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|m| !m.is_empty())
+                                .map(str::to_string)
+                                .unwrap_or_else(|| {
+                                    if res.window.is_some() {
+                                        "窗口已核实出现，但未能验证切到前台（未重复启动）；请先确认该窗口后用 focus 切前台再 observe。".into()
+                                    } else {
+                                        "应用启动已提交但当前无可用窗口句柄（未重复启动）；请先查 desktop_status 或核对授权范围，切勿盲目切窗或重发。".into()
+                                    }
+                                })
+                        } else {
+                            format_non_ok_summary(
+                                res.code,
+                                res.owner.as_ref(),
+                                res.message.as_deref(),
+                                "启动应用未完成，请核对后重试。",
+                            )
                         };
                         if let Some(po) = res.post_observe.as_mut() {
                             self.dedup_skill_hints(&mut po.skill_hints);
@@ -971,24 +995,38 @@ impl McpStdioServer {
                             false,
                         );
                     }
+                    if is_resolved_raw_val(&val) {
+                        self.op_store.mark_resolved(&op_id);
+                    }
                     return mcp_tool_reply("已返回启动应用结果。", val, None, false);
                 }
                 let err = resp.error.unwrap_or(aerodesk_protocol::IpcError {
                     code: ErrorCode::InternalError,
                     message: "empty daemon response".into(),
                 });
-                if matches!(err.code, ErrorCode::InvalidParams | ErrorCode::ProtocolError) {
+                if !was_unresolved
+                    && matches!(
+                        err.code,
+                        ErrorCode::InvalidParams | ErrorCode::ProtocolError | ErrorCode::Busy
+                    )
+                {
                     self.op_store.mark_resolved(&op_id);
+                }
+                let mut err_obj = json!({"ok": false, "code": err.code, "message": err.message});
+                if err.code == ErrorCode::Busy {
+                    err_obj["next"] = json!(NextHint::WaitOwner);
                 }
                 mcp_tool_reply(
                     format!("启动应用返回错误：{}", err.message),
-                    json!({"ok": false, "code": err.code, "message": err.message}),
+                    err_obj,
                     None,
                     err.code == ErrorCode::InternalError,
                 )
             }
             Err(RpcSendError::ConnectFailed(pipe_err)) => {
-                self.op_store.mark_resolved(&op_id);
+                if !was_unresolved {
+                    self.op_store.mark_resolved(&op_id);
+                }
                 let (code, next, summary, msg) =
                     classify_non_mutating_pipe_error(RpcSendError::ConnectFailed(pipe_err));
                 mcp_tool_reply(
@@ -1055,10 +1093,7 @@ impl McpStdioServer {
                     if let Ok(mut st) = serde_json::from_value::<StatusResult>(val.clone()) {
                         // 1. Resolve the queried operation FIRST before building pending_operations!
                         if let Some(op) = st.operation.as_ref() {
-                            if matches!(
-                                op.phase,
-                                ActionPhase::Succeeded | ActionPhase::Failed | ActionPhase::Cancelled
-                            ) {
+                            if is_resolved_op(op) {
                                 self.op_store.mark_resolved(&op.operation_id);
                             }
                         }
@@ -1089,12 +1124,7 @@ impl McpStdioServer {
                                             serde_json::from_value::<StatusResult>(check_val)
                                         {
                                             if let Some(op) = check_st.operation {
-                                                if matches!(
-                                                    op.phase,
-                                                    ActionPhase::Succeeded
-                                                        | ActionPhase::Failed
-                                                        | ActionPhase::Cancelled
-                                                ) {
+                                                if is_resolved_op(&op) {
                                                     self.op_store.mark_resolved(&local_id);
                                                 }
                                             }
@@ -1121,26 +1151,70 @@ impl McpStdioServer {
                         }
 
                         let mut summary = if let Some(op) = st.operation.as_ref() {
-                            format!(
+                            let mut base = format!(
                                 "AeroDesk 在线；操作 `{}` 当前状态：{:?} / {:?}。",
                                 op.operation_id, op.phase, op.effect
-                            )
+                            );
+                            if st.pause_reason.as_deref() == Some("remote_hold") {
+                                base.push_str("（当前正由远控会话接管桌面，AeroDesk 已让手。）");
+                            }
+                            base
                         } else if let Some(missing_id) = queried_op_id.as_deref() {
-                            format!(
+                            let mut base = format!(
                                 "AeroDesk 在线；服务端未查到操作号 `{missing_id}` 的记录（查不到记录不等于请求未送达，请按需观察目标核实）。"
-                            )
+                            );
+                            if st.pause_reason.as_deref() == Some("remote_hold") {
+                                base.push_str("（当前正由远控会话接管桌面，AeroDesk 已让手。）");
+                            }
+                            base
+                        } else if st.pause_reason.as_deref() == Some("remote_hold") {
+                            st.message
+                                .as_deref()
+                                .map(|m| format!("AeroDesk 在线；{}", with_interrupt_guidance(m)))
+                                .unwrap_or_else(|| {
+                                    format!(
+                                        "AeroDesk 在线；{}",
+                                        with_interrupt_guidance("当前正由远控会话接管桌面，AeroDesk 已让手")
+                                    )
+                                })
                         } else if let Some(owner) = st.owner.as_ref() {
-                            format!(
-                                "AeroDesk 在线；当前桌面由「{}」占用（状态：{}）。",
-                                owner.label, owner.state
-                            )
+                            if owner.state == "user_takeover" {
+                                let base = st.message.as_deref().unwrap_or("桌面控制已交还给真人");
+                                format!("AeroDesk 在线；{}", with_interrupt_guidance(base))
+                            } else if owner.state == "paused"
+                                && owner.pause_reason.as_deref() == Some("unknown_in_flight")
+                            {
+                                format!(
+                                    "AeroDesk 在线；当前桌面由「{}」持有（状态：保护性软暂停，非真人接管，无需打扰询问本人）。",
+                                    owner.label
+                                )
+                            } else if owner.state == "paused" {
+                                format!(
+                                    "AeroDesk 在线；当前桌面由「{}」持有（状态：已暂停，非真人接管，无需打扰询问本人）。",
+                                    owner.label
+                                )
+                            } else {
+                                format!(
+                                    "AeroDesk 在线；当前桌面由「{}」占用（状态：{}）。",
+                                    owner.label, owner.state
+                                )
+                            }
                         } else {
                             "AeroDesk 在线，桌面当前空闲待命。".into()
                         };
+                        if queried_op_id.is_some()
+                            && (st.pause_reason.as_deref() == Some("remote_hold")
+                                || st.owner.as_ref().is_some_and(|owner| owner.state == "user_takeover"))
+                        {
+                            if st.pause_reason.as_deref() != Some("remote_hold") {
+                                summary.push_str(" 当前桌面已交还本人。");
+                            }
+                            summary = with_interrupt_guidance(summary);
+                        }
                         if st.can_resume == Some(true) {
                             if st.pause_reason.as_deref() == Some("unknown_in_flight") {
                                 summary.push_str(
-                                    " 可在原业务连接调 desktop_control(resume) 原位恢复并重新观察。",
+                                    " 当前会话处于保护性软暂停（非真人接管），可在原业务连接调 desktop_control(resume) 原位恢复并重新观察。",
                                 );
                             } else {
                                 summary.push_str(" 可调 desktop_control(resume) 恢复并重新观察。");
@@ -1162,11 +1236,16 @@ impl McpStdioServer {
                     code: ErrorCode::InternalError,
                     message: "empty daemon response".into(),
                 });
+                let mut err_obj =
+                    json!({"ok": false, "online": true, "code": err.code, "message": err.message});
+                if err.code == ErrorCode::Busy {
+                    err_obj["next"] = json!(NextHint::WaitOwner);
+                }
                 mcp_tool_reply(
                     format!("查询状态失败：{}", err.message),
-                    json!({"ok": false, "online": true, "code": err.code, "message": err.message}),
+                    err_obj,
                     None,
-                    true,
+                    err.code == ErrorCode::InternalError,
                 )
             }
             Err(send_err) => {
@@ -1352,17 +1431,13 @@ impl McpStdioServer {
                             }
                             append_skill_hints(&mut text, &obs.skill_hints);
                             text
-                        } else if obs.code == Some(ErrorCode::Busy) {
-                            let holder = obs
-                                .owner
-                                .as_ref()
-                                .map(|o| o.label.as_str())
-                                .unwrap_or("其他助手");
-                            format!("桌面正由「{holder}」使用中，暂无法观察。")
                         } else {
-                            obs.message
-                                .clone()
-                                .unwrap_or_else(|| "观察桌面未成功，请按提示重试。".into())
+                            format_non_ok_summary(
+                                obs.code,
+                                obs.owner.as_ref(),
+                                obs.message.as_deref(),
+                                "观察桌面未成功，请按提示重试。",
+                            )
                         };
                         return mcp_tool_reply(
                             summary,
@@ -1377,11 +1452,15 @@ impl McpStdioServer {
                     code: ErrorCode::InternalError,
                     message: "empty daemon response".into(),
                 });
+                let mut err_obj = json!({"ok": false, "code": err.code, "message": err.message});
+                if err.code == ErrorCode::Busy {
+                    err_obj["next"] = json!(NextHint::WaitOwner);
+                }
                 mcp_tool_reply(
                     format!("观察失败：{}", err.message),
-                    json!({"ok": false, "code": err.code, "message": err.message}),
+                    err_obj,
                     None,
-                    true,
+                    err.code == ErrorCode::InternalError,
                 )
             }
             Err(send_err) => {
@@ -1499,6 +1578,7 @@ impl McpStdioServer {
         }
 
         // Persist `(caller, operation_id)` BEFORE forwarding across Named Pipe (docs/03).
+        let was_unresolved = self.op_store.is_unresolved(&op_id);
         if let Err(e) = self.op_store.record_before_forward(&op_id) {
             // Refuse blind write when bridge store itself is locked due to corrupt/unreadable prior state.
             return mcp_tool_reply(
@@ -1564,6 +1644,20 @@ impl McpStdioServer {
                                     .as_deref()
                                     .unwrap_or("请核对当前值或附带快照后继续。")
                             )
+                        } else if matches!(
+                            res.code,
+                            Some(
+                                ErrorCode::SessionPaused
+                                    | ErrorCode::UserDeclined
+                                    | ErrorCode::ApprovalUnavailable
+                            )
+                        ) {
+                            format_non_ok_summary(
+                                res.code,
+                                res.owner.as_ref(),
+                                res.message.as_deref(),
+                                &format!("操作 `{}` 未执行。", res.operation_id),
+                            )
                         } else {
                             match (res.phase, res.effect) {
                                 (ActionPhase::Succeeded, ActionEffect::Confirmed) => {
@@ -1598,19 +1692,75 @@ impl McpStdioServer {
                                     }
                                 }
                                 (ActionPhase::Cancelled, ActionEffect::Partial) => {
-                                    "已立刻让出控制，第一步仅写入了一部分，请重新核对后再决定后续动作。"
-                                        .into()
+                                    if res.code == Some(ErrorCode::UserControl) {
+                                        let step_desc = if res.completed > 0 {
+                                            format!(
+                                                "已完成 {} 步，在第 {} 步前/中途停止",
+                                                res.completed,
+                                                res.stopped_at.unwrap_or(res.completed + 1)
+                                            )
+                                        } else {
+                                            "当前步骤仅写入了一部分".into()
+                                        };
+                                        let base = match res
+                                            .message
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|m| !m.is_empty())
+                                        {
+                                            Some(m) => format!("已立刻让出控制（{step_desc}；{m}）"),
+                                            None => format!("已立刻让出控制（{step_desc}）"),
+                                        };
+                                        with_interrupt_guidance(base)
+                                    } else {
+                                        format_non_ok_summary(
+                                            res.code,
+                                            res.owner.as_ref(),
+                                            res.message.as_deref(),
+                                            "已取消后续动作，前序步骤已有部分写入，请重新核对目标。",
+                                        )
+                                    }
                                 }
                                 (ActionPhase::Cancelled, _) => {
-                                    "已立刻让出控制并取消后续动作。".into()
+                                    if res.code == Some(ErrorCode::UserControl) {
+                                        let base = res
+                                            .message
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|m| !m.is_empty())
+                                            .map(|m| format!("已立刻让出控制并取消后续动作（{m}）"))
+                                            .unwrap_or_else(|| "已立刻让出控制并取消后续动作".into());
+                                        with_interrupt_guidance(base)
+                                    } else {
+                                        format_non_ok_summary(
+                                            res.code,
+                                            res.owner.as_ref(),
+                                            res.message.as_deref(),
+                                            "已取消后续动作，未执行剩余步骤。",
+                                        )
+                                    }
                                 }
                                 (ActionPhase::Unknown, _) => {
-                                    format!("操作 `{}` 结果未知，请用 desktop_status(operation_id) 与观察核对目标，切勿盲目重打。", res.operation_id)
+                                    if let Some(m) = res
+                                        .message
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|m| !m.is_empty())
+                                    {
+                                        format!("操作 `{}` 结果待核（切勿盲目重打）：{m}", res.operation_id)
+                                    } else {
+                                        format!(
+                                            "操作 `{}` 结果未知，请用 desktop_status(operation_id) 与观察核对目标，切勿盲目重打。",
+                                            res.operation_id
+                                        )
+                                    }
                                 }
-                                _ => res
-                                    .message
-                                    .clone()
-                                    .unwrap_or_else(|| format!("操作 `{}` 未完成。", res.operation_id)),
+                                _ => format_non_ok_summary(
+                                    res.code,
+                                    res.owner.as_ref(),
+                                    res.message.as_deref(),
+                                    &format!("操作 `{}` 未完成。", res.operation_id),
+                                ),
                             }
                         };
                         if let Some(po) = res.post_observe.as_mut() {
@@ -1624,51 +1774,51 @@ impl McpStdioServer {
                             false,
                         );
                     }
+                    if is_resolved_raw_val(&val) {
+                        self.op_store.mark_resolved(&op_id);
+                    }
                     return mcp_tool_reply("已返回批动作结果。", val, None, false);
                 }
                 let err = resp.error.unwrap_or(aerodesk_protocol::IpcError {
                     code: ErrorCode::InternalError,
                     message: "empty daemon response".into(),
                 });
-                if matches!(err.code, ErrorCode::InvalidParams | ErrorCode::ProtocolError) {
+                if !was_unresolved
+                    && matches!(
+                        err.code,
+                        ErrorCode::InvalidParams | ErrorCode::ProtocolError | ErrorCode::Busy
+                    )
+                {
                     self.op_store.mark_resolved(&op_id);
+                }
+                let mut err_obj = json!({
+                    "ok": false,
+                    "operation_id": op_id,
+                    "phase": ActionPhase::Failed,
+                    "effect": ActionEffect::None,
+                    "completed": 0,
+                    "stopped_at": 1,
+                    "code": err.code,
+                    "message": err.message
+                });
+                if err.code == ErrorCode::Busy {
+                    err_obj["next"] = json!(NextHint::WaitOwner);
                 }
                 mcp_tool_reply(
                     format!("执行返回协议错误：{}", err.message),
-                    json!({
-                        "ok": false,
-                        "operation_id": op_id,
-                        "phase": ActionPhase::Failed,
-                        "effect": ActionEffect::None,
-                        "completed": 0,
-                        "stopped_at": 1,
-                        "code": err.code,
-                        "message": err.message
-                    }),
+                    err_obj,
                     None,
-                    true,
+                    err.code == ErrorCode::InternalError,
                 )
             }
             Err(RpcSendError::ConnectFailed(pipe_err)) => {
                 // Guaranteed zero bytes transmitted before connect failed!
-                self.op_store.mark_resolved(&op_id);
-                let (code, next, summary) = match &pipe_err {
-                    PipeError::Offline(_) => (
-                        ErrorCode::DaemonOffline,
-                        NextHint::StartDaemon,
-                        "AeroDesk 后台服务当前离线，未发出任何输入。",
-                    ),
-                    PipeError::Timeout(_) => (
-                        ErrorCode::Busy,
-                        NextHint::WaitOwner,
-                        "连接 AeroDesk 管道超时，未发出任何输入，请稍后再试。",
-                    ),
-                    _ => (
-                        ErrorCode::InternalError,
-                        NextHint::StartDaemon,
-                        "建立后台连接失败，未发出任何输入。",
-                    ),
-                };
+                // Never clear a prior unresolved record from an earlier in-flight attempt with the same operation_id.
+                if !was_unresolved {
+                    self.op_store.mark_resolved(&op_id);
+                }
+                let (code, next, summary, msg) =
+                    classify_non_mutating_pipe_error(RpcSendError::ConnectFailed(pipe_err));
                 mcp_tool_reply(
                     summary,
                     json!({
@@ -1680,7 +1830,7 @@ impl McpStdioServer {
                         "stopped_at": 1,
                         "code": code,
                         "next": next,
-                        "message": pipe_err.to_string()
+                        "message": msg
                     }),
                     None,
                     code == ErrorCode::InternalError,
@@ -1912,11 +2062,15 @@ impl McpStdioServer {
                     code: ErrorCode::InternalError,
                     message: "empty control response".into(),
                 });
+                let mut err_obj = json!({"ok": false, "code": err.code, "message": err.message});
+                if err.code == ErrorCode::Busy {
+                    err_obj["next"] = json!(NextHint::WaitOwner);
+                }
                 mcp_tool_reply(
                     format!("控制指令错误：{}", err.message),
-                    json!({"ok": false, "code": err.code, "message": err.message}),
+                    err_obj,
                     None,
-                    true,
+                    err.code == ErrorCode::InternalError,
                 )
             }
             Err(send_err) => {
@@ -2034,11 +2188,15 @@ fn dispatch_control_fast_lane(
                 code: ErrorCode::InternalError,
                 message: "empty control response".into(),
             });
+            let mut err_obj = json!({"ok": false, "code": err.code, "message": err.message});
+            if err.code == ErrorCode::Busy {
+                err_obj["next"] = json!(NextHint::WaitOwner);
+            }
             mcp_tool_reply(
                 format!("控制指令错误：{}", err.message),
-                json!({"ok": false, "code": err.code, "message": err.message}),
+                err_obj,
                 None,
-                true,
+                err.code == ErrorCode::InternalError,
             )
         }
         Err(send_err) => {
@@ -2050,6 +2208,86 @@ fn dispatch_control_fast_lane(
                 code == ErrorCode::InternalError,
             )
         }
+    }
+}
+
+fn is_resolved_op(op: &ActBatchResult) -> bool {
+    matches!(
+        op.phase,
+        ActionPhase::Succeeded
+            | ActionPhase::Submitted
+            | ActionPhase::Failed
+            | ActionPhase::Cancelled
+    ) || op.code == Some(ErrorCode::ConfirmationRequired)
+}
+
+fn is_resolved_raw_val(val: &Value) -> bool {
+    matches!(
+        val.get("phase").and_then(Value::as_str),
+        Some("succeeded" | "submitted" | "failed" | "cancelled")
+    ) || val.get("code").and_then(Value::as_str) == Some("confirmation_required")
+}
+
+fn format_non_ok_summary(
+    code: Option<ErrorCode>,
+    owner: Option<&PublicOwnerSummary>,
+    message: Option<&str>,
+    fallback: &str,
+) -> String {
+    let msg = message.map(str::trim).filter(|m| !m.is_empty());
+    match code {
+        Some(ErrorCode::Busy) => {
+            if let Some(holder) = owner.map(|o| o.label.as_str()) {
+                match msg {
+                    Some(m) if !m.starts_with("Desktop is currently held by") => {
+                        format!("桌面正由「{holder}」使用中，暂无法执行当前请求：{m}")
+                    }
+                    _ => format!("桌面正由「{holder}」使用中，暂无法执行当前请求。"),
+                }
+            } else if let Some(m) = msg {
+                format!("当前桌面或目标正忙（非真人接管）：{m}")
+            } else {
+                "当前桌面正忙，请稍后重试。".into()
+            }
+        }
+        Some(ErrorCode::SessionPaused) => {
+            if let Some(m) = msg {
+                if m.contains("非真人接管") || m.contains("非当前运行中") || m.contains("非本次") {
+                    return m.to_string();
+                }
+                match owner.and_then(|o| o.pause_reason.as_deref()) {
+                    Some("unknown_in_flight") => {
+                        format!("当前会话处于保护性软暂停（原因：上步结果待核，非真人接管，无需打扰询问本人）：{m}")
+                    }
+                    Some("owner_pause") => {
+                        format!("当前会话已暂停（非真人接管，无需打扰询问本人）：{m}")
+                    }
+                    _ => format!("当前会话处于暂停态（非真人接管）：{m}"),
+                }
+            } else {
+                match owner.and_then(|o| o.pause_reason.as_deref()) {
+                    Some("unknown_in_flight") => "上一步操作结果待核，会话已自动进入保护性软暂停（非真人接管，无需打扰询问本人）；请先调 desktop_status 查账，确认需继续观察直接调 desktop_control(action=\"resume\")。".into(),
+                    _ => "当前会话已暂停（非真人接管，无需打扰询问本人）；请先调 desktop_control(action=\"resume\") 恢复后再重新观察。".into(),
+                }
+            }
+        }
+        Some(ErrorCode::UserDeclined) => match msg {
+            Some(m) => format!(
+                "{m}（未启动/未执行操作；请勿催促或重复抢屏弹窗，可继续后台工作，需要时在当前对话或猫猫连线简短说明等本人回应）。"
+            ),
+            None => "本人已在确认窗口明确选择暂不开始（未启动/未执行操作；请勿催促或重复抢屏弹窗，可继续后台工作，需要时在当前对话或猫猫连线简短说明等本人回应）。".into(),
+        },
+        Some(ErrorCode::ApprovalUnavailable) => match msg {
+            Some(m) => format!(
+                "开跑确认提示未能就绪或等待超时（非真人接管亦非本人点暂不，未执行操作）：{m}。可先核查屏幕遮挡或继续后台工作，必要时在当前对话或猫猫连线向本人问一次并设回查点后重试。"
+            ),
+            None => "开跑确认提示未能就绪或等待超时（非真人接管亦非本人点暂不，未执行操作）；可先核查屏幕遮挡或继续后台工作，必要时在当前对话或猫猫连线向本人问一次并设回查点后重试。".into(),
+        },
+        Some(ErrorCode::UserControl) => {
+            let base = msg.unwrap_or("桌面控制已交还给真人或远控会话");
+            with_interrupt_guidance(base)
+        }
+        _ => msg.map(str::to_string).unwrap_or_else(|| fallback.to_string()),
     }
 }
 
@@ -2075,6 +2313,39 @@ fn classify_non_mutating_pipe_error(err: RpcSendError) -> (ErrorCode, NextHint, 
             NextHint::StartDaemon,
             "与 AeroDesk 后台的连接已断开。".into(),
             format!("AeroDesk daemon disconnected: {msg}"),
+        ),
+        PipeError::DaemonError {
+            code: ErrorCode::Busy,
+            message,
+        } => (
+            ErrorCode::Busy,
+            NextHint::WaitOwner,
+            format!("AeroDesk 后台当前连接繁忙，未执行操作，请稍后重试：{message}"),
+            message,
+        ),
+        PipeError::DaemonError {
+            code: ErrorCode::ProtocolError,
+            message,
+        } => (
+            ErrorCode::ProtocolError,
+            NextHint::FixRequest,
+            format!("AeroDesk 协议版本或握手不匹配（非服务离线）：{message}"),
+            message,
+        ),
+        PipeError::DaemonError {
+            code: ErrorCode::InvalidParams,
+            message,
+        } => (
+            ErrorCode::InvalidParams,
+            NextHint::FixRequest,
+            format!("请求参数被后台拒绝：{message}"),
+            message,
+        ),
+        PipeError::DaemonError { code, message } => (
+            code,
+            NextHint::Reobserve,
+            format!("AeroDesk 后台返回错误：{message}"),
+            message,
         ),
         PipeError::Io(msg) => (
             ErrorCode::InternalError,

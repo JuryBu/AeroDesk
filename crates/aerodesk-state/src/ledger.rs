@@ -26,6 +26,10 @@ pub struct StoredOperation {
     pub completed: usize,
     pub stopped_at: Option<usize>,
     pub code: Option<ErrorCode>,
+    /// Exact V4.6+ extended error code when `code` stores a V4.5-compatible fallback
+    /// (`stale_ref`) so rolling back to V4.5 never marks `operation-ledger.json` corrupt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v2_code: Option<ErrorCode>,
     pub evidence: Option<Evidence>,
     pub next: Option<NextHint>,
     pub message: Option<String>,
@@ -40,6 +44,10 @@ pub struct StoredOperation {
 }
 
 impl StoredOperation {
+    pub fn effective_code(&self) -> Option<ErrorCode> {
+        self.v2_code.or(self.code)
+    }
+
     pub fn to_result(&self) -> ActBatchResult {
         ActBatchResult {
             ok: self.phase == ActionPhase::Succeeded && self.effect == ActionEffect::Confirmed,
@@ -48,7 +56,7 @@ impl StoredOperation {
             effect: self.effect,
             completed: self.completed,
             stopped_at: self.stopped_at,
-            code: self.code,
+            code: self.effective_code(),
             evidence: self.evidence.clone(),
             next: self.next,
             message: self.message.clone(),
@@ -60,13 +68,26 @@ impl StoredOperation {
     }
 
     pub fn is_unresolved(&self) -> bool {
-        if self.code == Some(ErrorCode::ConfirmationRequired) || self.submitted_stopped {
+        if self.effective_code() == Some(ErrorCode::ConfirmationRequired) || self.submitted_stopped {
             return false;
         }
         matches!(
             self.phase,
             ActionPhase::Prepared | ActionPhase::Submitted | ActionPhase::Unknown
         )
+    }
+}
+
+/// Splits an error code into `(v45_compatible_code, optional_v46_exact_code)` for on-disk ledger
+/// storage so downgrading back to V4.5 never fails JSON deserialization on new enum variants.
+fn split_persisted_code(code: Option<ErrorCode>) -> (Option<ErrorCode>, Option<ErrorCode>) {
+    match code {
+        Some(
+            c @ (ErrorCode::SessionPaused
+            | ErrorCode::UserDeclined
+            | ErrorCode::ApprovalUnavailable),
+        ) => (Some(ErrorCode::StaleRef), Some(c)),
+        other => (other, None),
     }
 }
 
@@ -127,6 +148,7 @@ impl OperationLedger {
                                 rec.effect = ActionEffect::Unverified;
                                 rec.stopped_at = Some(rec.completed + 1);
                                 rec.code = Some(ErrorCode::OutcomeUnknown);
+                                rec.v2_code = None;
                                 rec.next = Some(NextHint::InspectTarget);
                                 rec.message = Some(
                                     "Operation was interrupted before completion could be verified; inspect target before retrying."
@@ -251,6 +273,7 @@ impl OperationLedger {
             completed: 0,
             stopped_at: Some(1),
             code: None,
+            v2_code: None,
             evidence: None,
             next: None,
             message: None,
@@ -282,6 +305,7 @@ impl OperationLedger {
             ));
         }
         let key = Self::composite_key(caller, operation_id);
+        let (persisted_code, persisted_v2_code) = split_persisted_code(result.code);
         let record = StoredOperation {
             caller_key: caller.identity_key(),
             operation_id: operation_id.to_string(),
@@ -291,7 +315,8 @@ impl OperationLedger {
             effect: result.effect,
             completed: result.completed,
             stopped_at: result.stopped_at,
-            code: result.code,
+            code: persisted_code,
+            v2_code: persisted_v2_code,
             evidence: result.evidence.clone(),
             next: result.next,
             message: result.message.clone(),
@@ -317,7 +342,9 @@ impl OperationLedger {
             rec.effect = result.effect;
             rec.completed = result.completed;
             rec.stopped_at = result.stopped_at;
-            rec.code = result.code;
+            let (persisted_code, persisted_v2_code) = split_persisted_code(result.code);
+            rec.code = persisted_code;
+            rec.v2_code = persisted_v2_code;
             rec.evidence = result.evidence.clone();
             rec.next = result.next;
             rec.message = result.message.clone();
@@ -609,5 +636,111 @@ mod tests {
                 let _ = fs::remove_file(entry.path());
             }
         }
+    }
+
+    #[test]
+    fn v46_extended_codes_persist_v45_compatible_code_and_roundtrip_precisely() {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum LegacyV45ErrorCode {
+            Busy,
+            UserControl,
+            StaleRef,
+            ValueMismatch,
+            AmbiguousTarget,
+            OutcomeUnknown,
+            OperationConflict,
+            HardForbidden,
+            ScopeDenied,
+            ConfirmationRequired,
+            DaemonOffline,
+            MutexUnavailable,
+            ProtocolError,
+            InvalidParams,
+            NotOwner,
+            InternalError,
+        }
+
+        #[derive(Debug, Deserialize)]
+        struct LegacyV45StoredOp {
+            operation_id: String,
+            code: Option<LegacyV45ErrorCode>,
+        }
+
+        #[derive(Debug, Deserialize)]
+        struct LegacyV45LedgerFile {
+            records: HashMap<String, LegacyV45StoredOp>,
+        }
+
+        let path = temp_ledger_path("v45_rollback_compat");
+        let caller = CallerCard::new("antigravity", "conv-compat", Some("AGY".into()), true);
+        let cases = [
+            ("op-paused", ActionPhase::Failed, ErrorCode::SessionPaused),
+            ("op-declined", ActionPhase::Failed, ErrorCode::UserDeclined),
+            ("op-unavail", ActionPhase::Failed, ErrorCode::ApprovalUnavailable),
+            ("op-takeover", ActionPhase::Cancelled, ErrorCode::UserControl),
+            ("op-unknown", ActionPhase::Unknown, ErrorCode::OutcomeUnknown),
+        ];
+
+        {
+            let mut ledger = OperationLedger::load_or_new(&path);
+            for (op_id, phase, code) in cases {
+                ledger
+                    .begin_operation(&caller, op_id, &format!("fp-{op_id}"), None)
+                    .unwrap();
+                ledger
+                    .record_outcome(
+                        &caller,
+                        &ActBatchResult {
+                            ok: false,
+                            operation_id: op_id.into(),
+                            phase,
+                            effect: ActionEffect::None,
+                            completed: 0,
+                            stopped_at: Some(1),
+                            code: Some(code),
+                            evidence: None,
+                            next: Some(NextHint::Reobserve),
+                            message: Some(format!("msg-{op_id}")),
+                            owner: None,
+                            execution_attempts: Some(1),
+                            confirmation: None,
+                            post_observe: None,
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+
+        // 1. Strict V4.5 deserializer (WITHOUT new enum variants) MUST load the entire ledger cleanly!
+        let raw = fs::read_to_string(&path).unwrap();
+        let legacy: LegacyV45LedgerFile = serde_json::from_str(&raw)
+            .expect("V4.5 rollback MUST deserialize ledger cleanly without marking corrupt");
+        assert_eq!(legacy.records.len(), cases.len());
+        for rec in legacy.records.values() {
+            match rec.operation_id.as_str() {
+                "op-paused" | "op-declined" | "op-unavail" => {
+                    assert_eq!(
+                        rec.code,
+                        Some(LegacyV45ErrorCode::StaleRef),
+                        "extended V4.6 code must persist non-UserControl V4.5-safe fallback for {}",
+                        rec.operation_id
+                    );
+                }
+                "op-takeover" => assert_eq!(rec.code, Some(LegacyV45ErrorCode::UserControl)),
+                "op-unknown" => assert_eq!(rec.code, Some(LegacyV45ErrorCode::OutcomeUnknown)),
+                other => panic!("unexpected op {other}"),
+            }
+        }
+
+        // 2. V4.6 reloads exact extended codes losslessly without touching legacy records!
+        let reloaded = OperationLedger::load_or_new(&path);
+        assert!(reloaded.load_error().is_none());
+        for (op_id, _, expected_code) in cases {
+            let res = reloaded.get_for_caller(&caller, op_id).unwrap();
+            assert_eq!(res.code, Some(expected_code), "roundtrip mismatch for {op_id}");
+        }
+
+        let _ = fs::remove_file(&path);
     }
 }

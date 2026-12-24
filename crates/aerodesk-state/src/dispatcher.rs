@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use aerodesk_protocol::{
-    ActBatchRequest, ActBatchResult, ActStep, ActionEffect, ActionPhase, AuthorizationScope,
+    with_interrupt_guidance, ActBatchRequest, ActBatchResult, ActStep, ActionEffect, ActionPhase,
+    AuthorizationScope,
     BeforeCondition, CallerCard, ConfirmationPrompt, ControlAction, ControlRequest, ControlResult,
     DesktopBackend, DetailLevel, DisconnectSignal, ErrorCode, Evidence, ExpectCondition,
     GlowVisualState, HelloParams, HelloResult, IpcChannelKind, IpcRequest, IpcResponse,
@@ -24,7 +25,7 @@ use crate::remote_guard::{
     CATLINK_REMOTE_LOCAL_EVENT_NAME,
 };
 use crate::session::{
-    GlobalMutexProvider, ResumeOutcome, SessionManager, SessionState,
+    GlobalMutexProvider, PauseReason, ResumeOutcome, SessionManager, SessionState,
 };
 use crate::skill_store::SkillStore;
 
@@ -309,7 +310,12 @@ impl DaemonDispatcher {
         );
     }
 
-    fn stale_read_error(&self, guard: &DaemonInner) -> (ErrorCode, NextHint, String) {
+    fn stale_or_state_error(
+        &self,
+        guard: &DaemonInner,
+        caller: &CallerCard,
+        fallback_stale_msg: &str,
+    ) -> (ErrorCode, NextHint, String) {
         if guard.session.state() == SessionState::UserTakeover
             || guard.session.is_remote_held()
             || self.remote_guard.is_active()
@@ -317,19 +323,57 @@ impl DaemonDispatcher {
             (
                 ErrorCode::UserControl,
                 NextHint::ObserveAfterResume,
-                guard
-                    .session
-                    .remote_reason()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| "读取期间桌面控制已交还给用户或远控会话，已丢弃过期画面与窗口信息。".into()),
+                with_interrupt_guidance(
+                    guard
+                        .session
+                        .remote_reason()
+                        .unwrap_or("桌面控制已交还给用户或远控会话，已停止并丢弃过期画面与窗口信息"),
+                ),
             )
+        } else if guard.session.state() == SessionState::Paused && guard.session.is_owner(caller) {
+            let can_resume_hint =
+                guard.session.pause_reason().is_some() && !guard.session.requires_explicit_regrant();
+            let (next, msg) = if !can_resume_hint {
+                (
+                    NextHint::HandoffToUser,
+                    "当前暂停会话无法原位继续（非本次直接接管）；请先调 desktop_control(action=\"release\") 释放旧会话后再重新确认开启。",
+                )
+            } else {
+                match guard.session.pause_reason() {
+                    Some(PauseReason::UnknownInFlight) => (
+                        NextHint::ObserveAfterResume,
+                        "上一步操作结果待核，会话已自动进入保护性软暂停（非真人接管）；请先调 desktop_status 查账，确认需继续观察请先调 desktop_control(action=\"resume\")。",
+                    ),
+                    Some(PauseReason::OwnerPause) => (
+                        NextHint::ObserveAfterResume,
+                        "当前会话已暂停（非真人接管）；请先调 desktop_control(action=\"resume\") 恢复后再重新观察。",
+                    ),
+                    None => (
+                        NextHint::HandoffToUser,
+                        "当前暂停会话无法原位继续（非本次直接接管）；请先调 desktop_control(action=\"release\") 释放旧会话后再重新确认开启。",
+                    ),
+                }
+            };
+            (ErrorCode::SessionPaused, next, msg.into())
         } else {
             (
                 ErrorCode::StaleRef,
                 NextHint::Reobserve,
-                "读取期间控制代次已变化或连接已中断，已丢弃过期画面与窗口信息。".into(),
+                fallback_stale_msg.to_string(),
             )
         }
+    }
+
+    fn stale_read_error(
+        &self,
+        guard: &DaemonInner,
+        caller: &CallerCard,
+    ) -> (ErrorCode, NextHint, String) {
+        self.stale_or_state_error(
+            guard,
+            caller,
+            "读取期间控制代次已变化或连接已中断，已丢弃过期画面与窗口信息。",
+        )
     }
 
     fn wait_for_post_observe_settle(
@@ -829,7 +873,12 @@ impl DaemonDispatcher {
 
         let mut guard = self.inner.lock().expect("daemon state poisoned");
         self.sync_pending_takeover_locked(&mut guard);
-        let owner = guard.session.public_owner_summary();
+        let remote_held = guard.session.is_remote_held() || self.remote_guard.is_active();
+        let owner = if remote_held {
+            None
+        } else {
+            guard.session.public_owner_summary()
+        };
         let (operation, pending_operations) = match caller.as_ref() {
             Some(card) => {
                 let op = parsed
@@ -842,17 +891,37 @@ impl DaemonDispatcher {
             None => (None, Vec::new()),
         };
 
-        let (can_resume, pause_reason) = match caller.as_ref() {
-            Some(card) if guard.session.is_owner(card) => {
-                let can_res = guard.session.can_owner_resume(card, connection_id);
-                let reason = if guard.session.state() == SessionState::UserTakeover {
-                    Some("user_takeover".to_string())
-                } else {
-                    guard.session.pause_reason().map(|r| r.as_str().to_string())
-                };
-                (can_res, reason)
+        let (can_resume, pause_reason, status_message, status_next) = if remote_held {
+            let reason = guard
+                .session
+                .remote_reason()
+                .map(str::to_owned)
+                .or_else(|| self.remote_guard.active_reason())
+                .unwrap_or_else(|| "远控会话正在接管桌面，AeroDesk 已让手".into());
+            (
+                Some(false),
+                Some("remote_hold".to_string()),
+                Some(with_interrupt_guidance(reason)),
+                Some(NextHint::ObserveAfterResume),
+            )
+        } else {
+            match caller.as_ref() {
+                Some(card) if guard.session.is_owner(card) => {
+                    let can_res = guard.session.can_owner_resume(card, connection_id);
+                    if guard.session.state() == SessionState::UserTakeover {
+                        (
+                            can_res,
+                            Some("user_takeover".to_string()),
+                            Some(with_interrupt_guidance("桌面控制已交还给真人")),
+                            Some(NextHint::ObserveAfterResume),
+                        )
+                    } else {
+                        let reason = guard.session.pause_reason().map(|r| r.as_str().to_string());
+                        (can_res, reason, None, None)
+                    }
+                }
+                _ => (None, None, None, None),
             }
-            _ => (None, None),
         };
 
         let res = StatusResult {
@@ -867,8 +936,8 @@ impl DaemonDispatcher {
             can_resume,
             pause_reason,
             code: None,
-            message: None,
-            next: None,
+            message: status_message,
+            next: status_next,
         };
         IpcResponse::ok(id, serde_json::to_value(res).unwrap())
     }
@@ -1063,7 +1132,7 @@ impl DaemonDispatcher {
                         }
                     }
                 } else {
-                    let (code, next, msg) = self.stale_read_error(&guard);
+                    let (code, next, msg) = self.stale_read_error(&guard, &caller);
                     listed = WindowsResult {
                         ok: false,
                         control_epoch: Some(guard.session.current_epoch()),
@@ -1075,12 +1144,24 @@ impl DaemonDispatcher {
                     };
                 }
             } else if listed.code == Some(ErrorCode::UserControl) {
+                listed.message = Some(with_interrupt_guidance(
+                    listed
+                        .message
+                        .as_deref()
+                        .unwrap_or("桌面控制已交还给真人或远控会话"),
+                ));
                 if acquired_from_idle {
                     self.rollback_idle_session_if_same(&mut guard, &caller, control_epoch);
                 } else {
                     self.mark_takeover_if_same_session(&mut guard, &caller, control_epoch);
+                    listed.owner = guard.session.public_owner_summary();
                 }
-            } else if acquired_from_idle {
+            } else if acquired_from_idle
+                || matches!(
+                    listed.code,
+                    Some(ErrorCode::UserDeclined | ErrorCode::ApprovalUnavailable)
+                )
+            {
                 self.rollback_idle_session_if_same(&mut guard, &caller, control_epoch);
             }
         }
@@ -1243,7 +1324,7 @@ impl DaemonDispatcher {
                 );
             } else {
                 let clipboard_written = observed.copied_to_clipboard;
-                let (code, next, mut msg) = self.stale_read_error(&guard);
+                let (code, next, mut msg) = self.stale_read_error(&guard, &caller);
                 if clipboard_written {
                     msg.push_str("（注意：此前裁片已写入系统剪贴板）");
                 }
@@ -1262,12 +1343,24 @@ impl DaemonDispatcher {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
             if observed.code == Some(ErrorCode::UserControl) {
+                observed.message = Some(with_interrupt_guidance(
+                    observed
+                        .message
+                        .as_deref()
+                        .unwrap_or("桌面控制已交还给真人或远控会话"),
+                ));
                 if acquired_from_idle {
                     self.rollback_idle_session_if_same(&mut guard, &caller, control_epoch);
                 } else {
                     self.mark_takeover_if_same_session(&mut guard, &caller, control_epoch);
+                    observed.owner = guard.session.public_owner_summary();
                 }
-            } else if acquired_from_idle {
+            } else if acquired_from_idle
+                || matches!(
+                    observed.code,
+                    Some(ErrorCode::UserDeclined | ErrorCode::ApprovalUnavailable)
+                )
+            {
                 self.rollback_idle_session_if_same(&mut guard, &caller, control_epoch);
             }
         }
@@ -1494,7 +1587,7 @@ impl DaemonDispatcher {
                     }
                 } else {
                     let clipboard_written = zoomed.copied_to_clipboard;
-                    let (code, next, mut msg) = self.stale_read_error(&guard);
+                    let (code, next, mut msg) = self.stale_read_error(&guard, &caller);
                     if clipboard_written {
                         msg.push_str("（注意：此前裁片已写入系统剪贴板）");
                     }
@@ -1510,7 +1603,14 @@ impl DaemonDispatcher {
                     };
                 }
             } else if zoomed.code == Some(ErrorCode::UserControl) {
+                zoomed.message = Some(with_interrupt_guidance(
+                    zoomed
+                        .message
+                        .as_deref()
+                        .unwrap_or("桌面控制已交还给真人或远控会话"),
+                ));
                 self.mark_takeover_if_same_session(&mut guard, &caller, control_epoch);
+                zoomed.owner = guard.session.public_owner_summary();
             }
         }
         IpcResponse::ok(id, serde_json::to_value(zoomed).unwrap())
@@ -1745,6 +1845,168 @@ impl DaemonDispatcher {
             self.sync_pending_takeover_locked(&mut guard);
             guard.session.finish_write(&oid);
             let still_connected = !disconnected_after_launch && !disconnect.is_latched();
+            let is_submitted_unverified = !launched.ok
+                && launched.phase == ActionPhase::Submitted
+                && launched.effect == ActionEffect::Unverified;
+            let session_still_valid = guard.session.current_epoch() == control_epoch
+                && guard.session.state() == SessionState::Active
+                && guard.session.is_owner(&caller)
+                && !guard.session.is_remote_held()
+                && !self.remote_guard.is_active();
+            let mut target_for_post_observe = None;
+            let mut unknown_pause = None;
+
+            if launched.ok {
+                if session_still_valid && still_connected {
+                    guard.session.confirm_live_approved(&caller, control_epoch);
+                    // Switching/launching an app invalidates prior window snapshots/image caches
+                    // while preserving known_window_ids for immediate follow-up focus/observe.
+                    guard.last_snapshot_epoch = None;
+                    guard.evict_window_images_for_switch();
+                    guard.last_observed_window_id = None;
+                    let allow_window = launched
+                        .window
+                        .as_ref()
+                        .is_some_and(|w| window_allowed_by_scope(w, &scope));
+                    if allow_window {
+                        if let Some(win) = launched.window.as_ref() {
+                            guard.known_window_ids.insert(win.window_id.clone());
+                            if parsed.post_observe != PostObserveMode::None
+                                && !self.remote_guard.is_active()
+                            {
+                                let expected_seq = guard.bump_surface_seq();
+                                target_for_post_observe =
+                                    Some((win.window_id.clone(), expected_seq));
+                            } else if launched.skill_hints.is_empty() {
+                                // Do NOT consume `surfaced_skill_hints` on launch when no post_observe
+                                // runs so the first real `desktop_observe` inside the window still
+                                // receives contextual hints.
+                                launched.skill_hints =
+                                    guard.skills.recall_hints(&win.app, &win.title, &scope, 2);
+                            }
+                        }
+                    } else {
+                        launched.window = None;
+                    }
+                } else {
+                    launched.window = None;
+                }
+            } else if is_submitted_unverified {
+                // Window appeared and passed final identity recheck, but foreground verification did not succeed:
+                // invalidate stale window images, register the window_id ONLY if session is still live and
+                // within scope, never run post_observe on an unfocused window, and do NOT soft-pause the session.
+                if session_still_valid && still_connected {
+                    guard.session.confirm_live_approved(&caller, control_epoch);
+                    guard.last_snapshot_epoch = None;
+                    guard.evict_window_images_for_switch();
+                    guard.last_observed_window_id = None;
+                    let allow_window = launched
+                        .window
+                        .as_ref()
+                        .is_some_and(|w| window_allowed_by_scope(w, &scope));
+                    if allow_window {
+                        if let Some(win) = launched.window.as_ref() {
+                            guard.known_window_ids.insert(win.window_id.clone());
+                        }
+                    } else {
+                        launched.window = None;
+                        launched.code = Some(ErrorCode::ScopeDenied);
+                        launched.next = Some(NextHint::FixRequest);
+                        launched.message = Some(
+                            "应用启动已提交，但实际窗口超出当前受限授权范围，已隐藏窗口信息且不注册句柄；请核对授权范围，切勿切窗或重复启动。".into(),
+                        );
+                    }
+                } else {
+                    launched.window = None;
+                    launched.phase = ActionPhase::Unknown;
+                    launched.effect = ActionEffect::Unverified;
+                    launched.code = Some(ErrorCode::OutcomeUnknown);
+                    let remote_or_takeover = guard.session.state() == SessionState::UserTakeover
+                        || guard.session.is_remote_held()
+                        || self.remote_guard.is_active();
+                    if remote_or_takeover {
+                        launched.owner = if guard.session.is_remote_held()
+                            || self.remote_guard.is_active()
+                        {
+                            None
+                        } else {
+                            guard.session.public_owner_summary()
+                        };
+                        launched.next = Some(NextHint::ObserveAfterResume);
+                        launched.message = Some(with_interrupt_guidance(
+                            "启动窗口提交期间控制权已交还给真人或远控会话，结果待核，切勿切窗或重复启动",
+                        ));
+                    } else {
+                        launched.owner = guard.session.public_owner_summary();
+                        launched.next = Some(NextHint::InspectTarget);
+                        launched.message = Some(
+                            "启动窗口提交后会话或连接已变化，结果待核；请先查 desktop_status(operation_id)，切勿切窗或重复启动。".into(),
+                        );
+                    }
+                }
+            } else if launched.code == Some(ErrorCode::UserControl) {
+                launched.message = Some(with_interrupt_guidance(
+                    launched
+                        .message
+                        .as_deref()
+                        .unwrap_or("桌面控制已交还给真人或远控会话"),
+                ));
+                if acquired_from_idle && launched.effect == ActionEffect::None {
+                    self.rollback_idle_session_if_same(&mut guard, &caller, control_epoch);
+                } else {
+                    self.mark_takeover_if_same_session(&mut guard, &caller, control_epoch);
+                    launched.owner = guard.session.public_owner_summary();
+                }
+            } else if launched.phase == ActionPhase::Unknown {
+                // Atomically transition Active -> Paused inside the SAME critical section as
+                // `finish_write(&oid)` so no concurrent caller ever sees an Active/E window
+                // with the write slot already released.
+                unknown_pause = self.begin_unknown_pause_locked(
+                    &mut guard,
+                    &caller,
+                    control_epoch,
+                    still_connected,
+                );
+                if unknown_pause.is_some() {
+                    let pause_note = "（结果待核，请先查 desktop_status(operation_id)，仅原持有人在仍为 paused 且 can_resume=true 时调 desktop_control(action=\"resume\") 后观察，严禁重复执行）";
+                    match &mut launched.message {
+                        Some(msg) if !msg.is_empty() => {
+                            if !msg.contains("can_resume=true") {
+                                msg.push_str(pause_note);
+                            }
+                        }
+                        _ => launched.message = Some(format!("启动结果未知{pause_note}")),
+                    }
+                }
+            } else if (acquired_from_idle
+                || matches!(
+                    launched.code,
+                    Some(ErrorCode::UserDeclined | ErrorCode::ApprovalUnavailable)
+                ))
+                && launched.effect == ActionEffect::None
+            {
+                self.rollback_idle_session_if_same(&mut guard, &caller, control_epoch);
+            }
+
+            let ledger_evidence = if launched.ok {
+                launched.window.as_ref().map(|w| Evidence {
+                    check: Some("window_ready".into()),
+                    matched: Some(true),
+                    verified_prefix_chars: None,
+                    note: Some(format!("{}|{}|{}", w.window_id, w.app, w.title)),
+                })
+            } else if launched.phase == ActionPhase::Submitted
+                && launched.effect == ActionEffect::Unverified
+            {
+                launched.window.as_ref().map(|w| Evidence {
+                    check: Some("window_visible_unfocused".into()),
+                    matched: Some(false),
+                    verified_prefix_chars: None,
+                    note: Some(format!("{}|{}|{}", w.window_id, w.app, w.title)),
+                })
+            } else {
+                None
+            };
             let ledger_res = ActBatchResult {
                 ok: launched.ok,
                 operation_id: oid.clone(),
@@ -1753,12 +2015,7 @@ impl DaemonDispatcher {
                 completed: usize::from(launched.ok),
                 stopped_at: if launched.ok { None } else { Some(1) },
                 code: launched.code,
-                evidence: launched.window.as_ref().map(|w| Evidence {
-                    check: Some("window_ready".into()),
-                    matched: Some(true),
-                    verified_prefix_chars: None,
-                    note: Some(format!("{}|{}|{}", w.window_id, w.app, w.title)),
-                }),
+                evidence: ledger_evidence,
                 next: launched.next,
                 message: launched.message.clone(),
                 owner: None,
@@ -1771,62 +2028,14 @@ impl DaemonDispatcher {
                     "[aerodesk daemon] error: failed to persist launch outcome for '{oid}': {err}"
                 );
             }
-            let mut target_for_post_observe = None;
-            let mut unknown_pause = None;
-            if launched.ok {
-                if guard.session.current_epoch() == control_epoch
-                    && guard.session.state() == SessionState::Active
-                    && guard.session.is_owner(&caller)
-                {
-                    if still_connected {
-                        guard.session.confirm_live_approved(&caller, control_epoch);
-                    }
-                    // Switching/launching an app invalidates prior window snapshots/image caches
-                    // while preserving known_window_ids for immediate follow-up focus/observe.
-                    guard.last_snapshot_epoch = None;
-                    guard.evict_window_images_for_switch();
-                    guard.last_observed_window_id = None;
-                    if let Some(win) = launched.window.as_ref() {
-                        guard.known_window_ids.insert(win.window_id.clone());
-                        if parsed.post_observe != PostObserveMode::None
-                            && !self.remote_guard.is_active()
-                            && still_connected
-                        {
-                            let expected_seq = guard.bump_surface_seq();
-                            target_for_post_observe = Some((win.window_id.clone(), expected_seq));
-                        } else if launched.skill_hints.is_empty() {
-                            // Do NOT consume `surfaced_skill_hints` on launch when no post_observe
-                            // runs so the first real `desktop_observe` inside the window still
-                            // receives contextual hints.
-                            launched.skill_hints =
-                                guard.skills.recall_hints(&win.app, &win.title, &scope, 2);
-                        }
-                    }
-                }
-            } else if launched.code == Some(ErrorCode::UserControl) {
-                if acquired_from_idle && launched.effect == ActionEffect::None {
-                    self.rollback_idle_session_if_same(&mut guard, &caller, control_epoch);
-                } else {
-                    self.mark_takeover_if_same_session(&mut guard, &caller, control_epoch);
-                }
-            } else if launched.phase == ActionPhase::Unknown {
-                // Atomically transition Active -> Paused inside the SAME critical section as
-                // `finish_write(&oid)` so no concurrent caller ever sees an Active/E window
-                // with the write slot already released.
-                unknown_pause = self.begin_unknown_pause_locked(
-                    &mut guard,
-                    &caller,
-                    control_epoch,
-                    still_connected,
-                );
-            } else if acquired_from_idle && launched.effect == ActionEffect::None {
-                self.rollback_idle_session_if_same(&mut guard, &caller, control_epoch);
-            }
             (target_for_post_observe, unknown_pause)
         };
 
         if let Some((paused_epoch, can_soft)) = launch_unknown_pause {
             self.finish_unknown_pause(&caller, control_epoch, paused_epoch, can_soft, disconnect);
+            let mut guard = self.inner.lock().expect("daemon state poisoned");
+            self.sync_pending_takeover_locked(&mut guard);
+            launched.owner = guard.session.public_owner_summary();
         }
 
         if let Some((target_win_id, expected_seq)) = launch_post_observe_target {
@@ -2175,17 +2384,27 @@ impl DaemonDispatcher {
             if guard.session.current_epoch() != control_epoch
                 || guard.session.state() != SessionState::Active
             {
-                let res = batch_error(
+                let (code, next, msg) = self.stale_or_state_error(
+                    &guard,
+                    &caller,
+                    "写入前会话控制代次已变化，已停止未执行的桌面动作，请重新观察。",
+                );
+                let mut res = batch_error(
                     req.operation_id,
-                    ActionPhase::Cancelled,
+                    if code == ErrorCode::UserControl {
+                        ActionPhase::Cancelled
+                    } else {
+                        ActionPhase::Failed
+                    },
                     ActionEffect::None,
                     0,
                     1,
-                    ErrorCode::UserControl,
-                    NextHint::ObserveAfterResume,
-                    "Session epoch changed before write started.",
+                    code,
+                    next,
+                    msg,
                     Some(0),
                 );
+                res.owner = guard.session.public_owner_summary();
                 return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
             }
 
@@ -2278,20 +2497,12 @@ impl DaemonDispatcher {
                 if guard.session.current_epoch() != control_epoch
                     || guard.session.state() != SessionState::Active
                 {
-                    let (code, next, msg) = if guard.session.state() == SessionState::UserTakeover {
-                        (
-                            ErrorCode::UserControl,
-                            NextHint::ObserveAfterResume,
-                            "Yielded immediately to user input before step started.",
-                        )
-                    } else {
-                        (
-                            ErrorCode::StaleRef,
-                            NextHint::Reobserve,
-                            "Session epoch changed before step started; stopping remaining steps.",
-                        )
-                    };
-                    final_result = Some(batch_error(
+                    let (code, next, msg) = self.stale_or_state_error(
+                        &guard,
+                        &caller,
+                        "步骤执行前会话控制代次已变化，已停止后续动作，请重新观察。",
+                    );
+                    let mut res = batch_error(
                         req.operation_id.clone(),
                         ActionPhase::Cancelled,
                         partial_or_none(completed),
@@ -2301,7 +2512,9 @@ impl DaemonDispatcher {
                         next,
                         msg,
                         Some(1),
-                    ));
+                    );
+                    res.owner = guard.session.public_owner_summary();
+                    final_result = Some(res);
                     break;
                 }
 
@@ -2483,11 +2696,12 @@ impl DaemonDispatcher {
                 StepExecutionOutcome::UserTakeover {
                     verified_prefix_chars,
                 } => {
-                    {
+                    let takeover_owner = {
                         let mut guard = self.inner.lock().expect("daemon state poisoned");
                         self.sync_pending_takeover_locked(&mut guard);
                         self.mark_takeover_if_same_session(&mut guard, &caller, control_epoch);
-                    }
+                        guard.session.public_owner_summary()
+                    };
 
                     if let Some(prefix_len) = verified_prefix_chars {
                         let mut res = batch_error(
@@ -2502,7 +2716,7 @@ impl DaemonDispatcher {
                             step_num,
                             ErrorCode::UserControl,
                             NextHint::ObserveAfterResume,
-                            "Yielded immediately to user input.",
+                            with_interrupt_guidance("已立刻交还给真人控制"),
                             Some(1),
                         );
                         res.evidence = Some(Evidence {
@@ -2511,9 +2725,10 @@ impl DaemonDispatcher {
                             verified_prefix_chars: Some(prefix_len),
                             note: None,
                         });
+                        res.owner = takeover_owner;
                         final_result = Some(res);
                     } else {
-                        final_result = Some(batch_error(
+                        let mut res = batch_error(
                             req.operation_id.clone(),
                             ActionPhase::Unknown,
                             ActionEffect::Unverified,
@@ -2521,15 +2736,24 @@ impl DaemonDispatcher {
                             step_num,
                             ErrorCode::OutcomeUnknown,
                             NextHint::InspectTarget,
-                            "Yielded immediately to user input while write was in flight; inspect target before deciding next step.",
+                            with_interrupt_guidance(
+                                "写入中途已交还给真人控制，结果未确认，严禁盲目重打",
+                            ),
                             Some(1),
-                        ));
+                        );
+                        res.owner = takeover_owner;
+                        final_result = Some(res);
                     }
                     break;
                 }
                 StepExecutionOutcome::UnknownInFlight { reason } => {
                     self.handle_unknown_in_flight_pause(&caller, control_epoch, disconnect);
-                    final_result = Some(batch_error(
+                    let final_owner = {
+                        let mut guard = self.inner.lock().expect("daemon state poisoned");
+                        self.sync_pending_takeover_locked(&mut guard);
+                        guard.session.public_owner_summary()
+                    };
+                    let mut res = batch_error(
                         req.operation_id.clone(),
                         ActionPhase::Unknown,
                         ActionEffect::Unverified,
@@ -2538,8 +2762,38 @@ impl DaemonDispatcher {
                         ErrorCode::OutcomeUnknown,
                         NextHint::InspectTarget,
                         format!(
-                            "{reason}（会话已自动暂停，请先调 desktop_status 查账；确认需继续观察时请先调 desktop_control(resume)）"
+                            "{reason}（结果待核，请先查 desktop_status(operation_id)，仅原持有人在仍为 paused 且 can_resume=true 时调 desktop_control(action=\"resume\") 后观察，严禁重复执行）"
                         ),
+                        Some(1),
+                    );
+                    res.owner = final_owner;
+                    final_result = Some(res);
+                    break;
+                }
+                StepExecutionOutcome::InvalidParams { reason } => {
+                    final_result = Some(batch_error(
+                        req.operation_id.clone(),
+                        ActionPhase::Failed,
+                        partial_or_none(completed),
+                        completed,
+                        step_num,
+                        ErrorCode::InvalidParams,
+                        NextHint::FixRequest,
+                        sanitize_occlusion_reason_for_scope(reason, &scope),
+                        Some(1),
+                    ));
+                    break;
+                }
+                StepExecutionOutcome::Busy { reason } => {
+                    final_result = Some(batch_error(
+                        req.operation_id.clone(),
+                        ActionPhase::Failed,
+                        partial_or_none(completed),
+                        completed,
+                        step_num,
+                        ErrorCode::Busy,
+                        NextHint::Reobserve,
+                        sanitize_occlusion_reason_for_scope(reason, &scope),
                         Some(1),
                     ));
                     break;
@@ -3281,17 +3535,33 @@ impl DaemonDispatcher {
                                 self.backend.emergency_stop_and_release_keys(abort_epoch);
                                 self.backend.set_glow_state(GlowVisualState::Hidden);
                             }
+                            let (code, next, message) = if final_st == SessionState::UserTakeover {
+                                (
+                                    ErrorCode::UserControl,
+                                    NextHint::HandoffToUser,
+                                    with_interrupt_guidance("恢复期间桌面控制已交还给真人"),
+                                )
+                            } else if abort_epoch_opt.is_some() {
+                                (
+                                    ErrorCode::InternalError,
+                                    NextHint::HandoffToUser,
+                                    "原会话监视或提示已失效（非真人接管），已安全停止并切断旧票，无法原位恢复；请先调 desktop_control(action=\"release\") 释放后再重新由本人确认开启。".into(),
+                                )
+                            } else {
+                                (
+                                    ErrorCode::StaleRef,
+                                    NextHint::Reobserve,
+                                    "恢复期间原会话已结束或控制代次已变化（非真人接管），请按需重新观察开启。".into(),
+                                )
+                            };
                             let res = ControlResult {
                                 ok: false,
                                 action: req.action,
                                 state: final_st.as_str().into(),
                                 control_epoch: final_ep,
-                                code: Some(ErrorCode::UserControl),
-                                message: Some(
-                                    "原会话监视或提示已失效，已安全停止并切断旧票，无法原位恢复；请释放后重新由本人确认开启。"
-                                        .into(),
-                                ),
-                                next: Some(NextHint::HandoffToUser),
+                                code: Some(code),
+                                message: Some(message),
+                                next: Some(next),
                                 owner: owner_summary,
                             };
                             return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
@@ -3656,6 +3926,29 @@ fn skill_allowed_by_scope(
         }
     }
     true
+}
+
+fn window_allowed_by_scope(win: &WindowSummary, scope: &AuthorizationScope) -> bool {
+    match scope {
+        AuthorizationScope::ReadOnly => false,
+        AuthorizationScope::Restricted {
+            allow_write,
+            allowed_apps,
+            ..
+        } => {
+            if !allow_write {
+                return false;
+            }
+            if allowed_apps.is_empty() {
+                return true;
+            }
+            let win_app = aerodesk_protocol::normalize_executable_name(&win.app);
+            allowed_apps
+                .iter()
+                .any(|a| aerodesk_protocol::normalize_executable_name(a) == win_app)
+        }
+        AuthorizationScope::FullDesktopBlacklist { .. } => true,
+    }
 }
 
 fn scope_denies_clipboard(scope: Option<&AuthorizationScope>) -> bool {

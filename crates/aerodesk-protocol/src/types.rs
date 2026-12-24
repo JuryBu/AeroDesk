@@ -32,6 +32,9 @@ pub enum ActionEffect {
 pub enum ErrorCode {
     Busy,
     UserControl,
+    SessionPaused,
+    UserDeclined,
+    ApprovalUnavailable,
     StaleRef,
     ValueMismatch,
     AmbiguousTarget,

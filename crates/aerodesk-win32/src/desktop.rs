@@ -100,9 +100,58 @@ fn crop(bounds: [i32; 4], region: Option<[i32; 4]>) -> Option<[i32; 4]> {
     ])
 }
 
+fn approval_error(reason: String) -> String {
+    if reason == DECLINED
+        || reason.starts_with("approval_unavailable:")
+        || reason.starts_with("session_ended:")
+    {
+        reason
+    } else {
+        format!("approval_unavailable:{reason}")
+    }
+}
+
+fn activation_code(reason: &str) -> ErrorCode {
+    if reason == DECLINED {
+        ErrorCode::UserDeclined
+    } else if reason.starts_with("approval_unavailable:") {
+        ErrorCode::ApprovalUnavailable
+    } else if reason.starts_with("user_control:") {
+        ErrorCode::UserControl
+    } else if reason.starts_with("busy:") {
+        ErrorCode::Busy
+    } else if reason.starts_with("session_ended:") {
+        ErrorCode::StaleRef
+    } else {
+        ErrorCode::InternalError
+    }
+}
+
+fn stopped_read(handoff: &Handoff, stage: &str) -> (ErrorCode, String) {
+    match handoff.diagnostic(stage) {
+        Some(reason) => (activation_code(&reason), reason),
+        None => (ErrorCode::StaleRef, format!("{stage}期间控制已改变，请查当前状态")),
+    }
+}
+
+fn failed_start_requires_regrant(reason: &str) -> bool {
+    matches!(activation_code(reason), ErrorCode::InternalError)
+}
+
+fn clipboard_code(reason: &str) -> ErrorCode {
+    if reason.starts_with("stale_ref:") {
+        ErrorCode::StaleRef
+    } else if reason.starts_with("busy:") {
+        ErrorCode::Busy
+    } else {
+        ErrorCode::InternalError
+    }
+}
+
 fn observation_next(code: ErrorCode, note: &str) -> Option<NextHint> {
     Some(match code {
-        ErrorCode::UserControl if note == DECLINED => return None,
+        ErrorCode::UserDeclined => return None,
+        ErrorCode::InternalError if note.starts_with("monitor_fault:") => NextHint::HandoffToUser,
         ErrorCode::HardForbidden => NextHint::HandoffToUser,
         ErrorCode::UserControl => NextHint::ObserveAfterResume,
         ErrorCode::InvalidParams => NextHint::FixRequest,
@@ -131,6 +180,26 @@ fn failure(epoch: u64, code: ErrorCode, note: impl Into<String>) -> ObserveResul
     }
 }
 
+fn text_read_failure(reason: String) -> Outcome {
+    if reason.starts_with("hard_forbidden:") {
+        Outcome::HardForbidden { reason }
+    } else if reason.starts_with("stale_ref:") {
+        Outcome::StaleRef { reason }
+    } else if reason.starts_with("unsupported:") || reason.starts_with("text_limit:") {
+        Outcome::Unsupported { reason }
+    } else if reason.starts_with("invalid_params:") {
+        Outcome::InvalidParams { reason }
+    } else if reason.starts_with("precondition_failed:") {
+        Outcome::PreconditionFailed { actual_preview: reason }
+    } else if reason.starts_with("busy:") || reason.starts_with("unknown:") {
+        Outcome::Busy {
+            reason: format!("输入前未能完成只读核验，未开始输入：{}", reason.trim_start_matches("unknown:")),
+        }
+    } else {
+        Outcome::FailedNoEffect { reason }
+    }
+}
+
 fn validate_write(
     initial: &str,
     text: &str,
@@ -142,7 +211,7 @@ fn validate_write(
             .chars()
             .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
     {
-        return Err(Outcome::FailedNoEffect {
+        return Err(Outcome::InvalidParams {
             reason: "当前只支持不含控制符的单行文字".into(),
         });
     }
@@ -168,15 +237,15 @@ fn validate_write(
             })
         }
         Some(value) if !value.contains(text) => {
-            return Err(Outcome::FailedNoEffect {
+            return Err(Outcome::InvalidParams {
                 reason: "预期全文不包含要输入的文字".into(),
             })
         }
         Some(value) => value.to_string(),
         None if initial.is_empty() => text.to_string(),
         None => {
-            return Err(Outcome::FailedNoEffect {
-                reason: "已有文字，请指定输入后的预期全文".into(),
+            return Err(Outcome::InvalidParams {
+                reason: "已有文字，未输入。请用 expect.value_equals 指定输入后的预期全文".into(),
             })
         }
     };
@@ -184,7 +253,7 @@ fn validate_write(
         .and_then(|condition| condition.value_contains.as_deref())
         .is_some_and(|part| !expected.contains(part))
     {
-        return Err(Outcome::FailedNoEffect {
+        return Err(Outcome::InvalidParams {
             reason: "预期的内容与核对全文不一致".into(),
         });
     }
@@ -267,7 +336,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
         let control = self.control.get().ok_or("桌面控制未连接")?;
         let _opening = self.overlay.reserve()?;
         if !self.current(epoch) {
-            return Err("控制已交还".into());
+            return Err("session_ended:控制已交还".into());
         }
         {
             let mut active = self.active.lock().map_err(|_| "接管监视不可用")?;
@@ -276,7 +345,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
                     return Err(reason);
                 }
                 if session.cancel.load(Ordering::Acquire) || !self.current(epoch) {
-                    return Err("控制已交还".into());
+                return Err("session_ended:控制已交还".into());
                 }
                 return Ok((session.cancel.clone(), session.handoff.clone()));
             }
@@ -287,11 +356,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
                 .approve(epoch, || {
                     self.current(epoch) && !cancel.load(Ordering::Acquire)
                 })
-                .inspect_err(|reason| {
-                    if reason != DECLINED && !cancel.load(Ordering::Acquire) {
-                        (control.retire)(epoch);
-                    }
-                })
+                .map_err(approval_error)
         };
         let state = match self.light.load(Ordering::Acquire) {
             1 => GlowVisualState::ActiveMonochrome,
@@ -305,7 +370,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
         let (session, confirmed) = match Active::start(control, epoch, takeover, state, approve) {
             Ok(session) => session,
             Err(reason) => {
-                if !reason.starts_with("user_control:") {
+                if failed_start_requires_regrant(&reason) {
                     (control.retire)(epoch);
                 }
                 return Err(reason);
@@ -321,14 +386,14 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
                 return Err(diagnostic);
             }
             (control.retire)(epoch);
-            return Err(reason);
+            return Err(approval_error(reason));
         }
         let mut active = self.active.lock().map_err(|_| "接管监视不可用")?;
         if let Some(reason) = session.handoff.diagnostic("进入操作状态") {
             return Err(reason);
         }
         if !self.current(epoch) || session.cancel.load(Ordering::Acquire) {
-            return Err("控制已交还".into());
+            return Err("session_ended:控制已交还".into());
         }
         let signals = (session.cancel.clone(), session.handoff.clone());
         *active = Some(session);
@@ -379,7 +444,7 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
                 ok: false,
                 phase: aerodesk_protocol::ActionPhase::Failed,
                 effect: aerodesk_protocol::ActionEffect::None,
-                code: Some(ErrorCode::StaleRef),
+                code: Some(ErrorCode::Busy),
                 message: Some("手动输入中，未启动或切换窗口".into()),
                 post_observe: None,
                 next: Some(NextHint::Reobserve),
@@ -418,7 +483,7 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
 
     fn execute_step(&self, step: &Step, epoch: u64, disconnect: &DisconnectSignal) -> ResultStep {
         if !input::yield_before_action() {
-            return ResultStep::FailedNoEffect {
+            return ResultStep::Busy {
                 reason: "手动输入中，未执行动作，请重新观察目标".into(),
             };
         }
@@ -445,13 +510,7 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
         }
         let (cancel, handoff) = match self.activate(epoch) {
             Ok(signals) => signals,
-            Err(error) if error.starts_with("user_control:") => {
-                return failure(epoch, ErrorCode::UserControl, error)
-            }
-            Err(error) if error.starts_with("busy:") => {
-                return failure(epoch, ErrorCode::Busy, error)
-            }
-            Err(error) => return failure(epoch, ErrorCode::InternalError, error),
+            Err(error) => return failure(epoch, activation_code(&error), error),
         };
         let Ok(mut work) = self.work.try_lock() else {
             return failure(epoch, ErrorCode::Busy, "另一项桌面操作正在执行");
@@ -497,19 +556,12 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
             self.pictures.forget_window();
         }
         let stopped = || cancel.load(Ordering::Acquire) || !self.current(epoch);
-        let user_control = || {
-            let reason = handoff
-                .diagnostic("观察窗口")
-                .unwrap_or_else(|| "已停止操控".into());
-            let code = if handoff.failed() {
-                ErrorCode::InternalError
-            } else {
-                ErrorCode::UserControl
-            };
+        let interrupted = || {
+            let (code, reason) = stopped_read(&handoff, "观察窗口");
             failure(epoch, code, reason)
         };
         if stopped() {
-            return user_control();
+            return interrupted();
         }
         if !target.current(false) {
             return stale("窗口已改变");
@@ -552,7 +604,7 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
             (Vec::new(), false)
         };
         if stopped() {
-            return user_control();
+            return interrupted();
         }
         if !target.current(false) {
             return stale("窗口已改变");
@@ -573,7 +625,7 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
             None
         };
         if stopped() {
-            return user_control();
+            return interrupted();
         }
         let needs_focus = elements.iter().any(|item| item.editable && item.focused);
         if !target.current(needs_focus) {
@@ -583,10 +635,7 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
             let active =
                 || !stopped() && self.overlay.connected(epoch) && target.current(needs_focus);
             if let Err(reason) = self.copy_snapshot(epoch, &snapshot, None, active) {
-                if reason.starts_with("stale_ref:") {
-                    return stale(&reason);
-                }
-                return failure(epoch, ErrorCode::InternalError, reason);
+                return failure(epoch, clipboard_code(&reason), reason);
             }
         }
         let window = target.window.clone();
@@ -656,15 +705,12 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
         epoch: u64,
         disconnect: &DisconnectSignal,
     ) -> Outcome {
-        let failed = |reason: &str| Outcome::FailedNoEffect {
-            reason: reason.into(),
-        };
         let stale = || Outcome::StaleRef {
             reason: "需要重新观察已聚焦的编辑框".into(),
         };
         let mut work = match self.work.try_lock() {
             Ok(work) => work,
-            Err(_) => return failed("已有操作在执行"),
+            Err(_) => return Outcome::Busy { reason: "已有操作在执行，未开始输入".into() },
         };
         if !work
             .inspected
@@ -725,7 +771,9 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
             .and_then(|condition| condition.window_focused.as_ref())
             .is_some_and(|name| name != window_id)
         {
-            return failed("文字输入期间必须保持同一个前台窗口");
+            return Outcome::InvalidParams {
+                reason: "文字输入期间必须保持同一个前台窗口，未开始输入".into(),
+            };
         }
         if before
             .and_then(|condition| condition.element_selected)
@@ -742,15 +790,7 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
                 if handoff.detected() {
                     return before_input();
                 }
-                if reason.starts_with("hard_forbidden:") {
-                    return Outcome::HardForbidden { reason };
-                }
-                if reason.starts_with("stale_ref:") {
-                    return Outcome::StaleRef { reason };
-                }
-                return Outcome::PreconditionFailed {
-                    actual_preview: reason,
-                };
+                return text_read_failure(reason);
             }
         }
         let read_started = Instant::now();
@@ -767,11 +807,7 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
         }
         let initial = match read {
             Ok(initial) => initial,
-            Err(reason) if reason.starts_with("hard_forbidden:") => {
-                return Outcome::HardForbidden { reason }
-            }
-            Err(reason) if reason.starts_with("stale_ref:") => return Outcome::StaleRef { reason },
-            Err(reason) => return failed(&reason),
+            Err(reason) => return text_read_failure(reason),
         };
         let expected = match validate_write(&initial, text, before, expect) {
             Ok(expected) => expected,
@@ -798,6 +834,16 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
                 value
             },
         );
+        if completed == TypingFeedback::Busy {
+            return Outcome::Busy {
+                reason: "手动输入中，未开始输入文字，请重新观察目标".into(),
+            };
+        }
+        if completed == TypingFeedback::InvalidExpectation {
+            return Outcome::InvalidParams {
+                reason: "预期全文不能由本次插入得到，未输入。请核对 expect.value_equals".into(),
+            };
+        }
         if let TypingFeedback::Different(prefix) = completed {
             if current() && known.target.current(true) && !handoff.detected() {
                 return Outcome::EditableMismatch {
@@ -937,6 +983,8 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
 #[derive(Debug, PartialEq, Eq)]
 enum TypingFeedback {
     Complete,
+    Busy,
+    InvalidExpectation,
     Different(usize),
     Unknown,
 }
@@ -960,12 +1008,19 @@ fn type_with_feedback(
         })
         .collect();
     if text.is_empty() || insertions.is_empty() {
-        return TypingFeedback::Unknown;
+        return TypingFeedback::InvalidExpectation;
     }
     for (offset, scalar) in text.char_indices() {
         let end = offset + scalar.len_utf8();
-        if !active() || send(&text[offset..end]).is_err() {
+        if !active() {
             return TypingFeedback::Unknown;
+        }
+        if let Err(reason) = send(&text[offset..end]) {
+            return if offset == 0 && reason.starts_with("busy:") {
+                TypingFeedback::Busy
+            } else {
+                TypingFeedback::Unknown
+            };
         }
         let started = Instant::now();
         let budget = Duration::from_millis(850);
@@ -1016,6 +1071,70 @@ fn interrupted_write(handed_off: bool, disconnected: bool) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_read_before_typing_does_not_imply_a_key_was_sent() {
+        for reason in ["text_limit:内容超长", "unsupported:不支持全文"] {
+            let result = ResultStep::from_type_text(text_read_failure(reason.into()), true);
+            assert!(matches!(result, ResultStep::Unsupported { .. }));
+        }
+        assert!(matches!(text_read_failure("unknown:读取超时".into()), Outcome::Busy { .. }));
+        assert!(matches!(text_read_failure("hard_forbidden:禁止读取".into()), Outcome::HardForbidden { .. }));
+        assert!(matches!(text_read_failure("stale_ref:已换窗口".into()), Outcome::StaleRef { .. }));
+    }
+
+    #[test]
+    fn startup_rejections_are_not_evidence_of_an_operator_takeover() {
+        for (reason, expected, next) in [
+            (DECLINED, ErrorCode::UserDeclined, None),
+            ("approval_unavailable:遮挡", ErrorCode::ApprovalUnavailable, Some(NextHint::Reobserve)),
+            ("session_ended:连接中断", ErrorCode::StaleRef, Some(NextHint::Reobserve)),
+            ("monitor_fault:停止", ErrorCode::InternalError, Some(NextHint::HandoffToUser)),
+            ("user_control:急停", ErrorCode::UserControl, Some(NextHint::ObserveAfterResume)),
+            ("busy:已有请求", ErrorCode::Busy, Some(NextHint::Reobserve)),
+        ] {
+            let result = failure(9, activation_code(reason), reason);
+            assert_eq!((result.code, result.next), (Some(expected), next));
+            assert!(!result.ok && result.image.is_none() && result.window.is_none());
+        }
+        assert_eq!(approval_error(DECLINED.into()), DECLINED);
+        assert_eq!(activation_code(&approval_error("显示失败".into())), ErrorCode::ApprovalUnavailable);
+        for reason in [DECLINED, "approval_unavailable:超时", "session_ended:等待时断线", "busy:正忙"] {
+            assert!(!failed_start_requires_regrant(reason));
+        }
+        assert!(failed_start_requires_regrant("monitor_fault:监视中断"));
+        assert!(failed_start_requires_regrant("键鼠监视启动失败"));
+        assert_eq!(stopped_read(&Handoff::default(), "查询").0, ErrorCode::StaleRef);
+        assert_eq!(clipboard_code("busy:剪贴板被占用"), ErrorCode::Busy);
+        assert_eq!(clipboard_code("格式未发布，可能已改变"), ErrorCode::InternalError);
+    }
+
+    #[test]
+    fn invalid_text_expectations_and_transient_yield_do_not_simulate_inflight_writes() {
+        for text in ["新", "新\n"] {
+            assert!(matches!(
+                validate_write("原文", text, None, None),
+                Err(Outcome::InvalidParams { .. })
+            ));
+        }
+        let invalid = type_with_feedback(
+            "草稿", "新", "额外的新", || true, |_| panic!("must not type"), |_| panic!("must not read"),
+        );
+        assert_eq!(invalid, TypingFeedback::InvalidExpectation);
+        for busy_on in [1, 2] {
+            let mut calls = 0;
+            let result = type_with_feedback(
+                "", "新字", "新字", || true,
+                |_| {
+                    calls += 1;
+                    if calls == busy_on { Err("busy:暂停输入".into()) } else { Ok(()) }
+                },
+                |_| Ok("新".into()),
+            );
+            assert_eq!(calls, busy_on);
+            assert_eq!(result, if busy_on == 1 { TypingFeedback::Busy } else { TypingFeedback::Unknown });
+        }
+    }
 
     #[test]
     fn a_slow_editor_can_never_have_two_unconfirmed_characters() {

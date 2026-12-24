@@ -78,6 +78,8 @@ pub enum PipeError {
     Timeout(String),
     #[error("pipe disconnected mid-operation: {0}")]
     Disconnected(String),
+    #[error("daemon rejected request ({code:?}): {message}")]
+    DaemonError { code: ErrorCode, message: String },
     #[error("pipe I/O error: {0}")]
     Io(String),
 }
@@ -158,7 +160,12 @@ pub enum TypeTextExecutionOutcome {
     },
     /// Client bridge disconnected or backend timed out while write was in flight; outcome cannot be assumed rolled back.
     UnknownInFlight { reason: String },
-    /// Backend failed cleanly before emitting any input.
+    /// Pre-execution parameter/precondition requirement not met (e.g. non-empty input needs explicit expect or set_value).
+    InvalidParams { reason: String },
+    /// Transient contention or brief human input yield before any write occurred; caller should re-observe.
+    Busy { reason: String },
+    Unsupported { reason: String },
+    /// Backend failed cleanly before emitting any input due to an internal/OS error.
     FailedNoEffect { reason: String },
 }
 
@@ -367,6 +374,10 @@ pub enum StepExecutionOutcome {
     /// - `None`: input was already in flight and outcome cannot be verified -> `Unknown / Unverified / OutcomeUnknown`.
     UserTakeover { verified_prefix_chars: Option<usize> },
     UnknownInFlight { reason: String },
+    /// Pre-execution parameter/precondition requirement not met (maps to InvalidParams / FixRequest).
+    InvalidParams { reason: String },
+    /// Transient contention or brief human input yield before any write occurred (maps to Busy / Reobserve).
+    Busy { reason: String },
     FailedNoEffect { reason: String },
     Unsupported { reason: String },
 }
@@ -417,6 +428,13 @@ impl StepExecutionOutcome {
             },
             TypeTextExecutionOutcome::UnknownInFlight { reason } => {
                 StepExecutionOutcome::UnknownInFlight { reason }
+            }
+            TypeTextExecutionOutcome::InvalidParams { reason } => {
+                StepExecutionOutcome::InvalidParams { reason }
+            }
+            TypeTextExecutionOutcome::Busy { reason } => StepExecutionOutcome::Busy { reason },
+            TypeTextExecutionOutcome::Unsupported { reason } => {
+                StepExecutionOutcome::Unsupported { reason }
             }
             TypeTextExecutionOutcome::FailedNoEffect { reason } => {
                 StepExecutionOutcome::FailedNoEffect { reason }

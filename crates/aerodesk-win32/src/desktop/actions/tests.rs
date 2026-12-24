@@ -11,8 +11,38 @@ fn inspection_timeout_before_dispatch_is_not_an_unknown_write() {
         ResultStep::HardForbidden { .. }
     ));
     assert!(matches!(
+        reject_inspection("busy:读取超时".into()),
+        ResultStep::Busy { .. }
+    ));
+    assert_eq!(inspection_error("busy:读取超时".into()), "busy:读取超时");
+    assert!(matches!(
         reject("unknown:写后断开".into()),
         ResultStep::UnknownInFlight { .. }
+    ));
+}
+
+#[test]
+fn opening_refusals_and_brief_yield_are_not_takeover() {
+    for reason in [
+        "user_declined:本人选择暂不开始",
+        "approval_unavailable:确认窗不可见",
+        "session_ended:会话已结束",
+        "接管监视不可用",
+    ] {
+        assert!(matches!(
+            reject_activation(reason.into()),
+            ResultStep::FailedNoEffect { reason: received } if received == reason
+        ));
+    }
+    assert!(matches!(
+        reject_activation("busy:已有操作".into()),
+        ResultStep::Busy { .. }
+    ));
+    assert!(matches!(
+        reject_activation("user_control:按下约定急停".into()),
+        ResultStep::UserTakeover {
+            verified_prefix_chars: Some(0)
+        }
     ));
 }
 
@@ -139,7 +169,12 @@ fn known_difference_is_not_a_disconnect_and_never_retries_a_write() {
         reader.calls,
         ["set_value", "readback_value", "readback_value", "readback_value", "readback_value"]
     );
-    for error in ["precondition_failed:状态已变", "unknown:读取失败"] {
+    for error in [
+        "precondition_failed:状态已变",
+        "unknown:读取失败",
+        "busy:只读查询超时",
+        "text_limit:目标内容已超出全文读取上限",
+    ] {
         let mut failed = pending_value();
         failed.readbacks.extend([Ok(value_difference()), Err(error.into())]);
         assert!(matches!(change_once(&mut failed, || true), ResultStep::UnknownInFlight { .. }));
@@ -208,6 +243,41 @@ fn an_unconfirmed_invocation_is_never_attempted_twice() {
         as_control(&control_click(2)),
         Err(ResultStep::Unsupported { .. })
     ));
+}
+
+#[test]
+fn control_rejections_preserve_the_prewrite_reason_and_do_not_resubmit() {
+    for (reason, expected) in [
+        (
+            "busy:尚未取得写入许可",
+            ResultStep::Busy {
+                reason: "busy:尚未取得写入许可".into(),
+            },
+        ),
+        (
+            "invalid_params:控件写值与核对条件冲突",
+            ResultStep::InvalidParams {
+                reason: "invalid_params:控件写值与核对条件冲突".into(),
+            },
+        ),
+        (
+            "text_limit:控件全文超过读取上限",
+            ResultStep::Unsupported {
+                reason: "text_limit:控件全文超过读取上限".into(),
+            },
+        ),
+        (
+            "unknown:焦点可能已改变，未发出执行许可",
+            ResultStep::UnknownInFlight {
+                reason: "unknown:焦点可能已改变，未发出执行许可".into(),
+            },
+        ),
+    ] {
+        let mut reader = pending_value();
+        reader.reply = Err(reason.into());
+        assert_eq!(change_once(&mut reader, || true), expected);
+        assert_eq!(reader.calls, ["set_value"]);
+    }
 }
 
 #[test]

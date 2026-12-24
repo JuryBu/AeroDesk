@@ -44,23 +44,13 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
         };
         let (cancel, handoff) = match self.activate(epoch) {
             Ok(signals) => signals,
-            Err(reason) if reason.starts_with("user_control:") => {
-                return fail(ErrorCode::UserControl, reason)
-            }
-            Err(reason) if reason.starts_with("busy:") => return fail(ErrorCode::Busy, reason),
-            Err(reason) => return fail(ErrorCode::InternalError, reason),
+            Err(reason) => return fail(activation_code(&reason), reason),
         };
         let allowed = || self.current(epoch) && !cancel.load(Ordering::Acquire);
         let result = target::list_windows(request, epoch, allowed);
-        if let Some(reason) = handoff.diagnostic("查询窗口") {
-            let code = if handoff.detected() {
-                ErrorCode::UserControl
-            } else {
-                ErrorCode::InternalError
-            };
+        if !allowed() || handoff.detected() || handoff.failed() {
+            let (code, reason) = stopped_read(&handoff, "查询窗口");
             fail(code, reason)
-        } else if !allowed() {
-            fail(ErrorCode::StaleRef, "查询期间控制已改变".into())
         } else {
             result
         }
@@ -122,12 +112,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
             if let Err(reason) =
                 self.copy_snapshot(epoch, &request.snapshot_id, Some(request.region), active)
             {
-                let code = if reason.starts_with("stale_ref:") {
-                    ErrorCode::StaleRef
-                } else {
-                    ErrorCode::InternalError
-                };
-                return fail(code, &reason);
+                return fail(clipboard_code(&reason), &reason);
             }
         }
         match result {
@@ -177,11 +162,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
         }
         let (cancel, handoff) = match self.activate(epoch) {
             Ok(signals) => signals,
-            Err(reason) if reason.starts_with("user_control:") => {
-                return failed(ErrorCode::UserControl, &reason)
-            }
-            Err(reason) if reason.starts_with("busy:") => return failed(ErrorCode::Busy, &reason),
-            Err(reason) => return failed(ErrorCode::InternalError, &reason),
+            Err(reason) => return failed(activation_code(&reason), &reason),
         };
         let Ok(mut work) = self.work.try_lock() else {
             return failed(ErrorCode::Busy, "另一项操作正在执行");
@@ -205,18 +186,23 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
             if submitted {
                 result.effect = ActionEffect::Unverified;
             }
-            if handoff.detected() {
-                result.code = Some(ErrorCode::UserControl);
-                result.next = Some(NextHint::ObserveAfterResume);
+            let (cause, reason) = stopped_read(&handoff, "启动应用");
+            let code = if submitted && cause != ErrorCode::UserControl {
+                ErrorCode::OutcomeUnknown
             } else {
-                result.code = Some(if submitted {
-                    ErrorCode::OutcomeUnknown
-                } else {
-                    ErrorCode::StaleRef
-                });
-                result.next = Some(NextHint::InspectTarget);
-            }
-            result.message = Some("已停止等待窗口，不重新启动或切换焦点".into());
+                cause
+            };
+            result.code = Some(code);
+            result.next = if code == ErrorCode::OutcomeUnknown {
+                Some(NextHint::CheckOperationDiff)
+            } else {
+                observation_next(code, &reason)
+            };
+            result.message = Some(if submitted {
+                format!("{reason}。已提交的动作结果待核，请查原操作号，不重复启动或切换焦点")
+            } else {
+                format!("{reason}。未启动或切换窗口")
+            });
         }
         result
     }

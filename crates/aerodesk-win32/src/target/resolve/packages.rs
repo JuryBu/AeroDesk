@@ -300,9 +300,9 @@ impl Budget<'_> {
     fn check(&self) -> Result<(), ResolveError> {
         if !(self.allowed)() {
             return Err(ResolveError {
-                code: ErrorCode::UserControl,
+                code: ErrorCode::StaleRef,
                 message: "已停止读取 Windows 应用目录".into(),
-                next: NextHint::ObserveAfterResume,
+                next: NextHint::Reobserve,
             });
         }
         if Instant::now() >= self.deadline {
@@ -624,7 +624,8 @@ mod tests {
     #[test]
     fn cancellation_precedes_com_and_timeout() {
         let error = installed(&|| false).err().unwrap();
-        assert_eq!(error.code, ErrorCode::UserControl);
+        assert_eq!(error.code, ErrorCode::StaleRef);
+        assert_eq!(error.next, NextHint::Reobserve);
         let budget = Budget {
             allowed: &|| true,
             deadline: Instant::now(),

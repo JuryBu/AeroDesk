@@ -124,6 +124,9 @@ pub struct PublicOwnerSummary {
     pub label: String,
     /// "idle" | "active" | "paused" | "user_takeover" | "stale_owner"
     pub state: String,
+    /// Structured reason when `state == "paused"` (e.g. `"unknown_in_flight"`, `"owner_pause"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
     pub control_epoch: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since_utc: Option<String>,

@@ -159,7 +159,7 @@ impl Monitor {
             return Err("本次桌面输入已停止".into());
         }
         if !self.yield_to_input() {
-            return Err("stale_ref:正在手动使用键鼠，先让出当前动作，请重新观察目标".into());
+            return Err("busy:正在手动使用键鼠，先让出当前动作，请重新观察目标".into());
         }
         Ok(())
     }
@@ -416,7 +416,16 @@ fn write_segments(
     {
         return Err("文本含控制字符或换行，未提交输入".into());
     }
-    for scalar in text.chars() {
+    let check = &mut |submitted: bool| {
+        check().map_err(|reason| {
+            if submitted && reason.starts_with("busy:") {
+                "unknown:已提交输入，随后有手动操作，请先核实原输入".to_owned()
+            } else {
+                reason
+            }
+        })
+    };
+    for (offset, scalar) in text.char_indices() {
         let mut events = [INPUT::default(); 4];
         let mut utf16 = [0u16; 2];
         let units = scalar.encode_utf16(&mut utf16);
@@ -425,9 +434,9 @@ fn write_segments(
             pair[1] = unicode_event(*unit, marker, true);
         }
         let batch = &events[..units.len() * 2];
-        check()?;
+        check(offset != 0)?;
         let current = still_current();
-        check()?;
+        check(offset != 0)?;
         if !current {
             return Err("控制代次、焦点或连接已失效，停止后续输入".into());
         }
@@ -447,7 +456,7 @@ fn write_segments(
             ));
         }
     }
-    check()
+    check(!text.is_empty())
 }
 
 fn unicode_event(unit: u16, marker: usize, release: bool) -> INPUT {
@@ -1350,6 +1359,33 @@ mod tests {
                 Some(unit) => assert_eq!(&batches[1..], &[vec![(unit, true, 7)]]),
                 None => assert_eq!(batches.len(), 1),
             }
+        }
+    }
+
+    #[test]
+    fn a_yield_after_an_accepted_character_is_not_a_no_effect_busy() {
+        for after in [false, true] {
+            let sent = Cell::new(false);
+            let result = write_segments(
+                "春",
+                7,
+                || {
+                    if sent.get() == after {
+                        Err("busy:手动输入".into())
+                    } else {
+                        Ok(())
+                    }
+                },
+                || true,
+                |batch| {
+                    sent.set(true);
+                    batch.len()
+                },
+            );
+            let reason = result.unwrap_err();
+            assert_eq!(sent.get(), after);
+            assert_eq!(reason.starts_with("unknown:"), after);
+            assert_eq!(reason.starts_with("busy:"), !after);
         }
     }
 

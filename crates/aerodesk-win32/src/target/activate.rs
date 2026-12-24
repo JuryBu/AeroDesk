@@ -15,10 +15,26 @@ pub(super) enum FocusError {
     Stale(String),
     Forbidden(String),
     None(&'static str),
+    ForegroundUnverified {
+        reason: &'static str,
+        progress: Progress,
+    },
     Unknown {
         reason: &'static str,
         restored: bool,
     },
+}
+
+impl FocusError {
+    pub(super) fn reason(&self) -> &str {
+        match self {
+            Self::Stopped => "切换前控制已中断",
+            Self::Stale(reason) | Self::Forbidden(reason) => reason,
+            Self::None(reason)
+            | Self::ForegroundUnverified { reason, .. }
+            | Self::Unknown { reason, .. } => reason,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -53,6 +69,13 @@ impl Progress {
             self.unknown(reason)
         } else {
             FocusError::None(reason)
+        }
+    }
+
+    fn foreground_unverified(self, reason: &'static str) -> FocusError {
+        FocusError::ForegroundUnverified {
+            reason,
+            progress: self,
         }
     }
 }
@@ -234,32 +257,44 @@ pub(super) fn activate_until(
         if state.foreground && !state.iconic && state.responsive {
             return Ok(progress);
         }
+        if state.iconic || !state.responsive {
+            return Err(progress.no_switch("窗口已最小化、无响应或被模态窗口占用，未核实前台"));
+        }
         if !progress.switch_accepted {
-            return Err(progress.no_switch(if progress.restored {
+            return Err(progress.foreground_unverified(if progress.restored {
                 "窗口已还原，但 Windows 未允许切到前台"
             } else {
                 "Windows 未允许切到前台"
             }));
         }
         if !pause_poll(deadline, allowed, progress)? {
-            return Err(progress.unknown("Windows 接受了切换请求，但没有核实到目标成为前台"));
+            return Err(
+                progress.foreground_unverified("Windows 接受了切换请求，但没有核实到目标成为前台")
+            );
         }
     }
 }
 
 fn step_error(error: FocusError) -> StepExecutionOutcome {
     match error {
-        FocusError::Stopped => StepExecutionOutcome::UserTakeover {
-            verified_prefix_chars: None,
+        FocusError::Stopped => StepExecutionOutcome::Busy {
+            reason: "切换窗口前控制已中断，未提交切换".into(),
         },
         FocusError::Stale(reason) => StepExecutionOutcome::StaleRef { reason },
         FocusError::Forbidden(reason) => StepExecutionOutcome::HardForbidden { reason },
-        FocusError::None(reason) => StepExecutionOutcome::FailedNoEffect {
+        FocusError::ForegroundUnverified { reason, progress } if !progress.submitted() => {
+            StepExecutionOutcome::Busy {
+                reason: reason.into(),
+            }
+        }
+        FocusError::None(reason) => StepExecutionOutcome::Busy {
             reason: reason.into(),
         },
-        FocusError::Unknown { reason, .. } => StepExecutionOutcome::UnknownInFlight {
-            reason: reason.into(),
-        },
+        FocusError::ForegroundUnverified { reason, .. } | FocusError::Unknown { reason, .. } => {
+            StepExecutionOutcome::UnknownInFlight {
+                reason: reason.into(),
+            }
+        }
     }
 }
 
@@ -282,7 +317,7 @@ pub(crate) fn focus(window_id: &str, allowed: impl Fn() -> bool) -> StepExecutio
         Err(reason) => return step_error(FocusError::Stale(reason)),
     };
     if target.is_non_activating_tool() {
-        return StepExecutionOutcome::FailedNoEffect {
+        return StepExecutionOutcome::InvalidParams {
             reason: "这是不抢焦的置顶悬浮工具窗，无需 focus；请直接调用 desktop_observe(window_id=..., view=\"image\") 后按 image_id 像素坐标点击。".into(),
         };
     }
@@ -346,5 +381,25 @@ mod tests {
             FocusError::None(_)
         ));
         assert!(matches!(Progress::default().stopped(), FocusError::Stopped));
+        assert!(matches!(
+            step_error(Progress::default().foreground_unverified("被拒绝")),
+            StepExecutionOutcome::Busy { .. }
+        ));
+        assert!(matches!(
+            step_error(FocusError::Stopped),
+            StepExecutionOutcome::Busy { .. }
+        ));
+    }
+
+    #[test]
+    fn unverified_focus_after_a_submission_remains_unknown_for_focus_steps() {
+        let progress = Progress {
+            switch_accepted: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            step_error(progress.foreground_unverified("切换尚未核实")),
+            StepExecutionOutcome::UnknownInFlight { .. }
+        ));
     }
 }

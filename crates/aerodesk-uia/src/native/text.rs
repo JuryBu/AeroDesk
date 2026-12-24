@@ -75,21 +75,41 @@ pub(super) fn full(element: &IUIAutomationElement) -> Result<String, String> {
         }
         let pattern = element
             .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
-            .map_err(|error| ui_error("控件不支持 TextPattern 全文读取", error))?;
+            .map_err(|error| text_pattern_error("获取 TextPattern", error))?;
         let range = pattern
             .DocumentRange()
-            .map_err(|error| ui_error("获取全文范围", error))?;
+            .map_err(|error| text_pattern_error("获取全文范围", error))?;
         let value = range
             .GetText(MAX_TEXT_UNITS as i32 + 1)
-            .map_err(|error| ui_error("读取 TextPattern 全文", error))?;
+            .map_err(|error| text_pattern_error("读取 TextPattern 全文", error))?;
         let text = decode_full_text(&value)?;
         Ok(logical_text(element, &range, text))
+    }
+}
+
+fn text_pattern_error(operation: &str, error: Error) -> String {
+    if missing_pattern(&error) {
+        "unsupported:控件不支持 TextPattern 全文读取".into()
+    } else {
+        ui_error(operation, error)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_pattern_absence_does_not_mask_permission_or_target_errors() {
+        for (code, prefix) in [
+            (E_NOINTERFACE, "unsupported:"),
+            (E_ACCESSDENIED, "hard_forbidden:"),
+            (HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32), "stale_ref:"),
+            (HRESULT(UIA_E_TIMEOUT as i32), "busy:"),
+        ] {
+            assert!(text_pattern_error("全文读取", Error::from_hresult(code)).starts_with(prefix));
+        }
+    }
 
     #[test]
     fn a_collapsed_range_must_reproduce_the_marker_exactly() {

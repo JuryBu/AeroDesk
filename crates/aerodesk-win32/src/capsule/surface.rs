@@ -233,7 +233,7 @@ impl Panel {
 
     fn accept_timeout(&mut self, visible: bool) -> Result<(), String> {
         if !visible || self.view.countdown.is_none() || self.view.phase != Phase::Request {
-            return Err("user_control:开始请求未能保持在最上层，未接管电脑".into());
+            return Err("approval_unavailable:开始请求未能保持在最上层，未接管电脑".into());
         }
         let stamp = self
             .view
@@ -252,15 +252,15 @@ impl Panel {
                     self.view.expanded = false;
                     self.deadline = None;
                 }
-                _ => return Err("user_control:未及时确认，这次不会使用电脑".into()),
+                _ => return Err("approval_unavailable:未及时确认，这次不会使用电脑".into()),
             }
         }
         if input.closed {
-            return Err("user_control:屏幕提示已关闭".into());
+            return Err("approval_unavailable:屏幕提示已关闭，本次未获确认".into());
         }
         if matches!(self.view.phase, Phase::Request | Phase::Settling) {
             if self.view.takeover.any_input && native::escape_down() {
-                return Err("user_control:已取消开跑请求".into());
+                return Err("approval_unavailable:开跑请求已取消，未开始操作".into());
             }
             if let Some(button) = input.button {
                 self.pressed(button)?;
@@ -333,7 +333,7 @@ fn run(receiver: mpsc::Receiver<Command>, wake: &OwnedHandle) {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let input = window.pump()?;
             if input.button == Some(Button::Start) && !window.confirm_request_visible() {
-                return Err("user_control:点击开始时请求已被遮挡，未接管电脑".into());
+                return Err("approval_unavailable:点击开始时请求已被遮挡，未接管电脑".into());
             }
             if !live.advance(Instant::now(), input)? {
                 return Ok(false);
@@ -430,15 +430,16 @@ mod tests {
             assert!(!panel.countdown_due(end, input));
         }
         let reason = panel.advance(end, decline).unwrap_err();
-        assert!(reason.starts_with("user_control:本人选择暂不开始"));
+        assert_eq!(reason, super::super::DECLINED);
         assert!(reason.contains("请继续不占用桌面的工作"));
         assert_eq!(panel.view.phase, Phase::Request);
-        assert!(panel.advance(end, close).is_err());
+        assert!(panel.advance(end, close).unwrap_err().starts_with("approval_unavailable:"));
         let mut recovery = Panel::finished(view(Phase::Request), now);
         recovery.view.countdown = None;
         recovery.after_paint(now).unwrap();
         assert!(!recovery.countdown_due(end, native::Interaction::default()));
-        assert!(recovery.accept_timeout(true).is_err());
+        assert!(recovery.accept_timeout(true).unwrap_err().starts_with("approval_unavailable:"));
+        assert!(panel.accept_timeout(false).unwrap_err().starts_with("approval_unavailable:"));
     }
 
     #[test]
@@ -465,7 +466,7 @@ mod tests {
         assert!(panel
             .pressed(Button::Decline)
             .unwrap_err()
-            .starts_with("user_control:"));
+            .starts_with("user_declined:"));
         panel.pressed(Button::Toggle).unwrap();
         assert!(!panel.view.expanded);
         panel.pressed(Button::Start).unwrap();

@@ -22,6 +22,33 @@ pub const YOGO_GLOW_CORE_HEX: &str = "#E598A0";
 /// Default static monochrome edge glow inner feather color before fading to transparent.
 pub const YOGO_GLOW_FEATHER_HEX: &str = "#F5BCC4";
 
+/// Single-source concise interaction guidance appended to takeover, remote-hold, and
+/// takeover-during-write messages so callers yield the screen without silently stalling forever.
+pub const INTERRUPT_INTERACTION_GUIDANCE: &str = concat!(
+    "先让出桌面，不要立即重试，继续能在后台做的工作。",
+    "若原因不明，在当前对话或猫猫连线问本人一次「刚才是你在用电脑吗？」",
+    "按约定安排主动回查（如 5～10 分钟），不要一直等回复。",
+    "本人明确叫停或远控仍占用时不要抢回。",
+    "确认是意外、桌面空闲且原授权仍有效时，查 desktop_status（有 operation_id 就带上），",
+    "按状态自行恢复或重新申请，先核对现场再继续，不重放原动作。"
+);
+
+/// Appends `INTERRUPT_INTERACTION_GUIDANCE` once while preserving the original reason verbatim.
+pub fn with_interrupt_guidance(reason: impl AsRef<str>) -> String {
+    let trimmed = reason.as_ref().trim();
+    if trimmed.is_empty() {
+        return INTERRUPT_INTERACTION_GUIDANCE.to_string();
+    }
+    if trimmed.contains(INTERRUPT_INTERACTION_GUIDANCE) {
+        return trimmed.to_string();
+    }
+    if trimmed.ends_with(['。', '！', '!', '.', '；', ';']) {
+        format!("{trimmed} {INTERRUPT_INTERACTION_GUIDANCE}")
+    } else {
+        format!("{trimmed}。{INTERRUPT_INTERACTION_GUIDANCE}")
+    }
+}
+
 /// Single source of truth for minimal hard-forbidden process names (lowercase basenames).
 /// Strictly limited to password managers, OS/antivirus security centers, UAC/destructive system tools,
 /// and `aerodesk.exe` itself. Deliberately excludes agent hosts (`antigravity.exe`, `codex.exe`, `claude.exe`)

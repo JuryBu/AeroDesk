@@ -1,7 +1,9 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use aerodesk_protocol::{CallerCard, ErrorCode, NextHint, PublicOwnerSummary, SessionMode};
+use aerodesk_protocol::{
+    with_interrupt_guidance, CallerCard, ErrorCode, NextHint, PublicOwnerSummary, SessionMode,
+};
 use chrono::Utc;
 
 /// Handle representing an acquired machine-wide active desktop control mutex (`Global\AeroDesk.ActiveControl.v1`).
@@ -449,12 +451,18 @@ impl SessionManager {
     /// Returns a privacy-safe public summary of the current owner (never includes titles or screenshots).
     pub fn public_owner_summary(&self) -> Option<PublicOwnerSummary> {
         let epoch = self.current_epoch();
-        self.ownership.as_ref().map(|o| PublicOwnerSummary {
-            host: o.caller.host.clone(),
-            label: o.caller.public_label(),
-            state: o.effective_state().as_str().into(),
-            control_epoch: epoch,
-            since_utc: Some(o.since_utc.clone()),
+        self.ownership.as_ref().map(|o| {
+            let eff = o.effective_state();
+            PublicOwnerSummary {
+                host: o.caller.host.clone(),
+                label: o.caller.public_label(),
+                state: eff.as_str().into(),
+                pause_reason: (eff == SessionState::Paused)
+                    .then(|| o.pause_reason.map(|r| r.as_str().to_string()))
+                    .flatten(),
+                control_epoch: epoch,
+                since_utc: Some(o.since_utc.clone()),
+            }
         })
     }
 
@@ -469,10 +477,11 @@ impl SessionManager {
             return Err(OwnershipError {
                 code: ErrorCode::UserControl,
                 next: NextHint::ObserveAfterResume,
-                message: self
-                    .remote_reason
-                    .clone()
-                    .unwrap_or_else(|| "远控会话正在接管桌面，AeroDesk 已让手".into()),
+                message: with_interrupt_guidance(
+                    self.remote_reason
+                        .as_deref()
+                        .unwrap_or("远控会话正在接管桌面，AeroDesk 已让手"),
+                ),
                 owner: None,
             });
         }
@@ -498,15 +507,48 @@ impl SessionManager {
                     return Err(OwnershipError {
                         code: ErrorCode::UserControl,
                         next: NextHint::ObserveAfterResume,
-                        message: "Control was handed back to the user; release this session or obtain user approval to continue, then re-observe.".into(),
+                        message: with_interrupt_guidance(
+                            "桌面控制已交还给真人（当前不可直接续跑）",
+                        ),
                         owner: self.public_owner_summary(),
                     });
                 }
                 SessionState::Paused => {
+                    let conn_mismatch = matches!(
+                        (current.active_connection_id, connection_id),
+                        (Some(act_cid), Some(req_cid)) if act_cid != req_cid
+                    );
+                    let pause_reason = current.pause_reason;
+                    if conn_mismatch {
+                        return Err(OwnershipError {
+                            code: ErrorCode::Busy,
+                            next: NextHint::WaitOwner,
+                            message: "Paused session belongs to another live connection of the same caller; original slot preserved.".into(),
+                            owner: self.public_owner_summary(),
+                        });
+                    }
+                    let can_resume_now = self.can_owner_resume(caller, connection_id) == Some(true);
+                    let (next, message) = if can_resume_now {
+                        match pause_reason {
+                            Some(PauseReason::UnknownInFlight) => (
+                                NextHint::ObserveAfterResume,
+                                "上一步操作结果待核，会话已自动进入保护性软暂停（非真人接管，无需打扰询问本人）；请先用 desktop_status 查账，确认需继续观察直接调 desktop_control(action=\"resume\") 恢复后再观察。".into(),
+                            ),
+                            _ => (
+                                NextHint::ObserveAfterResume,
+                                "当前会话已暂停（非真人接管，无需打扰询问本人）；请先调 desktop_control(action=\"resume\") 恢复后再重新观察。".into(),
+                            ),
+                        }
+                    } else {
+                        (
+                            NextHint::HandoffToUser,
+                            "当前暂停会话无法原位恢复（非当前运行中被真人直接接管）；请先调 desktop_control(action=\"release\") 结束旧会话，再重新开启确认。".into(),
+                        )
+                    };
                     return Err(OwnershipError {
-                        code: ErrorCode::UserControl,
-                        next: NextHint::ObserveAfterResume,
-                        message: "Session is paused; call desktop_control(resume) and re-observe before continuing.".into(),
+                        code: ErrorCode::SessionPaused,
+                        next,
+                        message,
                         owner: self.public_owner_summary(),
                     });
                 }
@@ -830,10 +872,11 @@ impl SessionManager {
             return Err(OwnershipError {
                 code: ErrorCode::UserControl,
                 next: NextHint::ObserveAfterResume,
-                message: self
-                    .remote_reason
-                    .clone()
-                    .unwrap_or_else(|| "远控会话正在接管桌面，无法恢复 AI 控制".into()),
+                message: with_interrupt_guidance(
+                    self.remote_reason
+                        .as_deref()
+                        .unwrap_or("远控会话正在接管桌面，无法恢复 AI 控制"),
+                ),
                 owner: None,
             });
         }
@@ -857,7 +900,9 @@ impl SessionManager {
             SessionState::UserTakeover => Err(OwnershipError {
                 code: ErrorCode::UserControl,
                 next: NextHint::ObserveAfterResume,
-                message: "Model cannot unilaterally clear human takeover; wait for explicit user approval or call release to end this session.".into(),
+                message: with_interrupt_guidance(
+                    "模型不能单方面解除真人接管（可先 release 结束当前占用）",
+                ),
                 owner: self.public_owner_summary(),
             }),
             SessionState::Active => {
@@ -874,9 +919,9 @@ impl SessionManager {
                 }
                 if disconnected {
                     return Err(OwnershipError {
-                        code: ErrorCode::UserControl,
-                        next: NextHint::ObserveAfterResume,
-                        message: "Owning connection is disconnected; reconnect or release this session first.".into(),
+                        code: ErrorCode::StaleRef,
+                        next: NextHint::Reobserve,
+                        message: "原业务连接已断开（非真人接管），请重新连接或先调 desktop_control(action=\"release\") 释放旧会话。".into(),
                         owner: self.public_owner_summary(),
                     });
                 }
@@ -904,9 +949,9 @@ impl SessionManager {
                     }
                     if disconnected || !self.can_rebind_on_resume(caller, connection_id) {
                         return Err(OwnershipError {
-                            code: ErrorCode::UserControl,
-                            next: NextHint::ObserveAfterResume,
-                            message: "Soft-paused session can only be resumed on its original live approved connection; release and request fresh confirmation if disconnected.".into(),
+                            code: ErrorCode::SessionPaused,
+                            next: NextHint::HandoffToUser,
+                            message: "保护性软暂停仅可在原获批活连接上原位恢复（非真人接管）；当前连接已断开或变更，请先调 desktop_control(action=\"release\") 释放后再重新确认开启。".into(),
                             owner: self.public_owner_summary(),
                         });
                     }
@@ -932,11 +977,19 @@ impl SessionManager {
                         owner: self.public_owner_summary(),
                     });
                 }
-                if disconnected || connection_stale || self.require_explicit_regrant {
+                if self.require_explicit_regrant {
                     return Err(OwnershipError {
-                        code: ErrorCode::UserControl,
-                        next: NextHint::ObserveAfterResume,
-                        message: "Session requires release and explicit human confirmation before resuming.".into(),
+                        code: ErrorCode::SessionPaused,
+                        next: NextHint::HandoffToUser,
+                        message: "原会话已失效且需重新确认（非本次刚触发的真人接管）；请先调 desktop_control(action=\"release\") 释放后再由本人确认开启。".into(),
+                        owner: self.public_owner_summary(),
+                    });
+                }
+                if disconnected || connection_stale {
+                    return Err(OwnershipError {
+                        code: ErrorCode::StaleRef,
+                        next: NextHint::Reobserve,
+                        message: "原业务连接已断开（非真人接管）；请先调 desktop_control(action=\"release\") 释放后再重新开启。".into(),
                         owner: self.public_owner_summary(),
                     });
                 }
@@ -968,10 +1021,9 @@ impl SessionManager {
             return Err(OwnershipError {
                 code: ErrorCode::UserControl,
                 next: NextHint::ObserveAfterResume,
-                message: self
-                    .remote_reason
-                    .clone()
-                    .unwrap_or_else(|| "远控会话正在接管桌面，无法恢复 AI 控制".into()),
+                message: with_interrupt_guidance(
+                    self.remote_reason.as_deref().unwrap_or("远控会话正在接管桌面，无法恢复 AI 控制"),
+                ),
                 owner: None,
             });
         }
@@ -1171,11 +1223,19 @@ mod tests {
         assert_eq!(sm.can_owner_resume(&caller, Some(10)), Some(true));
         assert_eq!(sm.can_owner_resume(&caller, Some(99)), Some(false));
 
+        // Same owning live connection calling ensure_active while soft-paused gets SessionPaused + pause_reason (NOT UserControl!)
+        let same_err = sm.ensure_active_for_caller(&caller, Some(10)).unwrap_err();
+        assert_eq!(same_err.code, ErrorCode::SessionPaused);
+        assert_eq!(
+            same_err.owner.as_ref().and_then(|o| o.pause_reason.as_deref()),
+            Some("unknown_in_flight")
+        );
+
         // Second bridge with same caller identity trying ensure_active or resume while soft-paused
-        // must be rejected WITHOUT wiping the original connection slot!
+        // must be rejected as Busy WITHOUT wiping the original connection slot!
         assert_eq!(
             sm.ensure_active_for_caller(&caller, Some(99)).unwrap_err().code,
-            ErrorCode::UserControl
+            ErrorCode::Busy
         );
         assert_eq!(
             sm.resume_paused(&caller, Some(99), false).unwrap_err().code,

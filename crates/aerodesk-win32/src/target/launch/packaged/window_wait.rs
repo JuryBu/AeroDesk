@@ -1,3 +1,4 @@
+use super::super::{activate_until, submitted_window, verified_background_window, FocusError};
 use super::{
     catalog, matches_app, matches_window, sleep, success, unknown, ActionEffect, Duration, Instant,
     LaunchAppResult, PackagedApp, Process, Target, POLL_INTERVAL,
@@ -79,11 +80,12 @@ pub(super) fn confirm(
 ) -> LaunchAppResult {
     let start = Instant::now();
     let deadline = start + timeout;
+    let within_budget = || allowed() && Instant::now() < deadline && instance.alive();
     let mut next_scan = start + Duration::from_millis(150);
     let mut evidence = Evidence::default();
     let mut foreground_id = None;
     let mut background_id = None;
-    while allowed() && Instant::now() < deadline && instance.alive() {
+    while within_budget() {
         if !evidence.identity {
             evidence.identity =
                 matches_app(app, &instance.app, instance.application_id().as_deref());
@@ -113,7 +115,7 @@ pub(super) fn confirm(
             if Instant::now() >= next_scan && !evidence.switch_requested {
                 next_scan = Instant::now() + Duration::from_millis(200);
                 let mut candidates = Vec::new();
-                if let Ok(windows) = catalog::scan_launchable(allowed) {
+                if let Ok(windows) = catalog::scan_launchable(&within_budget) {
                     for window in windows {
                         if !allowed() || Instant::now() >= deadline {
                             break;
@@ -138,9 +140,32 @@ pub(super) fn confirm(
                         && Instant::now() < deadline
                     {
                         evidence.switch_requested = true;
-                        let _ = super::super::activate(window, &|| {
-                            allowed() && Instant::now() < deadline
-                        });
+                        if let Err(error) = activate_until(window, &within_budget, Some(deadline)) {
+                            if let FocusError::ForegroundUnverified { reason, .. } = &error {
+                                if origin.unchanged() {
+                                    if let Some(fresh) = verified_background_window(
+                                        window,
+                                        &within_budget,
+                                        |fresh| matches_window(fresh, app, None),
+                                    ) {
+                                        if within_budget() && origin.unchanged() {
+                                            let reused = existing
+                                                .iter()
+                                                .any(|old| old.window.window_id == fresh.window_id);
+                                            return submitted_window(epoch, fresh, reused, reason);
+                                        }
+                                    }
+                                }
+                            }
+                            return unknown(
+                                epoch,
+                                ActionEffect::Unverified,
+                                format!(
+                                    "商店激活已提交，{}；未能复核唯一可用窗口，请查原操作，勿重复启动",
+                                    error.reason()
+                                ),
+                            );
+                        }
                     }
                     background_id = Some(window.window.window_id.clone());
                 } else {

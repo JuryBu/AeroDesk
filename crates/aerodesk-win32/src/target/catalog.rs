@@ -297,8 +297,9 @@ pub(crate) fn list_windows(
                     }
                     Err(ScanError::Stopped) => {
                         result.windows.clear();
-                        result.code = Some(ErrorCode::UserControl);
-                        result.next = Some(NextHint::ObserveAfterResume);
+                        result.code = Some(ErrorCode::StaleRef);
+                        result.next = Some(NextHint::Reobserve);
+                        result.message = Some("列举托盘期间控制已改变".into());
                         return result;
                     }
                     Err(ScanError::Windows(_)) => {}
@@ -312,8 +313,9 @@ pub(crate) fn list_windows(
             result.next = Some(NextHint::Reobserve);
         }
         Err(ScanError::Stopped) => {
-            result.code = Some(ErrorCode::UserControl);
-            result.next = Some(NextHint::ObserveAfterResume);
+            result.code = Some(ErrorCode::StaleRef);
+            result.next = Some(NextHint::Reobserve);
+            result.message = Some("列举窗口期间控制已改变".into());
         }
     }
     result

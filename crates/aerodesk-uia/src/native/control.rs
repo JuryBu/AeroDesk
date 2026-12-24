@@ -40,7 +40,7 @@ impl<'a> Action<'a> {
             {
                 Ok(Self::SetValue(value))
             }
-            ("set_value", _) => Err(unsupported("set_value 缺少值或值超过可核对长度")),
+            ("set_value", _) => Err(invalid("set_value 缺少值、含空字符或超过可核对长度")),
             _ => Err(unsupported("控件动作或参数不受支持")),
         }
     }
@@ -201,7 +201,7 @@ fn permitted_write<T, R>(
     let deadline = permit()?;
     let verified = verify()?;
     if Instant::now() >= deadline {
-        return Err(unknown("控件写入许可已超时"));
+        return Err("busy:控件写入许可已超时".into());
     }
     write(verified)
 }
@@ -328,56 +328,64 @@ impl NativeUia {
         }
         match action {
             Action::Select if expected.selected == Some(false) => {
-                return Err(unsupported("select 的预期不能要求控件未选中"));
+                return Err(invalid("select 的预期不能要求控件未选中"));
             }
             Action::Select => expected.selected = Some(true),
             Action::SetValue(value) => {
                 if expected.equals.is_some_and(|target| target != value)
                     || expected.contains.is_some_and(|part| !value.contains(part))
                 {
-                    return Err(unsupported("要写入的值和核对条件不一致"));
+                    return Err(invalid("要写入的值和核对条件不一致"));
                 }
                 expected.equals = Some(value);
             }
             _ => {}
         }
         let write = Prepared::new(&current, action)?;
-        if address_write {
-            if !property_flag(&current, UIA_HasKeyboardFocusPropertyId) {
-                permitted_write(
-                    || allow_write(WriteStage::Focus),
-                    || self.verify_address_target(snapshot, entry, false, false),
-                    |field| {
-                        unsafe { field.SetFocus() }
-                            .map_err(|error| ui_error("聚焦浏览器地址栏（尚未写入）", error))
-                    },
-                )?;
-            }
-            let focused = self.verify_address_target(snapshot, entry, true, false)?;
-            if needs_value || needs_selection {
-                let observed = Observed::read(&focused, needs_value, needs_selection, true)?;
-                if let Some(reason) = before.mismatch(&observed) {
-                    return Err(precondition_failed(reason));
+        let mut entered = None;
+        let execution = (|| {
+            if address_write {
+                if !property_flag(&current, UIA_HasKeyboardFocusPropertyId) {
+                    permitted_write(
+                        || allow_write(WriteStage::Focus),
+                        || self.verify_address_target(snapshot, entry, false, false),
+                        |field| {
+                            entered = Some(WriteStage::Focus);
+                            unsafe { field.SetFocus() }
+                                .map_err(|error| ui_error("聚焦浏览器地址栏", error))
+                        },
+                    )?;
                 }
-            }
-        } else {
-            self.verify_target(snapshot, entry, false, true)?;
-        }
-        let check = permitted_write(
-            || allow_write(WriteStage::Execute),
-            || {
-                if address_write {
-                    self.verify_address_target(snapshot, entry, true, false)?;
-                } else {
-                    if !self.matches_saved(&current, &entry.runtime)? {
-                        return Err(stale("原控件已改变"));
+                let focused = self.verify_address_target(snapshot, entry, true, false)?;
+                if needs_value || needs_selection {
+                    let observed = Observed::read(&focused, needs_value, needs_selection, true)?;
+                    if let Some(reason) = before.mismatch(&observed) {
+                        return Err(precondition_failed(reason));
                     }
-                    snapshot.window.verify()?;
                 }
-                Ok(())
-            },
-            |()| write.execute(),
-        )?;
+            } else {
+                self.verify_target(snapshot, entry, false, true)?;
+            }
+            permitted_write(
+                || allow_write(WriteStage::Execute),
+                || {
+                    if address_write {
+                        self.verify_address_target(snapshot, entry, true, false)?;
+                    } else {
+                        if !self.matches_saved(&current, &entry.runtime)? {
+                            return Err(stale("原控件已改变"));
+                        }
+                        snapshot.window.verify()?;
+                    }
+                    Ok(())
+                },
+                |()| {
+                    entered = Some(WriteStage::Execute);
+                    write.execute()
+                },
+            )
+        })();
+        let check = execution.map_err(|reason| mutation_rejection(entered, reason))?;
         if invocation && !expected.needs_value() && expected.selected.is_none() {
             return Ok(Evidence {
                 check: Some("uia_invoke_submitted".into()),
@@ -488,8 +496,22 @@ fn unsupported(reason: &str) -> String {
     format!("unsupported:{reason}")
 }
 
+fn invalid(reason: &str) -> String {
+    format!("invalid_params:{reason}")
+}
+
 fn precondition_failed(reason: &str) -> String {
     format!("precondition_failed:{reason}")
+}
+
+fn mutation_rejection(entered: Option<WriteStage>, reason: String) -> String {
+    if entered == Some(WriteStage::Focus) {
+        unknown(format!(
+            "已调用地址栏聚焦，焦点可能已改变；未执行本次写值。{reason}"
+        ))
+    } else {
+        reason
+    }
 }
 
 fn after_write(reason: impl AsRef<str>) -> String {
@@ -535,11 +557,11 @@ mod tests {
     fn denied_expired_or_stale_permit_does_not_enter_the_mutation() {
         let live = Instant::now() + std::time::Duration::from_secs(5);
         let denied = permitted_write(
-            || Err(unknown("未获许可")),
+            || Err("busy:未获许可".into()),
             || -> Result<(), String> { panic!("没有许可不复核目标") },
             |()| -> Result<(), String> { panic!("没有许可不聚焦或写值") },
         );
-        assert!(denied.unwrap_err().starts_with("unknown:"));
+        assert!(denied.unwrap_err().starts_with("busy:"));
         let unfocused = permitted_write(
             || Ok(live),
             || Err(stale("原控件不再聚焦")),
@@ -551,7 +573,21 @@ mod tests {
             || Ok(()),
             |()| -> Result<(), String> { panic!("超时不聚焦或写值") },
         );
-        assert!(expired.unwrap_err().starts_with("unknown:"));
+        assert!(expired.unwrap_err().starts_with("busy:"));
+    }
+
+    #[test]
+    fn only_actual_focus_attempt_changes_a_prewrite_rejection_into_uncertainty() {
+        let stale_target = stale("原控件已改变");
+        assert_eq!(mutation_rejection(None, stale_target.clone()), stale_target);
+        let after_focus = mutation_rejection(Some(WriteStage::Focus), stale_target);
+        assert!(after_focus.starts_with("unknown:"));
+        assert!(after_focus.contains("未执行本次写值"));
+
+        let unavailable = "busy:核对控件值超时";
+        let after_execute = mutation_rejection(Some(WriteStage::Execute), after_write(unavailable));
+        assert!(after_execute.starts_with("unknown:"));
+        assert!(!after_execute.contains("未执行本次写值"));
     }
 
     #[test]

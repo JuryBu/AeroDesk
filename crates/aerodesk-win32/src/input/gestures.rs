@@ -267,8 +267,19 @@ impl<'run> Sequence<'run> {
         });
         result.map_err(|reason| {
             let release_failed = !self.release_held();
-            let stale_before_action = !self.sent_action && reason.starts_with("stale_ref:");
-            let prefix = if self.sent && !stale_before_action {
+            let blocked_before_action = !self.sent_action
+                && [
+                    "stale_ref:",
+                    "busy:",
+                    "unsupported:",
+                    "text_limit:",
+                    "hard_forbidden:",
+                    "invalid_params:",
+                    "precondition_failed:",
+                ]
+                .iter()
+                .any(|prefix| reason.starts_with(prefix));
+            let prefix = if self.sent && !blocked_before_action {
                 "unknown: "
             } else {
                 ""

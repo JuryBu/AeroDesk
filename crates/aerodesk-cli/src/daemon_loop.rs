@@ -11,7 +11,7 @@ use aerodesk_protocol::{
     IpcRequest, IpcResponse, PipeClientFactory, PipeConnection, PipeError,
 };
 use aerodesk_state::DaemonDispatcher;
-use serde_json::json;
+use serde_json::{json, Value};
 
 static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 const BUSINESS_LIMIT: usize = 32;
@@ -119,6 +119,7 @@ pub(crate) fn serve_connection_with_slot(
 ) {
     let conn_id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::SeqCst);
     let mut negotiated = false;
+    let mut extended_errors = false;
     let disconnect = conn.disconnect_signal();
     let mut bound_business_caller: Option<CallerCard> = None;
 
@@ -137,6 +138,7 @@ pub(crate) fn serve_connection_with_slot(
             Err(PipeError::Timeout(_)) => continue,
             Err(PipeError::Disconnected(_))
             | Err(PipeError::Offline(_))
+            | Err(PipeError::DaemonError { .. })
             | Err(PipeError::Io(_)) => {
                 disconnect.trigger();
                 break;
@@ -182,8 +184,11 @@ pub(crate) fn serve_connection_with_slot(
         if stopping {
             break;
         }
-        let resp = if admitted {
+        let mut resp = if admitted {
             let caller = req.caller.clone();
+            if hello {
+                extended_errors = req.params.get("extended_error_codes") == Some(&Value::Bool(true));
+            }
             let response = dispatcher.handle_request_on_connection(req, Some(conn_id), &disconnect);
             if !control && response.error.is_none() {
                 negotiated = true;
@@ -201,6 +206,14 @@ pub(crate) fn serve_connection_with_slot(
                 "请先协商版本，同一连接不能切换调用者或用途",
             )
         };
+        if !extended_errors {
+            if let Some(result) = resp.result.as_mut() {
+                legacy_error_hint(result);
+                if let Some(operation) = result.get_mut("operation") {
+                    legacy_error_hint(operation);
+                }
+            }
+        }
         let encoded = match encode_jsonl_line(&resp) {
             Ok(encoded) => encoded,
             Err(error) => {
@@ -325,6 +338,25 @@ fn wait_until_daemon_stops(
     }
 }
 
+fn legacy_error_hint(result: &mut Value) {
+    let Some(fields) = result.as_object_mut() else {
+        return;
+    };
+    let Some(code @ ("session_paused" | "user_declined" | "approval_unavailable")) =
+        fields.get("code").and_then(Value::as_str)
+    else {
+        return;
+    };
+    let message = fields.get("message").and_then(Value::as_str).unwrap_or("");
+    let hint = if message.starts_with(code) {
+        message.to_owned()
+    } else {
+        format!("{code}: {message}")
+    };
+    fields.remove("code");
+    fields.insert("message".into(), Value::String(hint));
+}
+
 fn write_stopped_marker(data_paths: &DataPaths) -> Result<(), String> {
     if let Some(parent) = data_paths.stopped_marker_file.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
@@ -342,6 +374,28 @@ mod tests {
     use std::sync::Mutex;
 
     struct TestPaths(DataPaths);
+
+    #[test]
+    fn old_bridges_get_the_exact_reason_without_an_unknown_enum_or_fake_takeover() {
+        for code in ["user_declined", "approval_unavailable", "session_paused"] {
+            let mut value = json!({
+                "ok":false, "code":code, "message":"本步未执行", "next":"reobserve",
+                "operation_id":"existing", "phase":"failed", "effect":"none"
+            });
+            legacy_error_hint(&mut value);
+            assert!(value.get("code").is_none());
+            assert_eq!(value["message"], format!("{code}: 本步未执行"));
+            assert_eq!(value["next"], "reobserve");
+            assert_eq!(value["operation_id"], "existing");
+            assert_eq!(value["effect"], "none");
+        }
+        for code in ["user_control", "outcome_unknown", "busy", "stale_ref"] {
+            let original = json!({"ok":false, "code":code,"message":"原有结果"});
+            let mut value = original.clone();
+            legacy_error_hint(&mut value);
+            assert_eq!(value, original);
+        }
+    }
 
     impl TestPaths {
         fn new() -> Self {

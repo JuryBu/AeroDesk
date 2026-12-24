@@ -1220,6 +1220,16 @@ fn copy_to_clipboard_enforces_scope_and_image_mode_and_unknown_in_flight_pauses_
     )
     .unwrap();
     assert_eq!(unk.phase, ActionPhase::Unknown);
+    assert_eq!(
+        unk.owner.as_ref().and_then(|o| o.pause_reason.as_deref()),
+        Some("unknown_in_flight")
+    );
+    assert!(
+        unk.message.as_deref().unwrap_or("").contains("can_resume=true")
+            && unk.message.as_deref().unwrap_or("").contains("严禁重复执行"),
+        "unknown pause message must guide conditional status/resume check: {:?}",
+        unk.message
+    );
     assert_eq!(backend.glow_history.lock().unwrap().last().copied(), Some(GlowVisualState::Hidden));
     let glows_before = backend.glow_history.lock().unwrap().len();
 
@@ -1231,7 +1241,11 @@ fn copy_to_clipboard_enforces_scope_and_image_mode_and_unknown_in_flight_pauses_
     )
     .unwrap();
     assert!(!next_win.ok);
-    assert_eq!(next_win.code, Some(ErrorCode::UserControl));
+    assert_eq!(next_win.code, Some(ErrorCode::SessionPaused));
+    assert_eq!(
+        next_win.owner.as_ref().and_then(|o| o.pause_reason.as_deref()),
+        Some("unknown_in_flight")
+    );
     assert_eq!(
         backend.glow_history.lock().unwrap().len(),
         glows_before,
@@ -4468,6 +4482,26 @@ fn unknown_in_flight_rebind_requires_same_live_connection_and_fails_closed_on_re
     .unwrap();
     assert_eq!(st_other.can_resume, Some(false));
 
+    // Owning live connection (conn_id=42) observing while soft-paused gets SessionPaused + pause_reason (NOT UserControl!)
+    let obs_same: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(31, "desktop_observe", json!({"view": "tree"}), Some(caller.clone())),
+                Some(42),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!obs_same.ok);
+    assert_eq!(obs_same.code, Some(ErrorCode::SessionPaused));
+    assert_eq!(
+        obs_same.owner.as_ref().and_then(|o| o.pause_reason.as_deref()),
+        Some("unknown_in_flight")
+    );
+
+    // Different live connection (conn_id=99) of same caller gets Busy without touching original slot
     let obs_other: ObserveResult = serde_json::from_value(
         dispatcher
             .handle_request_on_connection(
@@ -4480,7 +4514,7 @@ fn unknown_in_flight_rebind_requires_same_live_connection_and_fails_closed_on_re
     )
     .unwrap();
     assert!(!obs_other.ok);
-    assert_eq!(obs_other.code, Some(ErrorCode::UserControl));
+    assert_eq!(obs_other.code, Some(ErrorCode::Busy));
 
     let resume_other: ControlResult = serde_json::from_value(
         dispatcher
@@ -4607,7 +4641,12 @@ fn unknown_in_flight_rebind_requires_same_live_connection_and_fails_closed_on_re
     )
     .unwrap();
     assert!(!res_fail.ok, "failed backend rebind must NOT auto-resume");
-    assert_eq!(res_fail.code, Some(ErrorCode::UserControl));
+    assert_eq!(res_fail.code, Some(ErrorCode::InternalError));
+    assert!(
+        res_fail.message.as_deref().unwrap_or("").contains("非真人接管"),
+        "failed rebind must clarify monitor/visual fault instead of human takeover: {:?}",
+        res_fail.message
+    );
     assert_eq!(
         backend2.emergency_stops.lock().unwrap().last().copied(),
         Some(res_fail.control_epoch)
@@ -6432,4 +6471,911 @@ fn act_batch_prevalidates_window_focused_before_execution_to_avoid_outcome_unkno
     assert_eq!(backend.exec_calls.load(Ordering::SeqCst), exec_before + 1);
 
     let _ = std::fs::remove_file(&ledger_path);
+}
+
+#[test]
+fn launch_app_submitted_unverified_keeps_session_active_checks_scope_and_never_replays_old_window() {
+    struct UnfocusedLaunchBackend {
+        launch_calls: AtomicU64,
+        observe_calls: AtomicU64,
+        win_app: Mutex<String>,
+    }
+    impl UnfocusedLaunchBackend {
+        fn new(app: &str) -> Self {
+            Self {
+                launch_calls: AtomicU64::new(0),
+                observe_calls: AtomicU64::new(0),
+                win_app: Mutex::new(app.to_string()),
+            }
+        }
+    }
+    impl DesktopBackend for UnfocusedLaunchBackend {
+        fn ocr_available(&self) -> bool {
+            false
+        }
+        fn capabilities(&self) -> Vec<String> {
+            aerodesk_protocol::PHASE1B_FULL_CAPABILITIES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        }
+        fn observe(&self, _req: &ObserveRequest, control_epoch: u64) -> ObserveResult {
+            self.observe_calls.fetch_add(1, Ordering::SeqCst);
+            ObserveResult {
+                ok: true,
+                snapshot_id: Some("s_old".into()),
+                control_epoch: Some(control_epoch),
+                window: Some(WindowSummary {
+                    window_id: "w11-22-33-44-55".into(),
+                    hwnd: 0x22,
+                    pid: 0x11,
+                    app: "notepad.exe".into(),
+                    title: "Old".into(),
+                    focused: true,
+                    non_activating: false,
+                    bounds: [0, 0, 800, 600],
+                }),
+                page_url: None,
+                elements: Vec::new(),
+                image: Some(aerodesk_protocol::ImagePayload {
+                    image_id: "img_old".into(),
+                    mime_type: "image/png".into(),
+                    width: 800,
+                    height: 600,
+                    virtual_origin: [0, 0],
+                    scale: [1.0, 1.0],
+                    data_base64: String::new(),
+                }),
+                copied_to_clipboard: false,
+                skill_hints: Vec::new(),
+                truncated: false,
+                code: None,
+                message: None,
+                next: None,
+                owner: None,
+            }
+        }
+        fn launch_app(
+            &self,
+            _req: &LaunchAppRequest,
+            control_epoch: u64,
+            _disconnect: &DisconnectSignal,
+        ) -> LaunchAppResult {
+            self.launch_calls.fetch_add(1, Ordering::SeqCst);
+            let app = self.win_app.lock().unwrap().clone();
+            LaunchAppResult {
+                ok: false,
+                phase: ActionPhase::Submitted,
+                effect: ActionEffect::Unverified,
+                window: Some(WindowSummary {
+                    window_id: "w66-77-88-99-aa".into(),
+                    hwnd: 0x77,
+                    pid: 0x66,
+                    app,
+                    title: "Chrome".into(),
+                    focused: false,
+                    non_activating: false,
+                    bounds: [0, 0, 1280, 720],
+                }),
+                reused: false,
+                skill_hints: Vec::new(),
+                control_epoch: Some(control_epoch),
+                code: None,
+                message: Some("窗口已核实出现，但未能验证其切到前台（不重复启动）".into()),
+                next: Some(NextHint::InspectTarget),
+                owner: None,
+                post_observe: None,
+            }
+        }
+        fn execute_type_text(
+            &self,
+            _: &ElementRef,
+            _: &str,
+            _: Option<&BeforeCondition>,
+            _: Option<&ExpectCondition>,
+            _: u64,
+            _: &DisconnectSignal,
+        ) -> TypeTextExecutionOutcome {
+            panic!("unused")
+        }
+        fn execute_step(
+            &self,
+            _step: &ResolvedActStep,
+            _control_epoch: u64,
+            _disconnect: &DisconnectSignal,
+        ) -> StepExecutionOutcome {
+            StepExecutionOutcome::Confirmed {
+                evidence: Evidence {
+                    check: Some("focused".into()),
+                    matched: Some(true),
+                    verified_prefix_chars: None,
+                    note: None,
+                },
+            }
+        }
+        fn check_hard_forbidden(&self, _target: &OperationTarget) -> Option<String> {
+            None
+        }
+        fn emergency_stop_and_release_keys(&self, _: u64) {}
+        fn set_glow_state(&self, _: GlowVisualState) {}
+    }
+
+    let backend = Arc::new(UnfocusedLaunchBackend::new("chrome.exe"));
+    let ledger_path = test_ledger("launch_submitted_unfocused");
+    let dispatcher = DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        Arc::new(LocalTestMutexProvider::new()),
+        OperationLedger::load_or_new(&ledger_path),
+        backend.clone(),
+    );
+    let caller = CallerCard::new("antigravity", "conv-lu", Some("AGY".into()), true);
+    let disc = DisconnectSignal::new();
+
+    // Prime an old snapshot + image so we can prove unfocused launch invalidates prior image cache
+    let _ = dispatcher.handle_request_on_connection(
+        make_req(1, "desktop_observe", json!({"view": "image"}), Some(caller.clone())),
+        Some(10),
+        &disc,
+    );
+    assert_eq!(backend.observe_calls.load(Ordering::SeqCst), 1);
+
+    // Launch returns Submitted/Unverified (window appeared, focus unverified) even when post_observe=both was asked
+    let launch_res: LaunchAppResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(
+                    2,
+                    "desktop_launch_app",
+                    json!({"operation_id": "op-chrome-unfocused", "app": "chrome.exe", "post_observe": "both"}),
+                    Some(caller.clone()),
+                ),
+                Some(10),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!launch_res.ok);
+    assert_eq!(launch_res.phase, ActionPhase::Submitted);
+    assert_eq!(launch_res.effect, ActionEffect::Unverified);
+    assert_eq!(launch_res.code, None);
+    assert_eq!(
+        launch_res.window.as_ref().map(|w| w.window_id.as_str()),
+        Some("w66-77-88-99-aa")
+    );
+    assert!(launch_res.post_observe.is_none(), "must NEVER post_observe an unfocused window");
+    assert_eq!(backend.observe_calls.load(Ordering::SeqCst), 1);
+
+    // Ledger must record window_visible_unfocused / matched=false (NOT window_ready/true) and session stays active!
+    let st: StatusResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(
+                    3,
+                    "desktop_status",
+                    json!({"operation_id": "op-chrome-unfocused"}),
+                    Some(caller.clone()),
+                ),
+                Some(10),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(st.owner.as_ref().map(|o| o.state.as_str()), Some("active"));
+    let op = st.operation.unwrap();
+    assert_eq!(op.phase, ActionPhase::Submitted);
+    assert_eq!(op.effect, ActionEffect::Unverified);
+    assert_eq!(
+        op.evidence.as_ref().and_then(|e| e.check.as_deref()),
+        Some("window_visible_unfocused")
+    );
+    assert_eq!(op.evidence.as_ref().and_then(|e| e.matched), Some(false));
+
+    // Old image from before launch must be evicted, while newly registered window_id can be focused immediately!
+    let stale_click: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(
+                    4,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-stale-img",
+                        "steps": [{"action": "click", "target": {"image_id": "img_old", "x": 10, "y": 10}}]
+                    }),
+                    Some(caller.clone()),
+                ),
+                Some(10),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stale_click.code, Some(ErrorCode::StaleRef));
+
+    let focus_ok: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(
+                    5,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-focus-new",
+                        "steps": [{"action": "focus", "window_id": "w66-77-88-99-aa"}]
+                    }),
+                    Some(caller.clone()),
+                ),
+                Some(10),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(focus_ok.ok, "registered unfocused window_id must be focusable without soft-pause");
+
+    // Replaying the same launch operation_id must NEVER relaunch and must NEVER resurrect old window handle!
+    let replay: LaunchAppResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(
+                    6,
+                    "desktop_launch_app",
+                    json!({"operation_id": "op-chrome-unfocused", "app": "chrome.exe", "post_observe": "both"}),
+                    Some(caller.clone()),
+                ),
+                Some(10),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(backend.launch_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(replay.phase, ActionPhase::Submitted);
+    assert!(replay.window.is_none(), "ledger replay must NEVER resurrect old window handles");
+
+    // Out-of-scope window returned on Submitted/Unverified must be stripped and NOT registered!
+    *backend.win_app.lock().unwrap() = "other.exe".into();
+    let scoped_launch: LaunchAppResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(
+                    7,
+                    "desktop_launch_app",
+                    json!({
+                        "operation_id": "op-chrome-scoped",
+                        "app": "chrome.exe",
+                        "scope": {"mode": "restricted", "allow_write": true, "allowed_apps": ["chrome.exe"]}
+                    }),
+                    Some(caller),
+                ),
+                Some(10),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(scoped_launch.window.is_none(), "out-of-scope window must be stripped");
+    assert_eq!(scoped_launch.code, Some(ErrorCode::ScopeDenied));
+    assert_eq!(scoped_launch.next, Some(NextHint::FixRequest));
+    assert!(
+        !scoped_launch.message.as_deref().unwrap_or("").contains("focus"),
+        "scope-stripped launch must not tell caller to focus: {:?}",
+        scoped_launch.message
+    );
+
+    let _ = std::fs::remove_file(&ledger_path);
+}
+
+#[test]
+fn launch_app_true_unknown_soft_pauses_with_explicit_owner_and_non_takeover_guidance() {
+    struct UnknownLaunchBackend {
+        allow_rebind: bool,
+    }
+    impl DesktopBackend for UnknownLaunchBackend {
+        fn ocr_available(&self) -> bool {
+            false
+        }
+        fn capabilities(&self) -> Vec<String> {
+            aerodesk_protocol::PHASE1B_FULL_CAPABILITIES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        }
+        fn rebind_epoch(&self, _from_epoch: u64, _to_epoch: u64) -> bool {
+            self.allow_rebind
+        }
+        fn observe(&self, _req: &ObserveRequest, control_epoch: u64) -> ObserveResult {
+            ObserveResult {
+                ok: true,
+                snapshot_id: Some("s1".into()),
+                control_epoch: Some(control_epoch),
+                window: Some(WindowSummary {
+                    window_id: "w1-2-3-4-5".into(),
+                    hwnd: 1,
+                    pid: 2,
+                    app: "notepad.exe".into(),
+                    title: "Notepad".into(),
+                    focused: true,
+                    non_activating: false,
+                    bounds: [0, 0, 800, 600],
+                }),
+                page_url: None,
+                elements: Vec::new(),
+                image: None,
+                copied_to_clipboard: false,
+                skill_hints: Vec::new(),
+                truncated: false,
+                code: None,
+                message: None,
+                next: None,
+                owner: None,
+            }
+        }
+        fn launch_app(
+            &self,
+            _req: &LaunchAppRequest,
+            control_epoch: u64,
+            _disconnect: &DisconnectSignal,
+        ) -> LaunchAppResult {
+            LaunchAppResult {
+                ok: false,
+                phase: ActionPhase::Unknown,
+                effect: ActionEffect::Partial,
+                window: None,
+                reused: false,
+                skill_hints: Vec::new(),
+                control_epoch: Some(control_epoch),
+                code: Some(ErrorCode::OutcomeUnknown),
+                message: Some("进程已启动，但等待超时，没有核实到可用窗口".into()),
+                next: Some(NextHint::InspectTarget),
+                owner: None,
+                post_observe: None,
+            }
+        }
+        fn execute_type_text(
+            &self,
+            _: &ElementRef,
+            _: &str,
+            _: Option<&BeforeCondition>,
+            _: Option<&ExpectCondition>,
+            _: u64,
+            _: &DisconnectSignal,
+        ) -> TypeTextExecutionOutcome {
+            panic!("unused")
+        }
+        fn check_hard_forbidden(&self, _: &OperationTarget) -> Option<String> {
+            None
+        }
+        fn emergency_stop_and_release_keys(&self, _: u64) {}
+        fn set_glow_state(&self, _: GlowVisualState) {}
+    }
+
+    // Fixture A: backend supports in-place rebind_epoch -> same live connection resumes cleanly!
+    let ledger_path = test_ledger("launch_true_unknown_soft_pause_ok");
+    let dispatcher = DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        Arc::new(LocalTestMutexProvider::new()),
+        OperationLedger::load_or_new(&ledger_path),
+        Arc::new(UnknownLaunchBackend { allow_rebind: true }),
+    );
+    let caller = CallerCard::new("antigravity", "conv-lunk", Some("AGY".into()), true);
+    let disc = DisconnectSignal::new();
+
+    let _ = dispatcher.handle_request_on_connection(
+        make_req(1, "desktop_observe", json!({"view": "tree"}), Some(caller.clone())),
+        Some(21),
+        &disc,
+    );
+    let unk: LaunchAppResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(
+                    2,
+                    "desktop_launch_app",
+                    json!({"operation_id": "op-launch-unk", "app": "chrome.exe"}),
+                    Some(caller.clone()),
+                ),
+                Some(21),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(unk.phase, ActionPhase::Unknown);
+    assert_eq!(unk.code, Some(ErrorCode::OutcomeUnknown));
+    assert_eq!(
+        unk.owner.as_ref().map(|o| (o.state.as_str(), o.pause_reason.as_deref())),
+        Some(("paused", Some("unknown_in_flight")))
+    );
+    assert!(
+        unk.message.as_deref().unwrap_or("").contains("can_resume=true")
+            && unk.message.as_deref().unwrap_or("").contains("严禁重复执行"),
+        "launch unknown must provide conditional non-replay guidance: {:?}",
+        unk.message
+    );
+
+    let win_res: WindowsResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(3, "desktop_windows", json!({"query": "Chrome"}), Some(caller.clone())),
+                Some(21),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!win_res.ok);
+    assert_eq!(win_res.code, Some(ErrorCode::SessionPaused));
+    assert_eq!(
+        win_res.owner.as_ref().and_then(|o| o.pause_reason.as_deref()),
+        Some("unknown_in_flight")
+    );
+
+    let resumed: ControlResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                IpcRequest {
+                    id: 4,
+                    method: "desktop_control".into(),
+                    params: json!({"action": "resume"}),
+                    caller: Some(caller.clone()),
+                    channel: IpcChannelKind::Business,
+                },
+                Some(21),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(resumed.ok);
+    assert_eq!(resumed.state, "active");
+    let _ = std::fs::remove_file(&ledger_path);
+
+    // Fixture B: backend rejects rebind_epoch (fail-closed) -> resume MUST stay denied (never weaken protection)!
+    let ledger_path_fail = test_ledger("launch_true_unknown_soft_pause_fail");
+    let dispatcher_fail = DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        Arc::new(LocalTestMutexProvider::new()),
+        OperationLedger::load_or_new(&ledger_path_fail),
+        Arc::new(UnknownLaunchBackend { allow_rebind: false }),
+    );
+    let _ = dispatcher_fail.handle_request_on_connection(
+        make_req(1, "desktop_observe", json!({"view": "tree"}), Some(caller.clone())),
+        Some(22),
+        &disc,
+    );
+    let unk_fail: LaunchAppResult = serde_json::from_value(
+        dispatcher_fail
+            .handle_request_on_connection(
+                make_req(
+                    2,
+                    "desktop_launch_app",
+                    json!({"operation_id": "op-launch-unk-fail", "app": "chrome.exe"}),
+                    Some(caller.clone()),
+                ),
+                Some(22),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(unk_fail.phase, ActionPhase::Unknown);
+    assert_eq!(
+        unk_fail.owner.as_ref().map(|o| (o.state.as_str(), o.pause_reason.as_deref())),
+        Some(("paused", Some("unknown_in_flight")))
+    );
+
+    let st_fail: StatusResult = serde_json::from_value(
+        dispatcher_fail
+            .handle_request_on_connection(
+                make_req(3, "desktop_status", json!({}), Some(caller.clone())),
+                Some(22),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(st_fail.can_resume, Some(false));
+
+    let win_fail: WindowsResult = serde_json::from_value(
+        dispatcher_fail
+            .handle_request_on_connection(
+                make_req(4, "desktop_windows", json!({"query": "Chrome"}), Some(caller.clone())),
+                Some(22),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(win_fail.code, Some(ErrorCode::SessionPaused));
+    assert_eq!(win_fail.next, Some(NextHint::HandoffToUser));
+
+    let resume_denied: ControlResult = serde_json::from_value(
+        dispatcher_fail
+            .handle_request_on_connection(
+                IpcRequest {
+                    id: 5,
+                    method: "desktop_control".into(),
+                    params: json!({"action": "resume"}),
+                    caller: Some(caller),
+                    channel: IpcChannelKind::Business,
+                },
+                Some(22),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!resume_denied.ok, "failed soft-rebind MUST keep resume blocked");
+    assert_eq!(resume_denied.code, Some(ErrorCode::SessionPaused));
+    assert_eq!(resume_denied.next, Some(NextHint::HandoffToUser));
+
+    let _ = std::fs::remove_file(&ledger_path_fail);
+}
+
+#[test]
+fn remote_hold_status_and_non_takeover_errors_preserve_clean_error_codes() {
+    struct ErrorSplitBackend {
+        obs_code: Mutex<Option<ErrorCode>>,
+        next_step: Mutex<Option<StepExecutionOutcome>>,
+    }
+    impl ErrorSplitBackend {
+        fn new() -> Self {
+            Self {
+                obs_code: Mutex::new(None),
+                next_step: Mutex::new(None),
+            }
+        }
+    }
+    impl DesktopBackend for ErrorSplitBackend {
+        fn ocr_available(&self) -> bool {
+            false
+        }
+        fn capabilities(&self) -> Vec<String> {
+            aerodesk_protocol::PHASE1B_FULL_CAPABILITIES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        }
+        fn observe(&self, _req: &ObserveRequest, control_epoch: u64) -> ObserveResult {
+            if let Some(code) = self.obs_code.lock().unwrap().take() {
+                return ObserveResult {
+                    ok: false,
+                    snapshot_id: None,
+                    control_epoch: Some(control_epoch),
+                    window: None,
+                    page_url: None,
+                    elements: Vec::new(),
+                    image: None,
+                    copied_to_clipboard: false,
+                    skill_hints: Vec::new(),
+                    truncated: false,
+                    code: Some(code),
+                    message: Some("mock error".into()),
+                    next: Some(NextHint::Reobserve),
+                    owner: None,
+                };
+            }
+            ObserveResult {
+                ok: true,
+                snapshot_id: Some("s_err".into()),
+                control_epoch: Some(control_epoch),
+                window: Some(WindowSummary {
+                    window_id: "w1-2-3-4-5".into(),
+                    hwnd: 1,
+                    pid: 2,
+                    app: "notepad.exe".into(),
+                    title: "Note".into(),
+                    focused: true,
+                    non_activating: false,
+                    bounds: [0, 0, 800, 600],
+                }),
+                page_url: None,
+                elements: vec![UiElementSummary {
+                    element_ref: ElementRef::parse("@s_err:e1").unwrap(),
+                    role: "Edit".into(),
+                    name: "输入".into(),
+                    value_preview: Some("old".into()),
+                    editable: true,
+                    focused: true,
+                    enabled: Some(true),
+                    selected: None,
+                    checked: None,
+                    expanded: None,
+                    aria_role: None,
+                    invokable: None,
+                    bounds: [0, 0, 400, 40],
+                }],
+                image: None,
+                copied_to_clipboard: false,
+                skill_hints: Vec::new(),
+                truncated: false,
+                code: None,
+                message: None,
+                next: None,
+                owner: None,
+            }
+        }
+        fn execute_type_text(
+            &self,
+            _: &ElementRef,
+            _: &str,
+            _: Option<&BeforeCondition>,
+            _: Option<&ExpectCondition>,
+            _: u64,
+            _: &DisconnectSignal,
+        ) -> TypeTextExecutionOutcome {
+            panic!("unused")
+        }
+        fn execute_step(
+            &self,
+            _step: &ResolvedActStep,
+            _control_epoch: u64,
+            _disconnect: &DisconnectSignal,
+        ) -> StepExecutionOutcome {
+            self.next_step
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or(StepExecutionOutcome::Confirmed {
+                    evidence: Evidence {
+                        check: Some("ok".into()),
+                        matched: Some(true),
+                        verified_prefix_chars: None,
+                        note: None,
+                    },
+                })
+        }
+        fn check_hard_forbidden(&self, _: &OperationTarget) -> Option<String> {
+            None
+        }
+        fn emergency_stop_and_release_keys(&self, _: u64) {}
+        fn set_glow_state(&self, _: GlowVisualState) {}
+    }
+
+    let backend = Arc::new(ErrorSplitBackend::new());
+    let mutex = Arc::new(LocalTestMutexProvider::new());
+    let ledger_path = test_ledger("v46_error_split");
+    let dispatcher = DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        mutex.clone(),
+        OperationLedger::load_or_new(&ledger_path),
+        backend.clone(),
+    );
+    let caller = CallerCard::new("antigravity", "conv-split", Some("AGY".into()), true);
+    let disc = DisconnectSignal::new();
+
+    // 1. UserDeclined & ApprovalUnavailable from Idle cleanly roll back to Idle (NEVER UserTakeover)
+    *backend.obs_code.lock().unwrap() = Some(ErrorCode::UserDeclined);
+    let r_dec: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request(make_req(1, "desktop_observe", json!({"view": "tree"}), Some(caller.clone())), &disc)
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(r_dec.code, Some(ErrorCode::UserDeclined));
+    assert!(!mutex.is_held());
+
+    *backend.obs_code.lock().unwrap() = Some(ErrorCode::ApprovalUnavailable);
+    let r_unavail: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request(make_req(2, "desktop_observe", json!({"view": "tree"}), Some(caller.clone())), &disc)
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(r_unavail.code, Some(ErrorCode::ApprovalUnavailable));
+    assert!(!mutex.is_held());
+
+    // 2. StepExecutionOutcome::InvalidParams & Busy map cleanly (NOT InternalError!)
+    let _ = dispatcher.handle_request(
+        make_req(3, "desktop_observe", json!({"view": "tree"}), Some(caller.clone())),
+        &disc,
+    );
+    *backend.next_step.lock().unwrap() = Some(StepExecutionOutcome::InvalidParams {
+        reason: "已有文字，请指定输入后的预期全文".into(),
+    });
+    let r_inv: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    4,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-inv",
+                        "steps": [{"action": "type_text", "target": {"ref": "@s_err:e1"}, "text": "a"}]
+                    }),
+                    Some(caller.clone()),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(r_inv.code, Some(ErrorCode::InvalidParams));
+    assert_eq!(r_inv.next, Some(NextHint::FixRequest));
+
+    *backend.next_step.lock().unwrap() = Some(StepExecutionOutcome::Busy {
+        reason: "手动输入中，未执行动作，请重新观察目标".into(),
+    });
+    let r_busy: ActBatchResult = serde_json::from_value(
+        dispatcher
+            .handle_request(
+                make_req(
+                    5,
+                    "desktop_act_batch",
+                    json!({
+                        "operation_id": "op-busy",
+                        "steps": [{"action": "type_text", "target": {"ref": "@s_err:e1"}, "text": "b"}]
+                    }),
+                    Some(caller.clone()),
+                ),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(r_busy.code, Some(ErrorCode::Busy));
+    assert_eq!(r_busy.next, Some(NextHint::Reobserve));
+
+    // 3. remote_hold status reports remote_hold without fabricating owner
+    let _ = dispatcher.handle_request(
+        IpcRequest {
+            id: 6,
+            method: "desktop_control".into(),
+            params: json!({"action": "remote_hold", "reason": "远控会话正在接管桌面"}),
+            caller: None,
+            channel: IpcChannelKind::Control,
+        },
+        &disc,
+    );
+    let st_remote: StatusResult = serde_json::from_value(
+        dispatcher
+            .handle_request(make_req(7, "desktop_status", json!({}), Some(caller)), &disc)
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(st_remote.ok);
+    assert!(st_remote.owner.is_none(), "remote_hold must NEVER fabricate an AI owner");
+    assert_eq!(st_remote.pause_reason.as_deref(), Some("remote_hold"));
+    assert_eq!(st_remote.can_resume, Some(false));
+    assert!(st_remote.message.as_deref().unwrap_or("").contains("远控"));
+    assert!(
+        st_remote.message.as_deref().unwrap_or("").contains(aerodesk_protocol::INTERRUPT_INTERACTION_GUIDANCE),
+        "remote_hold status must carry unified interrupt guidance: {:?}",
+        st_remote.message
+    );
+
+    // 4. Non-Idle (pause -> standard resume) hitting UserDeclined MUST release mutex cleanly (no ghost lock!)
+    let _ = dispatcher.handle_request(
+        IpcRequest {
+            id: 8,
+            method: "desktop_control".into(),
+            params: json!({"action": "remote_release"}),
+            caller: None,
+            channel: IpcChannelKind::Control,
+        },
+        &disc,
+    );
+    let caller2 = CallerCard::new("antigravity", "conv-ghost", Some("AGY".into()), true);
+    let _ = dispatcher.handle_request_on_connection(
+        make_req(9, "desktop_observe", json!({"view": "tree"}), Some(caller2.clone())),
+        Some(51),
+        &disc,
+    );
+    assert!(mutex.is_held());
+    let _ = dispatcher.handle_request_on_connection(
+        IpcRequest {
+            id: 10,
+            method: "desktop_control".into(),
+            params: json!({"action": "pause"}),
+            caller: Some(caller2.clone()),
+            channel: IpcChannelKind::Control,
+        },
+        None,
+        &disc,
+    );
+    // Clear regrant latch by resuming cleanly in a fresh dispatcher so pause -> standard_resume -> UserDeclined runs
+    let backend2 = Arc::new(ErrorSplitBackend::new());
+    let mutex2 = Arc::new(LocalTestMutexProvider::new());
+    let ledger_path2 = test_ledger("v46_non_idle_decline");
+    let dispatcher2 = DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        mutex2.clone(),
+        OperationLedger::load_or_new(&ledger_path2),
+        backend2.clone(),
+    );
+    let _ = dispatcher2.handle_request_on_connection(
+        make_req(1, "desktop_observe", json!({"view": "tree"}), Some(caller2.clone())),
+        Some(61),
+        &disc,
+    );
+    let _ = dispatcher2.handle_request_on_connection(
+        IpcRequest {
+            id: 2,
+            method: "desktop_control".into(),
+            params: json!({"action": "pause"}),
+            caller: Some(caller2.clone()),
+            channel: IpcChannelKind::Control,
+        },
+        None,
+        &disc,
+    );
+    let res_std: ControlResult = serde_json::from_value(
+        dispatcher2
+            .handle_request_on_connection(
+                IpcRequest {
+                    id: 3,
+                    method: "desktop_control".into(),
+                    params: json!({"action": "resume"}),
+                    caller: Some(caller2.clone()),
+                    channel: IpcChannelKind::Business,
+                },
+                Some(61),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(res_std.ok);
+    assert!(mutex2.is_held());
+    // Now acquired_from_idle == false, backend returns UserDeclined -> MUST release OS mutex!
+    *backend2.obs_code.lock().unwrap() = Some(ErrorCode::UserDeclined);
+    let dec_non_idle: ObserveResult = serde_json::from_value(
+        dispatcher2
+            .handle_request_on_connection(
+                make_req(4, "desktop_observe", json!({"view": "tree"}), Some(caller2.clone())),
+                Some(61),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(dec_non_idle.code, Some(ErrorCode::UserDeclined));
+    assert!(!mutex2.is_held(), "non-idle UserDeclined must release global mutex cleanly");
+
+    // 5. UserTakeover status also carries unified interrupt guidance without duplication
+    let _ = dispatcher2.handle_request_on_connection(
+        make_req(5, "desktop_observe", json!({"view": "tree"}), Some(caller2.clone())),
+        Some(62),
+        &disc,
+    );
+    dispatcher2.on_physical_user_takeover();
+    let st_tk: StatusResult = serde_json::from_value(
+        dispatcher2
+            .handle_request_on_connection(make_req(6, "desktop_status", json!({}), Some(caller2)), Some(62), &disc)
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    let tk_msg = st_tk.message.as_deref().unwrap_or("");
+    assert!(tk_msg.contains("先让出桌面") && tk_msg.contains("主动回查"), "tk_msg={tk_msg}");
+    assert_eq!(tk_msg.matches(aerodesk_protocol::INTERRUPT_INTERACTION_GUIDANCE).count(), 1);
+
+    let _ = std::fs::remove_file(&ledger_path);
+    let _ = std::fs::remove_file(&ledger_path2);
 }

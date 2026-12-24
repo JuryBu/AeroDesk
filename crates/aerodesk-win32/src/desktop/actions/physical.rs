@@ -86,7 +86,7 @@ fn validate(
                 CONTROL_BUDGET,
                 &|| active() && known.target.current(false),
             )
-            .map_err(reject)?;
+            .map_err(reject_inspection)?;
     } else if before.is_some_and(|condition| {
         condition.element_selected.is_some()
             || condition.value_equals.is_some()
@@ -153,7 +153,12 @@ fn verify_result(
                     evidence: evidence("window_focused"),
                 };
             } else if let Some(reference) = reference.filter(|_| confirm_focus_change) {
-                if reader.read(reference, true, remaining).is_ok() && known.target.current(false) {
+                let focus_verified = match reader.read(reference, true, remaining) {
+                    Ok(_) => true,
+                    Err(reason) if reason.starts_with("stale_ref:") => false,
+                    Err(_) => return uncertain(),
+                };
+                if focus_verified && known.target.current(false) {
                     let Ok(actual) = Target::foreground() else {
                         return uncertain();
                     };
@@ -332,7 +337,7 @@ pub(super) fn perform(
                     }
                 }
                 Err(reason) if reason.starts_with("precondition_failed:") => {}
-                Err(reason) => return reject(reason),
+                Err(reason) => return reject_inspection(reason),
             }
         }
     }
@@ -398,28 +403,32 @@ pub(super) fn perform(
                     return Err("stale_ref:按下前控件中心未命中原窗".into());
                 }
             }
-            reader.control(
-                reference,
-                (verification, None),
-                before,
-                None,
-                CONTROL_BUDGET,
-                &active,
-            )?;
+            reader
+                .control(
+                    reference,
+                    (verification, None),
+                    before,
+                    None,
+                    CONTROL_BUDGET,
+                    &active,
+                )
+                .map_err(inspection_error)?;
         }
         if let Step::Drag {
             to: ResolvedTarget::Element(reference),
             ..
         } = step
         {
-            reader.control(
-                reference,
-                ("check_at", None),
-                None,
-                None,
-                CONTROL_BUDGET,
-                &active,
-            )?;
+            reader
+                .control(
+                    reference,
+                    ("check_at", None),
+                    None,
+                    None,
+                    CONTROL_BUDGET,
+                    &active,
+                )
+                .map_err(inspection_error)?;
         }
         if keyboard
             || (checked.has_control()
@@ -436,7 +445,9 @@ pub(super) fn perform(
             } else {
                 points.first().copied()
             };
-            let live = reader.probe(point, Duration::from_millis(450))?;
+            let live = reader
+                .probe(point, Duration::from_millis(450))
+                .map_err(inspection_error)?;
             if !checked.same_control(&live) {
                 return Err("stale_ref:按下前控件已变化".into());
             }

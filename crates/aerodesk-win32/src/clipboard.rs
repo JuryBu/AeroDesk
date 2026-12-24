@@ -132,7 +132,7 @@ pub(crate) fn put_image(image: ClipboardImage, allowed: impl Fn() -> bool) -> Re
             break;
         }
         if attempt == 4 {
-            return Err("剪贴板正被使用，未修改".into());
+            return Err("busy:剪贴板正被使用，未修改".into());
         }
         std::thread::sleep(std::time::Duration::from_millis(15));
     }

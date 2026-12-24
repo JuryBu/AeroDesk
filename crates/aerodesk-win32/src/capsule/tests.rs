@@ -250,7 +250,7 @@ fn cancellation_and_late_response_never_start_a_new_control_session() {
     let (reply, receiver) = mpsc::sync_channel(1);
     assert!(wait_for(receiver, Instant::now(), || true)
         .unwrap_err()
-        .starts_with("user_control:"));
+        .starts_with("approval_unavailable:"));
     assert!(reply
         .send(Ok(Ready {
             expanded: true,

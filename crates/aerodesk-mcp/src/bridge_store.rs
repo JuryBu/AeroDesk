@@ -153,6 +153,12 @@ impl BridgeOpStore {
         }
     }
 
+    pub fn is_unresolved(&self, operation_id: &str) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.operation_id == operation_id && !e.resolved)
+    }
+
     pub fn unresolved(&self) -> Vec<BridgeOpEntry> {
         self.entries
             .iter()

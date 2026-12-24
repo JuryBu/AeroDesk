@@ -1,5 +1,6 @@
 use super::activate::{self, FocusError};
 use super::catalog::{self, ScanError};
+use super::launch::{fresh_focused_window, submitted_window, verified_background_window};
 use super::process::Process;
 use super::resolve::{self, Executable};
 use super::{contains, rect, thread_and_pid, visible, Target, WindowKey, STALE};
@@ -1517,8 +1518,10 @@ fn overflow_is_visible(overflow_hwnd: Option<usize>) -> bool {
 
 enum WakeOutcome {
     Restored(WindowSummary),
+    Background(WindowSummary, &'static str),
     Stopped { submitted: bool },
     Ambiguous,
+    Busy(String),
     NoEffect(String),
     Unknown(String),
     Forbidden(String),
@@ -1530,6 +1533,35 @@ fn bounds_center([left, top, width, height]: [i32; 4]) -> Option<[i32; 2]> {
         return None;
     }
     Some([left.checked_add(width / 2)?, top.checked_add(height / 2)?])
+}
+
+fn focus_probe_points(bounds: [i32; 4]) -> Option<[[i32; 2]; 5]> {
+    let [left, top, width, height] = bounds;
+    let center = bounds_center(bounds)?;
+    let near_x = left.checked_add(width / 4)?;
+    let near_y = top.checked_add(height / 4)?;
+    let far_x = left.checked_add(width - 1 - width / 4)?;
+    let far_y = top.checked_add(height - 1 - height / 4)?;
+    Some([
+        center,
+        [near_x, near_y],
+        [far_x, near_y],
+        [near_x, far_y],
+        [far_x, far_y],
+    ])
+}
+
+pub(super) fn clear_focus_probe_points(target: &Target) -> bool {
+    let _dpi = PhysicalDpiGuard::enter();
+    let handle = target.handle();
+    let bounds = target.window.bounds;
+    rect(handle) == Some(bounds)
+        && focus_probe_points(bounds).is_some_and(|points| {
+            points
+                .into_iter()
+                .all(|point| super::root_at(point) == Some(handle))
+        })
+        && rect(handle) == Some(bounds)
 }
 
 fn point_hits_window_tree(point: [i32; 2], root_hwnd: HWND, expected_pid: u32) -> bool {
@@ -1909,6 +1941,79 @@ fn collect_new_target_popups(
     popups
 }
 
+fn finish_tray_activation(
+    target: &Target,
+    resolved: &ResolvedTrayTarget,
+    wake_submitted: bool,
+    deadline: Instant,
+    allowed: &impl Fn() -> bool,
+) -> WakeOutcome {
+    let within_budget = || allowed() && Instant::now() < deadline;
+    let (submitted, reason) = match activate::activate_until(target, &within_budget, Some(deadline))
+    {
+        Ok(progress) => {
+            if let Some(fresh) = fresh_focused_window(target, &within_budget) {
+                return WakeOutcome::Restored(fresh.window);
+            }
+            let submitted = wake_submitted || progress.submitted();
+            if !submitted && within_budget() {
+                return WakeOutcome::Stale("原窗口在最后核实时已变化".into());
+            }
+            (submitted, "最后核实时窗口已不在前台")
+        }
+        Err(FocusError::ForegroundUnverified { reason, progress }) => {
+            (wake_submitted || progress.submitted(), reason)
+        }
+        Err(FocusError::Stopped) if !allowed() => {
+            return WakeOutcome::Stopped {
+                submitted: wake_submitted,
+            };
+        }
+        Err(FocusError::Forbidden(reason)) if !wake_submitted => {
+            return WakeOutcome::Forbidden(reason);
+        }
+        Err(FocusError::Stale(reason)) if !wake_submitted => return WakeOutcome::Stale(reason),
+        Err(FocusError::None(reason)) if !wake_submitted => {
+            return WakeOutcome::Busy(reason.into());
+        }
+        Err(FocusError::Stopped) if !wake_submitted => {
+            return WakeOutcome::Busy("等待切换超时，未提交切换".into());
+        }
+        Err(error) => {
+            return WakeOutcome::Unknown(format!(
+                "托盘唤醒、还原或切换已提交，{}；请查原操作，不重复唤醒",
+                error.reason()
+            ));
+        }
+    };
+    if !allowed() {
+        return WakeOutcome::Stopped { submitted };
+    }
+    if !submitted {
+        return WakeOutcome::Busy(reason.into());
+    }
+    if let Some(fresh) = verified_background_window(target, &within_budget, |candidate| {
+        same_image_path(&candidate.process.path, &resolved.image_path)
+    }) {
+        return WakeOutcome::Background(fresh, reason);
+    }
+    WakeOutcome::Unknown(format!(
+        "{reason}，未核实唯一可用窗口；请查原操作，不重复唤醒"
+    ))
+}
+
+fn tray_preflight_failure(submitted: bool, reason: String) -> WakeOutcome {
+    if submitted {
+        WakeOutcome::Unknown(format!(
+            "已触发折叠托盘，未完成应用唤醒；请查现状，不重复操作：{reason}"
+        ))
+    } else if reason.starts_with("stale_ref:") {
+        WakeOutcome::Stale(reason)
+    } else {
+        WakeOutcome::NoEffect(reason)
+    }
+}
+
 fn wake_resolved_tray(
     resolved: &ResolvedTrayTarget,
     timeout: Duration,
@@ -1926,33 +2031,13 @@ fn wake_resolved_tray(
         Err(ScanError::Windows(m)) => return WakeOutcome::NoEffect(m),
     };
     if before_targets.len() == 1 {
-        let existing = &before_targets[0];
-        return match activate::activate(existing, allowed) {
-            Ok(progress) => {
-                if !allowed() {
-                    return WakeOutcome::Stopped {
-                        submitted: progress.submitted(),
-                    };
-                }
-                let fresh = Target::from_handle(existing.handle())
-                    .ok()
-                    .filter(|fresh| fresh.window.focused && fresh.current(false));
-                if !allowed() {
-                    return WakeOutcome::Stopped {
-                        submitted: progress.submitted(),
-                    };
-                }
-                match fresh {
-                    Some(fresh) => WakeOutcome::Restored(fresh.window),
-                    None => WakeOutcome::Unknown("已请求激活已有窗口，但未能核实最终前台".into()),
-                }
-            }
-            Err(FocusError::Stopped) => WakeOutcome::Stopped { submitted: false },
-            Err(FocusError::Stale(r)) => WakeOutcome::Stale(r),
-            Err(FocusError::Forbidden(r)) => WakeOutcome::Forbidden(r),
-            Err(FocusError::None(r)) => WakeOutcome::NoEffect(r.into()),
-            Err(FocusError::Unknown { reason, .. }) => WakeOutcome::Unknown(reason.into()),
-        };
+        return finish_tray_activation(
+            &before_targets[0],
+            resolved,
+            false,
+            Instant::now() + timeout,
+            allowed,
+        );
     }
     if before_targets.len() > 1 {
         return WakeOutcome::Ambiguous;
@@ -2054,16 +2139,15 @@ fn wake_resolved_tray(
         }
         Err(msg) => {
             close_own_overflow_if_allowed();
-            return if msg.starts_with("stale_ref:") {
-                WakeOutcome::Stale(msg)
-            } else {
-                WakeOutcome::NoEffect(msg)
-            };
+            return tray_preflight_failure(opened_overflow_by_us, msg);
         }
     };
     let Some(tray_center) = bounds_center(tray_bounds) else {
         close_own_overflow_if_allowed();
-        return WakeOutcome::NoEffect("托盘图标坐标无效，未触发点击".into());
+        return tray_preflight_failure(
+            opened_overflow_by_us,
+            "托盘图标坐标无效，未触发点击".into(),
+        );
     };
 
     let toolbar_hwnd = HWND(resolved.toolbar_hwnd as *mut _);
@@ -2115,11 +2199,7 @@ fn wake_resolved_tray(
                 };
             }
             close_own_overflow_if_allowed();
-            return if err.starts_with("stale_ref:") {
-                WakeOutcome::Stale(err)
-            } else {
-                WakeOutcome::NoEffect(err)
-            };
+            return tray_preflight_failure(opened_overflow_by_us, err);
         }
     }
 
@@ -2268,31 +2348,14 @@ fn wake_resolved_tray(
             .collect();
 
         if newly_visible.len() == 1 {
-            let restored = &newly_visible[0];
             close_own_overflow_if_allowed();
-            if unsafe { GetForegroundWindow() } != restored.handle() {
-                if let Err(err) = activate::activate(restored, allowed) {
-                    return match err {
-                        FocusError::Stopped => WakeOutcome::Stopped { submitted: true },
-                        FocusError::Forbidden(r) => WakeOutcome::Forbidden(r),
-                        _ => WakeOutcome::Unknown(
-                            "已从托盘唤出窗口，但未能核实切到前台，请重新观察".into(),
-                        ),
-                    };
-                }
-            }
-            if !allowed() {
-                return WakeOutcome::Stopped { submitted: true };
-            }
-            if let Ok(fresh) = Target::from_handle(restored.handle()) {
-                if !allowed() {
-                    return WakeOutcome::Stopped { submitted: true };
-                }
-                if fresh.window.focused && fresh.current(false) {
-                    return WakeOutcome::Restored(fresh.window);
-                }
-            }
-            return WakeOutcome::Unknown("已从托盘唤出窗口，但最终核对时窗口状态变化".into());
+            return finish_tray_activation(&newly_visible[0], resolved, true, deadline, allowed);
+        }
+        if newly_visible.len() > 1 {
+            close_own_overflow_if_allowed();
+            return WakeOutcome::Unknown(
+                "已触发托盘唤醒，但出现多个窗口，未切换；请查原操作，不重复唤醒".into(),
+            );
         }
 
         let rem = deadline.saturating_duration_since(Instant::now());
@@ -2467,9 +2530,7 @@ pub(super) fn wake_tray_for_focus(id: &str, allowed: &impl Fn() -> bool) -> Step
     let resolved = match resolve_tray_target(id, allowed) {
         Ok(r) => r,
         Err(reason) if reason.starts_with("user_control:") => {
-            return StepExecutionOutcome::UserTakeover {
-                verified_prefix_chars: Some(0),
-            }
+            return StepExecutionOutcome::Busy { reason };
         }
         Err(reason) if reason.starts_with("hard_forbidden:") => {
             return StepExecutionOutcome::HardForbidden { reason }
@@ -2477,7 +2538,11 @@ pub(super) fn wake_tray_for_focus(id: &str, allowed: &impl Fn() -> bool) -> Step
         Err(reason) => return StepExecutionOutcome::StaleRef { reason },
     };
 
-    match wake_resolved_tray(&resolved, WAKE_POLL_TIMEOUT, allowed) {
+    tray_focus_outcome(wake_resolved_tray(&resolved, WAKE_POLL_TIMEOUT, allowed))
+}
+
+fn tray_focus_outcome(outcome: WakeOutcome) -> StepExecutionOutcome {
+    match outcome {
         WakeOutcome::Restored(win) => StepExecutionOutcome::Confirmed {
             evidence: Evidence {
                 check: Some("foreground_window".into()),
@@ -2486,18 +2551,22 @@ pub(super) fn wake_tray_for_focus(id: &str, allowed: &impl Fn() -> bool) -> Step
                 note: Some(win.window_id),
             },
         },
-        WakeOutcome::Stopped { submitted: false } => StepExecutionOutcome::UserTakeover {
-            verified_prefix_chars: Some(0),
+        WakeOutcome::Stopped { submitted: false } => StepExecutionOutcome::Busy {
+            reason: "托盘唤醒前控制已中断，未提交".into(),
         },
-        WakeOutcome::Stopped { submitted: true } => StepExecutionOutcome::UserTakeover {
-            verified_prefix_chars: None,
+        WakeOutcome::Stopped { submitted: true } => StepExecutionOutcome::UnknownInFlight {
+            reason: "托盘唤醒、还原或切换已提交，随后控制中断；请核实原操作".into(),
         },
         WakeOutcome::Forbidden(reason) => StepExecutionOutcome::HardForbidden { reason },
         WakeOutcome::Stale(reason) => StepExecutionOutcome::StaleRef { reason },
-        WakeOutcome::Ambiguous => StepExecutionOutcome::FailedNoEffect {
+        WakeOutcome::Ambiguous => StepExecutionOutcome::AmbiguousTarget {
             reason: "该应用已有多个可见窗口，请按具体窗口编号切换".into(),
         },
+        WakeOutcome::Busy(reason) => StepExecutionOutcome::Busy { reason },
         WakeOutcome::NoEffect(reason) => StepExecutionOutcome::FailedNoEffect { reason },
+        WakeOutcome::Background(_, reason) => StepExecutionOutcome::UnknownInFlight {
+            reason: format!("窗口已出现但未核实前台：{reason}。请查原操作，不重复唤醒"),
+        },
         WakeOutcome::Unknown(reason) => StepExecutionOutcome::UnknownInFlight { reason },
     }
 }
@@ -2524,6 +2593,7 @@ pub(super) fn wake_tray_for_launch(
             owner: None,
             post_observe: None,
         },
+        WakeOutcome::Background(window, reason) => submitted_window(epoch, window, true, reason),
         WakeOutcome::Stopped { submitted: false } => LaunchAppResult {
             ok: false,
             phase: ActionPhase::Cancelled,
@@ -2594,6 +2664,9 @@ pub(super) fn wake_tray_for_launch(
             owner: None,
             post_observe: None,
         },
+        WakeOutcome::Busy(reason) => {
+            super::launch::failed(epoch, ErrorCode::Busy, NextHint::Reobserve, reason)
+        }
         WakeOutcome::Unknown(reason) => LaunchAppResult {
             ok: false,
             phase: ActionPhase::Unknown,
@@ -2614,6 +2687,35 @@ pub(super) fn wake_tray_for_launch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focus_probe_points_stay_inside_bounds_on_secondary_monitors() {
+        let bounds = [-2400, -900, 400, 200];
+        let points = focus_probe_points(bounds).unwrap();
+        assert!(points.into_iter().all(|point| contains(bounds, point)));
+        assert_eq!(focus_probe_points([10, 10, 1, 1]), Some([[10, 10]; 5]));
+        assert!(focus_probe_points([i32::MAX, 0, 400, 200]).is_none());
+    }
+
+    #[test]
+    fn tray_focus_distinguishes_ambiguity_and_stops_before_or_after_submit() {
+        assert!(matches!(
+            tray_focus_outcome(WakeOutcome::Ambiguous),
+            StepExecutionOutcome::AmbiguousTarget { .. }
+        ));
+        assert!(matches!(
+            tray_focus_outcome(WakeOutcome::Stopped { submitted: false }),
+            StepExecutionOutcome::Busy { .. }
+        ));
+        assert!(matches!(
+            tray_focus_outcome(WakeOutcome::Stopped { submitted: true }),
+            StepExecutionOutcome::UnknownInFlight { .. }
+        ));
+        assert!(matches!(
+            tray_focus_outcome(tray_preflight_failure(true, "stale_ref:测试".into())),
+            StepExecutionOutcome::UnknownInFlight { .. }
+        ));
+    }
 
     fn mock_group(app: &str, titles: &[&str]) -> RunningAppGroup {
         let norm = normalize_executable_name(app);

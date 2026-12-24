@@ -1103,9 +1103,9 @@ fn missing_pattern(error: &Error) -> bool {
 
 fn decode_full_text(value: &[u16]) -> Result<String, String> {
     if value.len() > MAX_TEXT_UNITS {
-        return Err(stale("控件全文超过读取上限，未返回部分内容"));
+        return Err("text_limit:控件全文超过读取上限，未返回部分内容".into());
     }
-    String::from_utf16(value).map_err(|_| stale("控件提供的全文编码无效"))
+    String::from_utf16(value).map_err(|_| "unsupported:控件提供的全文编码无效，无法核对".into())
 }
 
 fn window_owner(hwnd: HWND) -> Result<(u32, u32), String> {
@@ -1190,7 +1190,7 @@ fn ui_error(operation: &str, error: Error) -> String {
         || code == RPC_E_TIMEOUT
         || code == HRESULT::from_win32(ERROR_TIMEOUT.0)
     {
-        unknown(format!("{operation}超时"))
+        format!("busy:{operation}超时")
     } else {
         stale(&format!("{operation}失败（0x{:08x}）", code.0 as u32))
     }
@@ -1227,8 +1227,10 @@ mod tests {
         units.push(u16::from(b'b'));
         assert!(decode_full_text(&units)
             .unwrap_err()
-            .starts_with("stale_ref:"));
-        assert!(decode_full_text(&[0xd800]).is_err());
+            .starts_with("text_limit:"));
+        assert!(decode_full_text(&[0xd800])
+            .unwrap_err()
+            .starts_with("unsupported:"));
     }
 
     #[test]

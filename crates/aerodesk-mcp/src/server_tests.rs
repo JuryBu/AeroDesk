@@ -3152,3 +3152,297 @@ fn skill_hints_dedup_across_windows_launch_observe_and_post_observe_until_releas
 
     let _ = std::fs::remove_dir_all(&paths.root);
 }
+
+#[test]
+fn hello_busy_and_protocol_error_preserve_codes_instead_of_internal_error_start_daemon() {
+    // 1. Daemon returns Busy during hello (e.g. max connections full) -> MCP preserves busy + wait_owner + isError=false
+    let factory_busy = Arc::new(MockFactory::new());
+    factory_busy.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":2,"error":{"code":"busy","message":"daemon connection limit reached"}}"#.into(),
+    ));
+    factory_busy.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":4,"error":{"code":"busy","message":"daemon connection limit reached"}}"#.into(),
+    ));
+    let paths_busy = temp_paths("hello_busy");
+    let mut server_busy = McpStdioServer::new(
+        McpBridgeConfig {
+            caller: CallerCard::new("antigravity", "conv-busy", None, true),
+            data_paths: paths_busy.clone(),
+            enforced_scope: None,
+            connect_timeout: Duration::from_secs(1),
+            rpc_timeout: Duration::from_secs(1),
+        },
+        factory_busy,
+    );
+
+    let st_reply = server_busy
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"desktop_status","arguments":{}}}"#,
+        )
+        .unwrap();
+    assert_eq!(st_reply["result"]["isError"], false);
+    assert_eq!(st_reply["result"]["structuredContent"]["code"], "busy");
+    assert_eq!(st_reply["result"]["structuredContent"]["next"], "wait_owner");
+    assert_eq!(st_reply["result"]["structuredContent"]["online"], true);
+
+    let act_reply = server_busy
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_act_batch","arguments":{"operation_id":"op-busy-hello","steps":[{"action":"focus","window_id":"w1"}]}}}"#,
+        )
+        .unwrap();
+    assert_eq!(act_reply["result"]["isError"], false);
+    assert_eq!(act_reply["result"]["structuredContent"]["code"], "busy");
+    assert_eq!(act_reply["result"]["structuredContent"]["next"], "wait_owner");
+    let _ = std::fs::remove_dir_all(&paths_busy.root);
+
+    // 2. Daemon returns ProtocolError during hello -> MCP preserves protocol_error + fix_request (NOT start_daemon)
+    let factory_proto = Arc::new(MockFactory::new());
+    factory_proto.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":2,"error":{"code":"protocol_error","message":"Incompatible protocol version 2"}}"#.into(),
+    ));
+    let paths_proto = temp_paths("hello_proto");
+    let mut server_proto = McpStdioServer::new(
+        McpBridgeConfig {
+            caller: CallerCard::new("antigravity", "conv-proto", None, true),
+            data_paths: paths_proto.clone(),
+            enforced_scope: None,
+            connect_timeout: Duration::from_secs(1),
+            rpc_timeout: Duration::from_secs(1),
+        },
+        factory_proto,
+    );
+    let proto_reply = server_proto
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"desktop_status","arguments":{}}}"#,
+        )
+        .unwrap();
+    assert_eq!(proto_reply["result"]["structuredContent"]["code"], "protocol_error");
+    assert_eq!(proto_reply["result"]["structuredContent"]["next"], "fix_request");
+    let _ = std::fs::remove_dir_all(&paths_proto.root);
+}
+
+#[test]
+fn mcp_summaries_distinguish_session_paused_user_declined_approval_unavailable_remote_hold_and_submitted_launch() {
+    let factory = Arc::new(MockFactory::new());
+    factory.push_hello(2);
+    // 1. desktop_windows hits SessionPaused(unknown_in_flight) -> summary explicitly states non-takeover soft pause
+    factory.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":1,"result":{"ok":false,"windows":[],"tray_items":[],"control_epoch":3,"code":"session_paused","next":"observe_after_resume","message":"上一步操作结果待核，会话已自动进入保护性软暂停（非真人接管）；请先用 desktop_status 查账，确认需继续观察请先调 desktop_control(action=\"resume\") 恢复后再观察。","owner":{"host":"antigravity","label":"AGY","state":"paused","pause_reason":"unknown_in_flight","control_epoch":3}}}"#.into(),
+    ));
+    // 2. desktop_observe hits UserDeclined -> summary states user declined cleanly
+    factory.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":3,"result":{"ok":false,"elements":[],"truncated":false,"control_epoch":3,"code":"user_declined","message":"本人选择暂不开始"}}"#.into(),
+    ));
+    // 3. desktop_observe hits ApprovalUnavailable -> summary clarifies non-takeover timeout/occlusion
+    factory.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":4,"result":{"ok":false,"elements":[],"truncated":false,"control_epoch":3,"code":"approval_unavailable","next":"reobserve","message":"等待屏幕提示或本人确认超时"}}"#.into(),
+    ));
+    // 4. desktop_status during remote_hold -> never falsely claims idle
+    factory.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":5,"result":{"ok":true,"online":true,"version":1,"ocr_available":false,"capabilities":["desktop_status"],"owner":null,"can_resume":false,"pause_reason":"remote_hold","message":"猫猫连线远控正在接管桌面"}}"#.into(),
+    ));
+    // 5. desktop_act_batch returns Unknown with soft-pause message -> summary preserves original message!
+    factory.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":6,"result":{"ok":false,"operation_id":"op-unk-msg","phase":"unknown","effect":"unverified","completed":0,"stopped_at":1,"code":"outcome_unknown","next":"inspect_target","message":"写后超时（会话已自动进入保护性软暂停，非真人接管；请先调 desktop_status 查账，确认需继续观察请先调 desktop_control(action=\"resume\")）"}}"#.into(),
+    ));
+    // 6. desktop_launch_app returns Submitted/Unverified -> op_store marks resolved (not stuck in unresolved!)
+    factory.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":7,"result":{"ok":false,"phase":"submitted","effect":"unverified","reused":false,"control_epoch":3,"window":{"window_id":"w1-2-3-4-5","hwnd":1,"pid":2,"app":"chrome.exe","title":"Chrome","focused":false,"bounds":[0,0,1200,800]},"next":"inspect_target","message":"窗口已核实出现，但未能验证其切到前台（不重复启动）"}}"#.into(),
+    ));
+    // 7. Follow-up desktop_status verifies op-launch-unfocused was cleared from local unresolved op_store
+    factory.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":8,"result":{"ok":true,"online":true,"version":1,"ocr_available":false,"capabilities":["desktop_status"],"pending_operations":[]}}"#.into(),
+    ));
+    // Follow-up reconciliation for op-unk-msg (remains unknown on daemon)
+    factory.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":9,"result":{"ok":true,"online":true,"version":1,"ocr_available":false,"capabilities":[],"operation":{"ok":false,"operation_id":"op-unk-msg","phase":"unknown","effect":"unverified","completed":0,"stopped_at":1,"code":"outcome_unknown"}}}"#.into(),
+    ));
+
+    let paths = temp_paths("v46_summaries");
+    let mut server = McpStdioServer::new(
+        McpBridgeConfig {
+            caller: CallerCard::new("antigravity", "conv-v46", None, true),
+            data_paths: paths.clone(),
+            enforced_scope: None,
+            connect_timeout: Duration::from_secs(1),
+            rpc_timeout: Duration::from_secs(1),
+        },
+        factory,
+    );
+
+    let r1 = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"desktop_windows","arguments":{}}}"#,
+        )
+        .unwrap();
+    let s1 = r1["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(s1.contains("保护性软暂停") && s1.contains("非真人接管"), "s1={s1}");
+    assert_eq!(r1["result"]["structuredContent"]["code"], "session_paused");
+    assert_eq!(r1["result"]["structuredContent"]["owner"]["pause_reason"], "unknown_in_flight");
+
+    let r2 = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_observe","arguments":{"view":"tree"}}}"#,
+        )
+        .unwrap();
+    assert_eq!(r2["result"]["structuredContent"]["code"], "user_declined");
+    assert!(r2["result"]["content"][0]["text"].as_str().unwrap().contains("暂不"));
+
+    let r3 = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"desktop_observe","arguments":{"view":"tree"}}}"#,
+        )
+        .unwrap();
+    let s3 = r3["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(r3["result"]["structuredContent"]["code"], "approval_unavailable");
+    assert!(s3.contains("非真人接管") && s3.contains("超时"), "s3={s3}");
+
+    let r4 = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"desktop_status","arguments":{}}}"#,
+        )
+        .unwrap();
+    let s4 = r4["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(s4.contains("远控") && !s4.contains("空闲待命"), "s4={s4}");
+
+    let r5 = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"desktop_act_batch","arguments":{"operation_id":"op-unk-msg","steps":[{"action":"focus","window_id":"w1"}]}}}"#,
+        )
+        .unwrap();
+    let s5 = r5["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(s5.contains("保护性软暂停") && s5.contains("非真人接管") && s5.contains("desktop_control"), "s5={s5}");
+
+    let r6 = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"desktop_launch_app","arguments":{"operation_id":"op-launch-unfocused","app":"chrome.exe"}}}"#,
+        )
+        .unwrap();
+    let s6 = r6["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(s6.contains("未能验证其切到前台"), "s6={s6}");
+    assert_eq!(r6["result"]["structuredContent"]["phase"], "submitted");
+
+    let r7 = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"desktop_status","arguments":{}}}"#,
+        )
+        .unwrap();
+    let pending = r7["result"]["structuredContent"]["pending_operations"]
+        .as_array()
+        .unwrap();
+    assert!(
+        !pending.iter().any(|p| p["operation_id"] == "op-launch-unfocused"),
+        "Submitted/Unverified launch must be marked resolved in local op_store: {pending:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&paths.root);
+}
+
+#[test]
+fn hello_extended_flag_was_unresolved_protection_status_submitted_resolve_and_control_busy_no_is_error() {
+    let factory = Arc::new(MockFactory::new());
+    // 1. First act_batch sends hello (id=2) and hits InFlight disconnect -> op-keep becomes unresolved locally
+    factory.push_hello(2);
+    factory
+        .business_responses
+        .lock()
+        .unwrap()
+        .push(Err(PipeError::Disconnected("mid-flight drop".into())));
+
+    let paths = temp_paths("v46_hardening");
+    let mut server = McpStdioServer::new(
+        McpBridgeConfig {
+            caller: CallerCard::new("antigravity", "conv-hard", None, true),
+            data_paths: paths.clone(),
+            enforced_scope: None,
+            connect_timeout: Duration::from_secs(1),
+            rpc_timeout: Duration::from_secs(1),
+        },
+        factory.clone(),
+    );
+
+    let r_inflight = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"desktop_act_batch","arguments":{"operation_id":"op-keep","steps":[{"action":"focus","window_id":"w1"}]}}}"#,
+        )
+        .unwrap();
+    assert_eq!(r_inflight["result"]["structuredContent"]["phase"], "unknown");
+
+    // Verify hello.params carries "extended_error_codes": true for V4.6 bridge detection
+    let hello_sent: IpcRequest = decode_jsonl_line(&factory.written.lock().unwrap()[0]).unwrap();
+    assert_eq!(hello_sent.method, "hello");
+    assert_eq!(hello_sent.params["extended_error_codes"], true);
+
+    // 2. Retry same operation_id while daemon is offline (ConnectFailed) -> MUST NOT erase prior unresolved op-keep!
+    factory.offline.store(true, Ordering::SeqCst);
+    let r_retry_off = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_act_batch","arguments":{"operation_id":"op-keep","steps":[{"action":"focus","window_id":"w1"}]}}}"#,
+        )
+        .unwrap();
+    assert_eq!(r_retry_off["result"]["structuredContent"]["code"], "daemon_offline");
+
+    let st_offline = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"desktop_status","arguments":{}}}"#,
+        )
+        .unwrap();
+    let pend_off = st_offline["result"]["structuredContent"]["pending_operations"]
+        .as_array()
+        .unwrap();
+    assert!(
+        pend_off.iter().any(|p| p["operation_id"] == "op-keep"),
+        "ConnectFailed retry must NEVER wipe prior unresolved op-keep: {pend_off:?}"
+    );
+
+    // 3. Daemon comes back; desktop_status(operation_id="op-keep") sees Submitted/Unverified -> resolves local op_store!
+    factory.offline.store(false, Ordering::SeqCst);
+    // alloc ids so far: 1(act1), 2(hello1), 3(act2-offline), 4(status-offline); next: 5(status-op), 6(hello2)
+    factory.push_hello(6);
+    factory.business_responses.lock().unwrap().push(Ok(
+        r#"{"id":5,"result":{"ok":true,"online":true,"version":1,"ocr_available":false,"capabilities":["desktop_status"],"operation":{"ok":false,"operation_id":"op-keep","phase":"submitted","effect":"unverified","completed":0,"stopped_at":1}}}"#.into(),
+    ));
+    let st_resolved = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"desktop_status","arguments":{"operation_id":"op-keep"}}}"#,
+        )
+        .unwrap();
+    let status = &st_resolved["result"]["structuredContent"];
+    assert_eq!(status["online"], true, "{status}");
+    assert_eq!(status["operation"]["phase"], "submitted", "{status}");
+    assert!(status.get("pending_operations").is_none(), "{status}");
+    assert!(!server.op_store.is_unresolved("op-keep"));
+
+    // 4. Control pipe returning IpcError(Busy) must keep isError=false + next=wait_owner (never trip aerodesk.js stop!)
+    // next alloc id: 7(control stop)
+    factory.control_responses.lock().unwrap().push(Ok(
+        r#"{"id":7,"error":{"code":"busy","message":"此类桌面连接已满"}}"#.into(),
+    ));
+    let ctrl_busy = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"desktop_control","arguments":{"action":"stop"}}}"#,
+        )
+        .unwrap();
+    assert_eq!(ctrl_busy["result"]["isError"], false);
+    assert_eq!(ctrl_busy["result"]["structuredContent"]["code"], "busy");
+    assert_eq!(ctrl_busy["result"]["structuredContent"]["next"], "wait_owner");
+
+    // 5. UserControl summary preserves unified guidance without duplication
+    // next alloc id: 8(observe)
+    factory.business_responses.lock().unwrap().push(Ok(
+        serde_json::json!({"id":8,"result":{
+            "ok":false,"elements":[],"truncated":false,"control_epoch":4,
+            "code":"user_control",
+            "message":aerodesk_protocol::with_interrupt_guidance("桌面控制已交还给真人。")
+        }}).to_string(),
+    ));
+    let r_uc = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"desktop_observe","arguments":{"view":"tree"}}}"#,
+        )
+        .unwrap();
+    let uc_text = r_uc["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(uc_text.matches(aerodesk_protocol::INTERRUPT_INTERACTION_GUIDANCE).count(), 1, "{uc_text}");
+
+    let _ = std::fs::remove_dir_all(&paths.root);
+}

@@ -72,6 +72,40 @@ impl DesktopBackend for SimulatedDesktop {
     ) -> LaunchAppResult {
         assert!(!disconnect.is_triggered());
         self.launches.lock().unwrap().push(request.clone());
+        if request.operation_id == "decline-request" {
+            return LaunchAppResult {
+                ok: false,
+                post_observe: None,
+                skill_hints: Vec::new(),
+                phase: ActionPhase::Failed,
+                effect: ActionEffect::None,
+                window: None,
+                reused: false,
+                control_epoch: Some(control_epoch),
+                code: Some(aerodesk_protocol::ErrorCode::UserDeclined),
+                message: Some("本人选择暂不开始，不要立即重试。".into()),
+                next: None,
+                owner: None,
+            };
+        }
+        if request.operation_id == "visible-not-foreground" {
+            let mut window = Self::window();
+            window.focused = false;
+            return LaunchAppResult {
+                ok: false,
+                post_observe: None,
+                skill_hints: Vec::new(),
+                phase: ActionPhase::Submitted,
+                effect: ActionEffect::Unverified,
+                window: Some(window),
+                reused: false,
+                control_epoch: Some(control_epoch),
+                code: None,
+                message: Some("目标窗口可见，但不在前台，请核实原窗口，不要重复启动".into()),
+                next: Some(aerodesk_protocol::NextHint::InspectTarget),
+                owner: None,
+            };
+        }
         if request.operation_id == "uncertain-window" {
             return LaunchAppResult {
                 ok: false,
@@ -304,6 +338,81 @@ fn with_simulated_pipe(
 }
 
 #[test]
+fn v45_hello_can_read_decline_and_ledger_without_losing_the_reason_or_replaying() {
+    let backend = Arc::new(SimulatedDesktop::new());
+    with_simulated_pipe(backend.clone(), |paths, client| {
+        let caller = CallerCard::new("codex", "decline-legacy", None, true);
+        let mut connection = client.connect_business(WAIT).unwrap();
+        let mut request = |id, method: &str, params| {
+            let frame = encode_jsonl_line(&IpcRequest {
+                id,
+                method: method.into(),
+                params,
+                caller: Some(caller.clone()),
+                channel: IpcChannelKind::Business,
+            }).unwrap();
+            connection.write_line(&frame).unwrap();
+            let reply: IpcResponse = decode_jsonl_line(&connection.read_line(WAIT).unwrap()).unwrap();
+            assert!(reply.error.is_none(), "{reply:?}");
+            reply.result.unwrap()
+        };
+        request(1, "hello", json!({"version":PROTOCOL_VERSION,"caller":caller}));
+        let operation = json!({"operation_id":"decline-request","app":APP});
+        let first = request(2, "desktop_launch_app", operation.clone());
+        let status = request(3, "desktop_status", json!({"operation_id":"decline-request"}));
+        for value in [&first, &status["operation"]] {
+            assert_eq!(value["effect"], "none", "{value}");
+            assert!(value["code"].is_null(), "{value}");
+            let message = value["message"].as_str().unwrap();
+            assert!(message.contains("user_declined") && message.contains("暂不"));
+        }
+        assert!(status["owner"].is_null(), "{status}");
+        connection.close();
+        let mut bridge = Bridge::start(client, paths, "decline-legacy");
+        let replay = bridge.call("desktop_launch_app", operation);
+        assert_eq!(replay["code"], "user_declined", "{replay}");
+        assert_eq!(backend.launches.lock().unwrap().len(), 1);
+        bridge
+    });
+}
+
+#[test]
+fn real_pipe_visible_launch_allows_window_check_without_relaunching_or_observing_background() {
+    let backend = Arc::new(SimulatedDesktop::new());
+    with_simulated_pipe(backend.clone(), |paths, client| {
+        let mut bridge = Bridge::start(client, paths, "visible-check");
+        let launch = json!({
+            "operation_id":"visible-not-foreground","app":APP,"post_observe":"both"
+        });
+        let reply = bridge.call_reply("desktop_launch_app", launch.clone());
+        let first = &reply["structuredContent"];
+        assert_eq!(text_only_result(&reply), *first);
+        assert_eq!(first["ok"], false, "{first}");
+        assert_eq!(first["phase"], "submitted");
+        assert_eq!(first["effect"], "unverified");
+        assert_eq!(first["window"]["window_id"], WINDOW_ID);
+        assert_eq!(first["window"]["focused"], false);
+        assert!(first["post_observe"].is_null());
+        assert_eq!(backend.observed.load(Ordering::SeqCst), 0);
+        let windows = bridge.call("desktop_windows", json!({"query":APP}));
+        assert_eq!(windows["ok"], true, "{windows}");
+        let status = bridge.call("desktop_status", json!({"operation_id":"visible-not-foreground"}));
+        let evidence = &status["operation"]["evidence"];
+        assert_eq!(evidence["check"], "window_visible_unfocused", "{status}");
+        assert_eq!(evidence["matched"], false);
+        assert!(status.get("pending_operations").is_none(), "{status}");
+        let replay = bridge.call("desktop_launch_app", launch);
+        assert_eq!(replay["phase"], "submitted", "{replay}");
+        assert!(replay["window"].is_null());
+        assert_eq!(backend.launches.lock().unwrap().len(), 1);
+        assert!(backend.rebinds.lock().unwrap().is_empty());
+        let released = bridge.call("desktop_control", json!({"action":"release"}));
+        assert_eq!(released["ok"], true, "{released}");
+        bridge
+    });
+}
+
+#[test]
 fn real_pipe_unknown_launch_resumes_on_the_original_connection_without_replaying() {
     let backend = Arc::new(SimulatedDesktop::new());
     with_simulated_pipe(backend.clone(), |paths, client| {
@@ -314,6 +423,14 @@ fn real_pipe_unknown_launch_resumes_on_the_original_connection_without_replaying
         let launch = json!({"operation_id":"uncertain-window","app":APP});
         let first = bridge.call("desktop_launch_app", launch.clone());
         assert_eq!(first["phase"], "unknown", "{first}");
+        let paused = bridge.call_reply("desktop_windows", json!({"query":APP}));
+        let reason = text_only_result(&paused);
+        assert_eq!(reason["code"], "session_paused", "{paused}");
+        assert_eq!(reason["owner"]["pause_reason"], "unknown_in_flight");
+        let summary = paused["content"][0]["text"].as_str().unwrap();
+        assert!(summary.contains("resume") && !summary.contains("猫猫连线"), "{summary}");
+        assert_ne!(reason["ok"], true);
+        assert_eq!(backend.launches.lock().unwrap().len(), 1);
         let mut other = Bridge::start(client, paths, "fixture-resume");
         let blocked = other.call("desktop_observe", query.clone());
         assert_eq!(blocked["ok"], false, "{blocked}");

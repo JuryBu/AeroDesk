@@ -120,21 +120,9 @@ pub(super) fn launch(
         );
     }
     if let Some(window) = existing.first().filter(|_| request.reuse_existing) {
-        let result = activate_existing(window, epoch, allowed);
-        if result.ok
-            && (!allowed()
-                || !Target::foreground().ok().is_some_and(|fresh| {
-                    fresh.window.window_id == window.window.window_id
-                        && matches_window(&fresh, &app, None)
-                }))
-        {
-            return unknown(
-                epoch,
-                ActionEffect::Unverified,
-                "切换后未核实原商店应用窗口，请检查前台",
-            );
-        }
-        return result;
+        return activate_existing(window, epoch, timeout, allowed, |fresh| {
+            matches_window(fresh, &app, None)
+        });
     }
     let origin = window_wait::Origin::capture();
     let selected = app.clone();

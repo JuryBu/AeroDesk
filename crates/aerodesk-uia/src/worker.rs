@@ -152,7 +152,7 @@ fn exchange_ipc(
     input: &mut impl Write,
     output: &mut impl BufRead,
     query: &Query,
-    mut approve: impl FnMut() -> Option<Instant>,
+    mut approve: impl FnMut(WriteStage) -> Option<Instant>,
 ) -> io::Result<Reply> {
     let write_request = query.write_request();
     let can_focus = matches!(query, Query::Control { action, .. } if action == "set_value");
@@ -169,7 +169,7 @@ fn exchange_ipc(
                 if write_request != Some(request_id) || !in_order {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
-                let remaining = approve()
+                let remaining = approve(stage)
                     .and_then(|deadline| deadline.checked_duration_since(Instant::now()))
                     .filter(|remaining| !remaining.is_zero());
                 send(
@@ -187,7 +187,17 @@ fn exchange_ipc(
             {
                 return Err(io::ErrorKind::InvalidData.into());
             }
-            reply => return Ok(reply),
+            reply => {
+                return match (query, &reply) {
+                    (_, Reply::Rejected(_))
+                    | (Query::Ping, Reply::Ready)
+                    | (Query::Inspect { .. }, Reply::Snapshot(_))
+                    | (Query::Read { .. }, Reply::Text(_))
+                    | (Query::Control { .. }, Reply::Controlled(_))
+                    | (Query::Probe { .. }, Reply::Probed(_)) => Ok(reply),
+                    _ => Err(io::ErrorKind::InvalidData.into()),
+                };
+            }
         }
     }
 }
@@ -248,10 +258,10 @@ fn serve_worker(input: &mut impl BufRead, output: &mut impl Write) -> Result<(),
                             expect.as_ref(),
                             |stage| match request_write(input, output, request_id, stage) {
                                 Ok(Some(deadline)) => Ok(deadline),
-                                Ok(None) => Err(unknown("控件写入未获许可或许可已超时")),
+                                Ok(None) => Err("busy:控件写入未获许可或许可已超时".into()),
                                 Err(error) => {
                                     write_io_error = Some(error);
-                                    Err(unknown("控件写入许可通信中断"))
+                                    Err("控件写入许可通信中断".into())
                                 }
                             },
                         )
@@ -286,11 +296,43 @@ fn job() -> windows::core::Result<OwnedHandle> {
 }
 
 enum ExchangeEvent {
-    WriteReady(SyncSender<Option<Instant>>),
+    WriteReady(WriteStage, SyncSender<Option<Instant>>),
     Finished(Reply),
 }
 
 type Exchange = (Query, SyncSender<io::Result<ExchangeEvent>>);
+
+#[derive(Default)]
+struct Permits {
+    offered: Option<WriteStage>,
+}
+
+impl Permits {
+    fn forward(
+        &mut self,
+        stage: WriteStage,
+        deadline: Option<Instant>,
+        decision: &SyncSender<Option<Instant>>,
+    ) -> Result<(), String> {
+        decision.try_send(deadline).map_err(|_| "控件进程已断开")?;
+        if deadline.is_some() {
+            self.offered = Some(stage);
+        }
+        Ok(())
+    }
+
+    fn lost_reply(&self, reason: &str) -> String {
+        match self.offered {
+            None => format!("stale_ref:控件核验未完成，未发出操作许可，请重新观察：{reason}"),
+            Some(WriteStage::Focus) => unknown(format!(
+                "焦点可能已改变，未发出执行许可，本次未提交内容写入。请查原操作号和当前目标：{reason}"
+            )),
+            Some(WriteStage::Execute) => unknown(format!(
+                "执行许可可能已发出，无法确认动作效果。请查原操作号和当前目标，不要重放：{reason}"
+            )),
+        }
+    }
+}
 
 fn approval_deadline(
     deadline: Instant,
@@ -405,9 +447,10 @@ impl Process {
                 .name("uia-ipc".into())
                 .spawn(move || {
                     for (query, sink) in incoming {
-                        let result = exchange_ipc(&mut input, &mut output, &query, || {
+                        let result = exchange_ipc(&mut input, &mut output, &query, |stage| {
                             let (decision, approval) = mpsc::sync_channel(1);
-                            sink.send(Ok(ExchangeEvent::WriteReady(decision))).ok()?;
+                            sink.send(Ok(ExchangeEvent::WriteReady(stage, decision)))
+                                .ok()?;
                             approval.recv().ok().flatten()
                         })
                         .map(ExchangeEvent::Finished);
@@ -442,6 +485,7 @@ impl Process {
         timeout: Duration,
         interrupt: &WorkerInterrupt,
         active: Option<&dyn Fn() -> bool>,
+        permits: &mut Permits,
     ) -> Result<Reply, String> {
         let deadline = Instant::now().checked_add(timeout).ok_or(TIMED_OUT)?;
         if active.is_some_and(|check| !check()) {
@@ -472,12 +516,12 @@ impl Process {
                 remaining
             };
             match receiver.recv_timeout(wait) {
-                Ok(Ok(ExchangeEvent::WriteReady(decision))) => {
+                Ok(Ok(ExchangeEvent::WriteReady(stage, decision))) => {
                     let approval = approval_deadline(deadline, active, || {
                         let slot = interrupt.lock();
                         slot.revision == revision && slot.active.is_some()
                     });
-                    decision.try_send(approval).map_err(|_| "控件进程已断开")?;
+                    permits.forward(stage, approval, &decision)?;
                     if approval.is_none() {
                         let reason = if Instant::now() >= deadline {
                             TIMED_OUT
@@ -596,20 +640,25 @@ impl Worker {
         timeout: Duration,
         active: Option<&dyn Fn() -> bool>,
     ) -> Result<Reply, String> {
-        let reply = self.process.as_mut().ok_or("控件进程未创建")?.call(
-            query,
-            timeout,
-            &self.interrupt,
-            active,
-        );
-        if self.interrupt.lock().active.is_none() {
-            self.reset();
-            return Err(INTERRUPTED.into());
-        }
+        let uses_ref = matches!(&query, Query::Read { .. } | Query::Control { .. });
+        let mut permits = Permits::default();
+        let reply = match self.process.as_mut() {
+            Some(process) => process.call(query, timeout, &self.interrupt, active, &mut permits),
+            None => Err("控件进程未创建".into()),
+        };
+        let reply = if self.interrupt.lock().active.is_none() {
+            Err(INTERRUPTED.into())
+        } else {
+            reply
+        };
         if reply.is_err() {
             self.reset();
         }
-        reply
+        if uses_ref {
+            reply.map_err(|reason| permits.lost_reply(&reason))
+        } else {
+            reply
+        }
     }
 
     fn call(&mut self, query: Query, timeout: Duration) -> Result<Reply, String> {
@@ -694,9 +743,12 @@ impl Worker {
     ) -> Result<Evidence, String> {
         let (action, value) = operation;
         if timeout.is_zero() {
-            return Err(unknown("控件操作预算已用完"));
+            return Err("busy:控件操作预算已用完，未发出操作许可".into());
         }
-        if !self.has_live_process().map_err(unknown)? {
+        if !self
+            .has_live_process()
+            .map_err(|reason| Permits::default().lost_reply(&reason))?
+        {
             return Err(STALE_REF.into());
         }
         let target = self
@@ -710,23 +762,17 @@ impl Worker {
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |number| {
                     number.checked_add(1)
                 })
-                .map_err(|_| unknown("控件请求编号耗尽"))?,
+                .map_err(|_| "failed_no_effect:控件请求编号耗尽，未发出操作许可")?,
             target,
             action: action.into(),
             value: value.map(str::to_owned),
             before: before.cloned(),
             expect: expect.cloned(),
         };
-        match self
-            .exchange(query, timeout, Some(active))
-            .map_err(unknown)?
-        {
+        match self.exchange(query, timeout, Some(active))? {
             Reply::Controlled(evidence) => Ok(evidence),
             Reply::Rejected(reason) => Err(reason),
-            _ => {
-                self.reset();
-                Err(unknown("控件动作响应异常"))
-            }
+            _ => unreachable!("exchange_ipc 核对了动作响应类型"),
         }
     }
 
@@ -736,19 +782,17 @@ impl Worker {
         timeout: Duration,
     ) -> Result<UiElementSummary, String> {
         if timeout.is_zero() {
-            return Err(unknown("控件探测预算已用完"));
+            return Err("busy:控件探测预算已用完".into());
         }
-        self.ensure_process().map_err(unknown)?;
+        let unavailable = |reason| format!("busy:控件探测未完成：{reason}");
+        self.ensure_process().map_err(unavailable)?;
         match self
             .exchange(Query::Probe { point }, timeout, None)
-            .map_err(unknown)?
+            .map_err(unavailable)?
         {
             Reply::Probed(summary) => Ok(summary),
             Reply::Rejected(reason) => Err(reason),
-            _ => {
-                self.reset();
-                Err(unknown("控件探测响应异常"))
-            }
+            _ => unreachable!("exchange_ipc 核对了探测响应类型"),
         }
     }
 }
@@ -794,6 +838,47 @@ mod tests {
     }
 
     #[test]
+    fn lost_reply_uses_the_last_positive_permit_forwarded() {
+        let mut permits = Permits::default();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let deadline = Some(Instant::now() + Duration::from_secs(5));
+        assert!(permits.lost_reply(TIMED_OUT).starts_with("stale_ref:"));
+        permits.forward(WriteStage::Focus, None, &sender).unwrap();
+        assert_eq!(receiver.try_recv().unwrap(), None);
+        assert!(permits.lost_reply(INTERRUPTED).starts_with("stale_ref:"));
+
+        permits
+            .forward(WriteStage::Focus, deadline, &sender)
+            .unwrap();
+        assert_eq!(receiver.try_recv().unwrap(), deadline);
+        permits.forward(WriteStage::Execute, None, &sender).unwrap();
+        assert_eq!(receiver.try_recv().unwrap(), None);
+        let focus_only = permits.lost_reply(INTERRUPTED);
+        assert!(focus_only.starts_with("unknown:"));
+        assert!(focus_only.contains("焦点可能已改变"));
+        assert!(focus_only.contains("未发出执行许可"));
+
+        permits
+            .forward(WriteStage::Execute, deadline, &sender)
+            .unwrap();
+        assert_eq!(receiver.try_recv().unwrap(), deadline);
+        let after_execute = permits.lost_reply(TIMED_OUT);
+        assert!(after_execute.starts_with("unknown:"));
+        assert!(!after_execute.contains("未提交内容写入"));
+    }
+
+    #[test]
+    fn disconnected_permit_receiver_has_not_received_permission() {
+        let mut permits = Permits::default();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        drop(receiver);
+        assert!(permits
+            .forward(WriteStage::Execute, Some(Instant::now()), &sender)
+            .is_err());
+        assert!(permits.lost_reply(INTERRUPTED).starts_with("stale_ref:"));
+    }
+
+    #[test]
     fn wrong_request_and_read_only_queries_never_receive_write_approval() {
         let cases = [
             (control_query(8, "invoke"), 7, WriteStage::Execute),
@@ -813,7 +898,7 @@ mod tests {
             let mut replies = Vec::new();
             send(&mut replies, &Reply::WriteReady { request_id, stage }).unwrap();
             let mut outgoing = Vec::new();
-            let result = exchange_ipc(&mut outgoing, &mut replies.as_slice(), &query, || {
+            let result = exchange_ipc(&mut outgoing, &mut replies.as_slice(), &query, |_| {
                 panic!("不应请求写入许可")
             });
             assert!(result.is_err());
@@ -835,7 +920,7 @@ mod tests {
                 &mut Vec::new(),
                 &mut replies.as_slice(),
                 &control_query(8, action),
-                || panic!("不应请求写入许可"),
+                |_| panic!("不应请求写入许可"),
             );
             assert_eq!(result.is_ok(), ok);
         }
@@ -857,7 +942,7 @@ mod tests {
             &mut Vec::new(),
             &mut replies.as_slice(),
             &control_query(9, "set_value"),
-            || Some(Instant::now() + Duration::from_secs(5)),
+            |_| Some(Instant::now() + Duration::from_secs(5)),
         );
         assert!(result.is_err());
     }
@@ -884,7 +969,7 @@ mod tests {
             &mut outgoing,
             &mut replies.as_slice(),
             &control_query(9, "invoke"),
-            || {
+            |_| {
                 active.set(false);
                 approval_deadline(deadline, Some(&check), || true)
             },
@@ -916,7 +1001,7 @@ mod tests {
                 &mut outgoing,
                 &mut replies.as_slice(),
                 &control_query(9, "set_value"),
-                || {
+                |_| {
                     checks += 1;
                     (!takeover || checks == 1).then(|| Instant::now() + Duration::from_secs(5))
                 },
@@ -954,7 +1039,7 @@ mod tests {
                 &mut outgoing,
                 &mut replies.as_slice(),
                 &control_query(10, "select"),
-                || Some(expired),
+                |_| Some(expired),
             ),
             Ok(Reply::Rejected(_))
         ));
@@ -1017,7 +1102,7 @@ mod tests {
             &mut outgoing,
             &mut replies.as_slice(),
             &control_query(11, "invoke"),
-            || Some(Instant::now() + Duration::from_secs(5)),
+            |_| Some(Instant::now() + Duration::from_secs(5)),
         );
         assert!(result.is_err());
         let decision = sent_decision(&outgoing);

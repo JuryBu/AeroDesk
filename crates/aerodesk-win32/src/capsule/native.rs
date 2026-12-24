@@ -483,7 +483,7 @@ impl Pane {
         self.verify(true)?;
         if self.accepts_click {
             if !self.request_visible(stage) {
-                return Err("user_control:开跑请求未能保持完整可见，未接管电脑。请继续不占用桌面的工作。".into());
+                return Err("approval_unavailable:开跑请求未能保持完整可见，未接管电脑。请继续不占用桌面的工作。".into());
             }
             self.next_check
                 .set(Some(Instant::now() + Duration::from_millis(200)));
@@ -561,7 +561,7 @@ impl Window {
                 .is_none_or(|next| Instant::now() >= next);
             if relayout || due {
                 if !pane.request_visible("waiting") {
-                    return Err("user_control:开始请求被遮挡或换屏，取消本次自动开始".into());
+                    return Err("approval_unavailable:开始请求被遮挡或换屏，取消本次自动开始".into());
                 }
                 pane.next_check
                     .set(Some(Instant::now() + Duration::from_millis(200)));

@@ -16,7 +16,7 @@ const READY_BUDGET: Duration = Duration::from_secs(2);
 const SETTLE: Duration = Duration::from_millis(250);
 const RETURN_FOR: Duration = Duration::from_secs(3);
 const FOLD_AFTER: Duration = Duration::from_secs(6);
-pub(crate) const DECLINED: &str = "user_control:本人选择暂不开始，未接管电脑。仅拒绝这次桌面请求，请继续不占用桌面的工作，不要立即重试。";
+pub(crate) const DECLINED: &str = "user_declined:本人选择暂不开始，未接管电脑。仅拒绝这次桌面请求，请继续不占用桌面的工作，不要立即重试。";
 
 #[derive(Clone, Copy)]
 pub struct VisualOptions {
@@ -220,16 +220,18 @@ fn wait_for(
 ) -> Response {
     loop {
         if !allowed() {
-            return Err("user_control:开跑请求已失效，本次不操作".into());
+            return Err("session_ended:开跑请求已失效，本次不操作".into());
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err("user_control:等待屏幕提示或本人确认超时，已取消".into());
+            return Err("approval_unavailable:等待屏幕提示或本人确认超时，未开始操作".into());
         }
         match reply.recv_timeout(remaining.min(Duration::from_millis(20))) {
             Ok(response) if allowed() && Instant::now() < deadline => return response,
-            Ok(_) => return Err("user_control:确认已失效，本次不操作".into()),
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Err("屏幕提示已关闭".into()),
+            Ok(_) => return Err("approval_unavailable:确认已失效，本次不操作".into()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("approval_unavailable:屏幕提示已关闭，未开始操作".into())
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
@@ -404,7 +406,7 @@ impl OverlayHost {
             .ok_or("没有有效的本次开跑请求")?;
         let takeover = self.takeover_epoch.load(Ordering::Acquire);
         if takeover != 0 && epoch <= takeover {
-            return Err("user_control:本次控制已经交还，不能继续旧操作".into());
+            return Err("session_ended:本次控制已经交还，不能继续旧操作".into());
         }
         if takeover != 0 {
             ticket.ask = true;
@@ -421,7 +423,7 @@ impl OverlayHost {
         let ticket = self.ticket(epoch)?;
         let allowed = || self.allowed(epoch) && valid() && !ticket.disconnect.is_triggered();
         if !allowed() {
-            return Err("user_control:请求已中止，未接管电脑".into());
+            return Err("session_ended:请求已中止，未接管电脑".into());
         }
         if !ticket.ask {
             return Ok(None);
@@ -431,16 +433,16 @@ impl OverlayHost {
         let reply = {
             let current = self.current.lock().map_err(|_| "提示状态异常")?;
             if !current.current(epoch) || !self.allowed(epoch) {
-                return Err("user_control:请求已撤销".into());
+                return Err("session_ended:请求已撤销".into());
             }
             self.surface
                 .show(ticket.view.clone(), false, None, deadline)?
         };
         let result = wait_for(reply, deadline, allowed).map_err(|reason| {
             if !self.allowed(epoch) || !valid() {
-                "user_control:等待开跑期间控制已撤回，未接管电脑".to_owned()
+                "session_ended:等待开跑期间控制已撤回，未接管电脑".to_owned()
             } else if ticket.disconnect.is_triggered() {
-                "开跑请求已断线，未接管电脑".to_owned()
+                "session_ended:开跑请求已断线，未接管电脑".to_owned()
             } else {
                 reason
             }
@@ -454,11 +456,11 @@ impl OverlayHost {
             saved.view.expanded = result.expanded;
             saved.auto_fold &= !result.toggled;
             if ticket.view.countdown.is_none() && !result.approval.is_some_and(Approval::explicit) {
-                return Err("user_control:接管后需要本人明确同意".into());
+                return Err("approval_unavailable:接管后需要本人明确同意".into());
             }
             Ok(result.approval)
         } else {
-            Err("user_control:本次确认已经失效".into())
+            Err("session_ended:本次确认已经失效".into())
         }
     }
 
@@ -472,14 +474,14 @@ impl OverlayHost {
         ticket.view.phase = Phase::Active;
         let allowed = || self.allowed(epoch) && valid() && !ticket.disconnect.is_triggered();
         if !allowed() {
-            return Err("控制已交还".into());
+            return Err("session_ended:控制已交还".into());
         }
         self.surface.ensure()?;
         let deadline = Instant::now() + READY_BUDGET;
         let reply = {
             let mut current = self.current.lock().map_err(|_| "提示状态异常")?;
             if !current.current(epoch) || !self.allowed(epoch) {
-                return Err("本次控制已失效".into());
+                return Err("session_ended:本次控制已失效".into());
             }
             let reply = self.surface.show(
                 ticket.view.clone(),

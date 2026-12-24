@@ -169,7 +169,7 @@ impl Active {
             if cancel.load(Ordering::Acquire) || control.epoch.load(Ordering::Acquire) != epoch {
                 return Err(handoff
                     .diagnostic("亮边前")
-                    .unwrap_or_else(|| "控制已交还".into()));
+                    .unwrap_or_else(|| "session_ended:控制已交还".into()));
             }
             let fault_epoch = control.fault_epoch.clone();
             let notice = handoff.clone();
