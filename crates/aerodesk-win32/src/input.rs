@@ -42,8 +42,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 mod cause;
 mod gestures;
+mod pump;
 pub(crate) use cause::StopCause;
 pub(crate) use gestures::{gesture, Gesture};
+use pump::{run_message_pump, Channel, Fault};
 
 use aerodesk_protocol::DEFAULT_EMERGENCY_HOTKEY as DEFAULT_HOTKEY;
 const HOTKEY_ID: i32 = 1;
@@ -52,7 +54,6 @@ const HID_GENERIC: u16 = 1;
 const INPUT_USAGES: [u16; 2] = [2, 6];
 const RAW_DEVICE_SIZE: u32 = size_of::<RAWINPUTDEVICE>() as u32;
 const WAIT_MS: u32 = 40;
-const STALE_MS: u64 = 400;
 const YIELD_MS: u64 = 80;
 const START_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -110,9 +111,13 @@ impl Monitor {
     }
 
     fn stop(&self) {
+        self.stop_with(StopCause::MonitorFault);
+    }
+
+    fn stop_with(&self, cause: StopCause) {
         self.stopped.store(true, Ordering::Release);
         if !self.cancel.swap(true, Ordering::AcqRel) && self.ready.load(Ordering::Acquire) {
-            (self.notify)(StopCause::MonitorFault);
+            (self.notify)(cause);
         }
         self.wake_threads();
     }
@@ -123,16 +128,6 @@ impl Monitor {
 
     fn elapsed_ms(&self) -> u64 {
         self.started.elapsed().as_millis() as u64
-    }
-
-    fn healthy(&self) -> bool {
-        self.pulses
-            .iter()
-            .skip(usize::from(!self.hooks_live.load(Ordering::Acquire)))
-            .all(|pulse| {
-                let last = pulse.load(Ordering::Acquire);
-                self.elapsed_ms().saturating_sub(last) <= STALE_MS
-            })
     }
 
     fn yield_to_input(&self) -> bool {
@@ -150,18 +145,13 @@ impl Monitor {
         if !self.ready.load(Ordering::Acquire) {
             return Err("键鼠接管监视尚未就绪".into());
         }
-        if !self.healthy() {
-            self.stop();
-            return Err("键鼠接管监视失去响应".into());
-        }
         if self.stopped() {
-            self.stop();
             return Err("本次桌面输入已停止".into());
         }
         if !self.yield_to_input() {
             return Err("busy:正在手动使用键鼠，先让出当前动作，请重新观察目标".into());
         }
-        Ok(())
+        self.check_pulses(self.elapsed_ms())
     }
 }
 
@@ -175,7 +165,7 @@ impl InputGuard {
         let Ok(_writer) = self.monitor.writer.try_lock() else {
             return false;
         };
-        self.monitor.ready.load(Ordering::Acquire) && !self.monitor.stopped() && commit()
+        self.monitor.can_write() && commit()
     }
 
     pub fn start(
@@ -207,7 +197,7 @@ impl InputGuard {
                 any_input,
                 started: Instant::now(),
                 pulses: [AtomicU64::new(0), AtomicU64::new(0)],
-                hooks_live: AtomicBool::new(any_input),
+                hooks_live: AtomicBool::new(false),
                 yield_until: AtomicU64::new(0),
                 writer: Mutex::new(()),
             });
@@ -230,7 +220,7 @@ impl InputGuard {
             let (hooks, hooks_ready) = spawn_monitor(
                 &guard.monitor,
                 "aerodesk-input-hooks",
-                0,
+                Channel::Hooks,
                 Hooks::install,
                 |_| true,
             )?;
@@ -240,7 +230,7 @@ impl InputGuard {
         let (raw, raw_ready) = spawn_monitor(
             &guard.monitor,
             "aerodesk-input-raw",
-            1,
+            Channel::Raw,
             move || RawMonitor::install(hotkey, any_input),
             RawMonitor::registered,
         )?;
@@ -271,12 +261,12 @@ impl InputGuard {
 
     pub(crate) fn watch_after_approval(&mut self) -> Result<(), String> {
         if self.monitor.any_input {
-            return Ok(());
+            return self.monitor.check();
         }
         let (hooks, ready) = spawn_monitor(
             &self.monitor,
             "aerodesk-input-yield",
-            0,
+            Channel::Hooks,
             Hooks::install,
             |_| true,
         )?;
@@ -284,25 +274,47 @@ impl InputGuard {
         ready
             .recv_timeout(START_TIMEOUT)
             .map_err(|error| format!("输入让行监视未能启动：{error}"))??;
-        self.monitor.hooks_live.store(true, Ordering::Release);
-        Ok(())
+        self.monitor.check()
     }
 }
 
-pub(crate) fn yield_before_action() -> bool {
+pub(crate) fn yield_before_action() -> Result<(), String> {
     let monitor = match ACTIVE.lock() {
         Ok(active) => active.upgrade(),
-        Err(_) => return false,
+        Err(_) => return Err("monitor_fault:键鼠监视状态不可读".into()),
     };
-    monitor.is_none_or(|monitor| monitor.yield_to_input())
+    monitor.map_or(Ok(()), |monitor| monitor.check())
+}
+
+pub(crate) fn write_permit(cancel: &AtomicBool) -> impl Fn() -> bool {
+    monitor_permit(active_monitor(cancel).ok())
+}
+
+fn monitor_permit(monitor: Option<Arc<Monitor>>) -> impl Fn() -> bool {
+    let monitor = monitor.as_ref().map(Arc::downgrade).unwrap_or_default();
+    let revoked = AtomicBool::new(false);
+    move || {
+        if !monitor.upgrade().is_some_and(|current| current.can_write()) {
+            revoked.store(true, Ordering::Release);
+        }
+        !revoked.load(Ordering::Acquire)
+    }
 }
 
 impl Drop for InputGuard {
     fn drop(&mut self) {
         self.monitor.cancel.store(true, Ordering::Release);
         self.monitor.stop();
-        for thread in take(&mut self.threads) {
-            let _ = thread.join();
+        let deadline = Instant::now() + Duration::from_millis(120);
+        for worker in take(&mut self.threads) {
+            while !worker.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+            if worker.is_finished() {
+                let _ = worker.join();
+            } else {
+                eprintln!("[aerodesk-input] monitor_exit_pending channel={:?}", worker.thread().name());
+            }
         }
     }
 }
@@ -337,7 +349,7 @@ pub fn type_text(
         },
         target_is_current,
         |batch| {
-            let accepted = guarded_send(batch, &connected, |events| unsafe {
+            let accepted = guarded_send(batch, || monitor.can_write() && connected(), |events| unsafe {
                 SendInput(events, size_of::<INPUT>() as i32) as usize
             });
             check_release(batch.len() == 1, accepted, || monitor.stop())
@@ -419,7 +431,7 @@ fn write_segments(
     let check = &mut |submitted: bool| {
         check().map_err(|reason| {
             if submitted && reason.starts_with("busy:") {
-                "unknown:已提交输入，随后有手动操作，请先核实原输入".to_owned()
+                "unknown:已提交输入，随后监视或手动输入状态变化，请先核实原输入".to_owned()
             } else {
                 reason
             }
@@ -508,7 +520,7 @@ fn thread_desktop() -> Result<HDESK, String> {
         .map_err(|error| format!("无法查询线程所在的桌面：{error}"))
 }
 
-fn is_input_desktop(desktop: HDESK) -> bool {
+fn check_input_desktop(desktop: HDESK) -> Result<(), Fault> {
     let mut receiving = 0i32;
     unsafe {
         GetUserObjectInformationW(
@@ -519,8 +531,16 @@ fn is_input_desktop(desktop: HDESK) -> bool {
             None,
         )
     }
-    .is_ok()
-        && receiving != 0
+    .map_err(|error| Fault::DesktopQuery(error.code().0 as u32))?;
+    if receiving == 0 {
+        Err(Fault::DesktopSwitched)
+    } else {
+        Ok(())
+    }
+}
+
+fn is_input_desktop(desktop: HDESK) -> bool {
+    check_input_desktop(desktop).is_ok()
 }
 
 fn modifiers_down() -> bool {
@@ -534,7 +554,7 @@ type Readiness = Receiver<Result<(), String>>;
 fn spawn_monitor<Resource>(
     monitor: &Arc<Monitor>,
     name: &str,
-    channel: usize,
+    channel: Channel,
     install: impl FnOnce() -> Result<Resource, String> + Send + 'static,
     registered: impl Fn(&Resource) -> bool + Send + 'static,
 ) -> Result<(JoinHandle<()>, Readiness), String> {
@@ -563,9 +583,14 @@ fn spawn_monitor<Resource>(
                 }
             };
             let _stop_on_exit = StopOnExit(&monitor);
-            monitor.pulses[channel].store(monitor.elapsed_ms(), Ordering::Release);
+            monitor.pulses[channel as usize].store(monitor.elapsed_ms(), Ordering::Release);
+            if channel == Channel::Hooks {
+                monitor.hooks_live.store(true, Ordering::Release);
+            }
             if ready_tx.send(Ok(())).is_ok() {
-                run_message_pump(&monitor, channel, desktop, || registered(&resource));
+                if let Err(fault) = run_message_pump(&monitor, channel, desktop, || registered(&resource)) {
+                    monitor.stop_with(StopCause::PumpFault(channel, fault));
+                }
             }
         })
         .map_err(|error| format!("无法启动 {name}：{error}"))?;
@@ -577,36 +602,6 @@ struct StopOnExit<'monitor>(&'monitor Monitor);
 impl Drop for StopOnExit<'_> {
     fn drop(&mut self) {
         self.0.stop();
-    }
-}
-
-fn run_message_pump(
-    monitor: &Monitor,
-    channel: usize,
-    desktop: HDESK,
-    registered: impl Fn() -> bool,
-) {
-    while !monitor.stopped() && is_input_desktop(desktop) && registered() {
-        if monitor.ready.load(Ordering::Acquire) && !monitor.healthy() {
-            return;
-        }
-        monitor.pulses[channel].store(monitor.elapsed_ms(), Ordering::Release);
-        let handles = [raw(&monitor.quit)];
-        let wait = unsafe {
-            MsgWaitForMultipleObjectsEx(Some(&handles), WAIT_MS, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
-        };
-        if wait.0 != WAIT_OBJECT_0.0 + 1 && wait != WAIT_TIMEOUT {
-            return;
-        }
-        let mut message = MSG::default();
-        while !monitor.stopped()
-            && unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool()
-        {
-            if message.message == WM_QUIT {
-                return;
-            }
-            unsafe { DispatchMessageW(&message) };
-        }
     }
 }
 
@@ -868,7 +863,7 @@ unsafe extern "system" fn raw_window_proc(
     } else if message == WM_NCDESTROY {
         let _ = CALLBACK_MONITOR.try_with(|slot| {
             if let Some(monitor) = slot.get() {
-                monitor.stop();
+                monitor.stop_with(StopCause::PumpFault(Channel::Raw, Fault::WindowClosed));
             }
         });
     }
@@ -1195,6 +1190,23 @@ mod tests {
 
     #[test]
     fn physical_jitter_only_yields_and_hotkey_latches_once_without_a_desktop() {
+        let (monitor, receiver) = test_monitor();
+        monitor.interrupt(StopCause::StartupStamp(1));
+        monitor.interrupt(StopCause::HeldInput);
+        assert_eq!(monitor.yield_until.load(Ordering::Acquire), 0);
+        monitor.interrupt(StopCause::MouseHook);
+        assert!(monitor.yield_until.load(Ordering::Acquire) >= YIELD_MS);
+        assert!(!monitor.stopped());
+        assert!(receiver.try_recv().is_err());
+        monitor.interrupt(StopCause::Emergency);
+        monitor.interrupt(StopCause::Emergency);
+        assert!(monitor.stopped());
+        assert!(!monitor.yield_to_input());
+        assert_eq!(receiver.try_recv().unwrap(), StopCause::Emergency);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    pub(super) fn test_monitor() -> (Monitor, Receiver<StopCause>) {
         let (sender, receiver) = mpsc::channel();
         let monitor = Monitor {
             cancel: Arc::new(AtomicBool::new(false)),
@@ -1213,19 +1225,23 @@ mod tests {
             yield_until: AtomicU64::new(0),
             writer: Mutex::new(()),
         };
-        monitor.interrupt(StopCause::StartupStamp(1));
-        monitor.interrupt(StopCause::HeldInput);
-        assert_eq!(monitor.yield_until.load(Ordering::Acquire), 0);
-        monitor.interrupt(StopCause::MouseHook);
-        assert!(monitor.yield_until.load(Ordering::Acquire) >= YIELD_MS);
-        assert!(!monitor.stopped());
-        assert!(receiver.try_recv().is_err());
+        (monitor, receiver)
+    }
+
+    #[test]
+    fn a_failed_write_check_never_rearms_the_same_action() {
+        let (monitor, _receiver) = test_monitor();
+        let monitor = Arc::new(monitor);
+        let permit = monitor_permit(Some(monitor.clone()));
+        assert!(!permit());
+        monitor.hooks_live.store(true, Ordering::Release);
+        assert!(!permit());
+        let next = monitor_permit(Some(monitor.clone()));
+        assert!(next());
+        assert_eq!(Arc::strong_count(&monitor), 1);
         monitor.interrupt(StopCause::Emergency);
-        monitor.interrupt(StopCause::Emergency);
-        assert!(monitor.stopped());
-        assert!(!monitor.yield_to_input());
-        assert_eq!(receiver.try_recv().unwrap(), StopCause::Emergency);
-        assert!(receiver.try_recv().is_err());
+        assert!(!next());
+        assert!(!monitor_permit(None)());
     }
 
     #[test]

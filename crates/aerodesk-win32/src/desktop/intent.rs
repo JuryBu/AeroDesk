@@ -11,12 +11,17 @@ mod conversation;
 #[cfg(test)]
 mod tests;
 
+const POINT_DRIFT: &str = "probe-drift";
+const POINT_DRIFT_REASON: &str = "stale_ref:复核时目标控件已换代，请重新观察目标窗口";
+pub(super) const PROBE_BUDGET: Duration = Duration::from_millis(450);
+
 #[derive(PartialEq, Eq)]
 pub(super) struct Inspection {
     source: String,
     action: &'static str,
     target: Option<ResolvedTarget>,
     identity: Option<(String, String, [i32; 4])>,
+    pub(super) pointed: Option<UiElementSummary>,
     pub(super) info: StepTargetInfo,
 }
 
@@ -33,13 +38,72 @@ impl Inspection {
             && self.info.critical_action.is_none()
     }
 
-    pub(super) fn same_control(&self, live: &UiElementSummary) -> bool {
+    pub(super) fn same_control(&self, live: &UiElementSummary, repeat: bool) -> bool {
+        if let Some(pointed) = &self.pointed {
+            return stable_point(live) && same_point_before_press(pointed, live, repeat);
+        }
         self.identity.as_ref().is_some_and(|(role, name, bounds)| {
             live.role == *role
                 && live.bounds == *bounds
                 && (live.name == *name || (live.editable && live.name.is_empty()))
         })
     }
+}
+
+fn same_point_before_press(before: &UiElementSummary, live: &UiElementSummary, repeat: bool) -> bool {
+    if !repeat || !matches!(before.role.as_str(), "ListItem" | "TreeItem" | "DataItem")
+        || before.element_ref.snapshot_id != "probe"
+        || !before.element_ref.element_id.starts_with("unbound-")
+    {
+        return before == live;
+    }
+    let mut expected = before.clone();
+    expected.focused = live.focused;
+    expected.selected = live.selected;
+    expected == *live
+}
+
+pub(super) fn stable_point(item: &UiElementSummary) -> bool {
+    item.element_ref.snapshot_id != POINT_DRIFT
+}
+
+pub(super) fn probe_control_key<'item>(
+    item: &'item UiElementSummary,
+    window_id: &str,
+) -> Option<&'item str> {
+    let reference = &item.element_ref;
+    if reference.snapshot_id != "probe" {
+        return None;
+    }
+    let (window, identities) = reference
+        .element_id
+        .strip_prefix("unbound-")?
+        .split_once('/')?;
+    let (root, leaf) = identities.split_once('/')?;
+    let top = match window_id.split_once("-h") {
+        Some((frame, child)) => {
+            let (pid, started) = child.split_once('-')?;
+            if u32::from_str_radix(pid, 16).ok()? == 0 || u64::from_str_radix(started, 16).ok()? == 0 {
+                return None;
+            }
+            frame
+        }
+        None => window_id,
+    };
+    (window == top && !root.is_empty() && !leaf.is_empty()).then_some(identities)
+}
+
+pub(super) fn single_pixel_click(step: &Step) -> bool {
+    matches!(
+        step,
+        Step::Click {
+            target: ResolvedTarget::ScreenPoint(_),
+            button: MouseButton::Left,
+            count: 1,
+            prefer_control: false,
+            ..
+        }
+    )
 }
 
 fn context(window: &WindowSummary) -> TargetContext {
@@ -53,17 +117,67 @@ fn context(window: &WindowSummary) -> TargetContext {
 }
 
 fn point_probe(
-    result: Result<UiElementSummary, String>,
-) -> Result<Option<UiElementSummary>, String> {
-    match result {
-        Ok(item) => Ok(Some(item)),
-        Err(reason)
-            if reason.starts_with("hard_forbidden:") || reason.starts_with("stale_ref:") =>
+    step: &Step,
+    window: &WindowSummary,
+    allow_refresh: bool,
+    mut read: impl FnMut(Duration) -> Result<UiElementSummary, String>,
+    check_original: impl FnOnce() -> Result<(), String>,
+) -> Result<UiElementSummary, String> {
+    let deadline = Instant::now() + PROBE_BUDGET;
+    let mut pointed = read(PROBE_BUDGET)?;
+    if stable_point(&pointed) {
+        if pointed.element_ref.snapshot_id == "probe"
+            && pointed.element_ref.element_id.starts_with("unbound-")
+            && probe_control_key(&pointed, &window.window_id).is_none()
         {
-            Err(reason)
+            return Err("stale_ref:坐标探测命中了其他窗口".into());
         }
-        Err(_) => Ok(None),
+        return Ok(pointed);
     }
+    if !allow_refresh
+        || !single_pixel_click(step)
+        || !matches!(
+            step,
+            Step::Click {
+                before: None,
+                expect: None,
+                ..
+            }
+        )
+    {
+        return Err(POINT_DRIFT_REASON.into());
+    }
+    let info = action_info(step, window, Some(&pointed));
+    if info.context.is_live_payment_action {
+        return Err("hard_forbidden:实际付款或转账交给本人操作".into());
+    }
+    pointed.element_ref.snapshot_id = "probe".into();
+    if info.critical_action.is_some()
+        || !window.focused
+        || pointed.enabled != Some(true)
+        || !pointed.editable
+        || !(pointed.role == "Edit"
+            || (pointed.role == "Group"
+                && matches!(pointed.aria_role.as_deref(), Some("textbox" | "searchbox"))))
+        || pointed.invokable.is_some_and(|flag| flag)
+        || !matches!(
+            pointed.aria_role.as_deref(),
+            None | Some("textbox" | "searchbox")
+        )
+        || probe_control_key(&pointed, &window.window_id).is_none()
+    {
+        return Err(POINT_DRIFT_REASON.into());
+    }
+    check_original()?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(POINT_DRIFT_REASON.into());
+    }
+    let verified = read(remaining)?;
+    if verified != pointed || Instant::now() >= deadline {
+        return Err(POINT_DRIFT_REASON.into());
+    }
+    Ok(verified)
 }
 
 fn conversation_partner(title: &str) -> Option<String> {
@@ -193,7 +307,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
             };
         };
         work.inspected = None;
-        let inspection = match self.facts(&mut work, step) {
+        let inspection = match self.facts_with_point_refresh(&mut work, step, true) {
             Ok(inspection) => inspection,
             Err(reason) => {
                 let (code, next) = if reason.starts_with("hard_forbidden:") {
@@ -216,6 +330,15 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
     }
 
     pub(super) fn facts(&self, work: &mut Work<Reader>, step: &Step) -> Result<Inspection, String> {
+        self.facts_with_point_refresh(work, step, false)
+    }
+
+    fn facts_with_point_refresh(
+        &self,
+        work: &mut Work<Reader>,
+        step: &Step,
+        allow_refresh: bool,
+    ) -> Result<Inspection, String> {
         let target = step.primary_target();
         let action = step.action_name();
         if let Step::Focus { window_id, .. } = step {
@@ -225,6 +348,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
                 action,
                 target,
                 identity: None,
+                pointed: None,
                 info: action_info(step, &window, None),
             });
         }
@@ -247,13 +371,11 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
         {
             return Err("stale_ref:前台窗口或会话已改变".into());
         }
-        let inspect_at =
-            |reader: &mut Reader, point| reader.probe(point, Duration::from_millis(450));
         let mut live;
-        let pointed;
+        let mut pointed = None;
         let element = match target.as_ref() {
             _ if matches!(step, Step::Hotkey { .. }) => {
-                live = inspect_at(&mut work.reader, None)?;
+                live = work.reader.probe(None, PROBE_BUDGET)?;
                 if live.editable && live.name.is_empty() {
                     if let Some(original) = known.elements.iter().find(|saved| {
                         saved.editable && saved.bounds == live.bounds && saved.role == live.role
@@ -278,19 +400,32 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
                     );
                 }
                 if matches!(step, Step::Click { .. }) && !known.target.is_non_activating_tool() {
-                    let now = Instant::now();
-                    let pid = window.pid;
-                    if work.cooling_down.get(&pid).is_some_and(|end| *end > now) {
-                        None
-                    } else {
-                        pointed =
-                            point_probe(inspect_at(&mut work.reader, Some([point.x, point.y])))?;
-                        if pointed.is_none() && now.elapsed() >= Duration::from_millis(450) {
-                            work.cooling_down
-                                .insert(pid, Instant::now() + Duration::from_secs(5));
-                        }
-                        pointed.as_ref()
+                    let at = [point.x, point.y];
+                    pointed = Some(point_probe(
+                        step,
+                        &window,
+                        allow_refresh,
+                        |timeout| work.reader.probe(Some(at), timeout),
+                        || {
+                            if !self.current(known.epoch)
+                                || !known.target.hit(at)
+                                || self
+                                    .pictures
+                                    .matches_original(known.epoch, &known.id, &[at])
+                                    .as_ref()
+                                    != Ok(&true)
+                                || !self.current(known.epoch)
+                                || !known.target.hit(at)
+                            {
+                                return Err("stale_ref:换代复查前画面、命中或控制已改变".into());
+                            }
+                            Ok(())
+                        },
+                    )?);
+                    if !self.current(known.epoch) || !known.target.hit(at) {
+                        return Err("stale_ref:坐标核对后窗口或控制已改变".into());
                     }
+                    pointed.as_ref()
                 } else {
                     None
                 }
@@ -352,6 +487,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
             action,
             target,
             identity: element.map(|item| (item.role.clone(), item.name.clone(), item.bounds)),
+            pointed,
             info,
         })
     }

@@ -23,8 +23,14 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
         if !active() {
             return Err("stale_ref:复制前窗口或控制已改变".into());
         }
+        let permit = {
+            let guard = self.active.lock().map_err(|_| "stale_ref:控制会话不可用")?;
+            let session = guard.as_ref().filter(|session| session.epoch == epoch)
+                .ok_or("stale_ref:复制前会话已变化")?;
+            input::write_permit(&session.cancel)
+        };
         let image = self.pictures.clipboard_image(epoch, snapshot, region)?;
-        crate::clipboard::put_image(image, active)
+        crate::clipboard::put_image(image, || active() && permit())
     }
 
     pub(super) fn windows(&self, request: &WindowsRequest, epoch: u64) -> WindowsResult {
@@ -38,7 +44,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
             windows_omitted: 0,
             control_epoch: Some(epoch),
             code: Some(code),
-            next: observation_next(code, &reason),
+            next: observation_next(code),
             message: Some(reason),
             owner: None,
         };
@@ -154,7 +160,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
             control_epoch: Some(epoch),
             code: Some(code),
             message: Some(reason.into()),
-            next: observation_next(code, reason),
+            next: observation_next(code),
             owner: None,
         };
         if disconnect.is_triggered() || !self.current(epoch) {
@@ -167,8 +173,8 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
         let Ok(mut work) = self.work.try_lock() else {
             return failed(ErrorCode::Busy, "另一项操作正在执行");
         };
-        let allowed =
-            || self.current(epoch) && !cancel.load(Ordering::Acquire) && !disconnect.is_triggered();
+        let permit = input::write_permit(&cancel);
+        let allowed = || self.current(epoch) && !disconnect.is_triggered() && permit();
         work.snapshot = None;
         work.last_picture_window = None;
         self.pictures.forget_window();
@@ -196,7 +202,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
             result.next = if code == ErrorCode::OutcomeUnknown {
                 Some(NextHint::CheckOperationDiff)
             } else {
-                observation_next(code, &reason)
+                observation_next(code)
             };
             result.message = Some(if submitted {
                 format!("{reason}。已提交的动作结果待核，请查原操作号，不重复启动或切换焦点")

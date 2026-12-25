@@ -94,6 +94,9 @@ pub(crate) fn gesture(
         for (event, input) in events.iter().zip(native.iter_mut()) {
             *input = event.native(monitor.marker);
         }
+        if !release && (!monitor.can_write() || !connected()) {
+            return 0;
+        }
         let accepted = unsafe { SendInput(native, size_of::<INPUT>() as i32) as usize };
         super::check_release(release, accepted, || monitor.stop())
     };

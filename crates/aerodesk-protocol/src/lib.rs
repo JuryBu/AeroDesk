@@ -12,12 +12,15 @@ pub use caller::{
     CriticalActionKind, PublicOwnerSummary, SessionMode, MAX_SESSION_CALLER_LABEL_CHARS,
 };
 pub use constants::{
-    data_dir, is_hard_forbidden_hotkey, is_hard_forbidden_process_name, normalize_executable_name,
-    normalize_hotkey_chord, normalize_process_basename, pipe_name_for_session,
-    with_interrupt_guidance, DataPaths, DEFAULT_EMERGENCY_HOTKEY, GLOBAL_ACTIVE_MUTEX_NAME,
+    data_dir, is_hard_forbidden_hotkey, is_hard_forbidden_process_name, is_monitor_fault_message,
+    normalize_executable_name, normalize_hotkey_chord, normalize_process_basename,
+    pipe_name_for_session, with_approval_unavailable_guidance, with_interrupt_guidance,
+    with_monitor_fault_guidance, with_user_declined_guidance, DataPaths,
+    APPROVAL_UNAVAILABLE_GUIDANCE, DEFAULT_EMERGENCY_HOTKEY, GLOBAL_ACTIVE_MUTEX_NAME,
     HARD_FORBIDDEN_PROCESSES, INTERRUPT_INTERACTION_GUIDANCE, MCP_SERVER_NAME,
-    PHASE1A_BASE_CAPABILITIES, PHASE1B_FULL_CAPABILITIES, PIPE_NAME_PREFIX, PROTOCOL_VERSION,
-    YOGO_GLOW_CORE_HEX, YOGO_GLOW_FEATHER_HEX,
+    MONITOR_FAULT_GUIDANCE, PHASE1A_BASE_CAPABILITIES, PHASE1B_FULL_CAPABILITIES,
+    PIPE_NAME_PREFIX, PROTOCOL_VERSION, USER_DECLINED_GUIDANCE, YOGO_GLOW_CORE_HEX,
+    YOGO_GLOW_FEATHER_HEX,
 };
 pub use ipc::{
     decode_jsonl_line, encode_jsonl_line, HelloParams, HelloResult, IpcChannelKind, IpcError,

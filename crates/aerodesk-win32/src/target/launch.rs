@@ -70,8 +70,8 @@ fn stopped(epoch: u64) -> LaunchAppResult {
         epoch,
         ActionPhase::Cancelled,
         ActionEffect::None,
-        ErrorCode::UserControl,
-        NextHint::ObserveAfterResume,
+        ErrorCode::StaleRef,
+        NextHint::Reobserve,
         "桌面控制已撤销或连接已断开，未启动或切换应用",
     )
 }
@@ -839,6 +839,15 @@ mod tests {
             scope: None,
             post_observe: aerodesk_protocol::PostObserveMode::None,
         }
+    }
+
+    #[test]
+    fn loss_of_a_launch_permit_does_not_assert_a_human_takeover() {
+        let result = stopped(9);
+        assert_eq!(result.code, Some(ErrorCode::StaleRef));
+        assert_eq!(result.next, Some(NextHint::Reobserve));
+        assert_eq!(result.effect, ActionEffect::None);
+        assert!(result.window.is_none());
     }
 
     #[test]

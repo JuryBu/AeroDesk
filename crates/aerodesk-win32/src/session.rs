@@ -63,6 +63,17 @@ impl Handoff {
         self.cause.get().is_some_and(|cause| !cause.is_takeover())
     }
 
+    pub(crate) fn fault_description(&self, stage: &str) -> Option<String> {
+        self.diagnostic(stage).filter(|_| self.failed())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn faulted() -> Self {
+        let handoff = Self::default();
+        handoff.notify(StopCause::MonitorFault);
+        handoff
+    }
+
     pub fn diagnostic(&self, stage: &str) -> Option<String> {
         let cause = self.cause.get()?;
         let prefix = if cause.is_takeover() {
@@ -89,6 +100,17 @@ pub(crate) struct Active {
     watcher: Option<JoinHandle<()>>,
     glow: Option<Glow>,
     _guard: InputGuard,
+}
+
+fn monitor_start_failure(reason: String) -> String {
+    if ["busy:", "monitor_fault:", "session_ended:", "user_control:"]
+        .iter()
+        .any(|prefix| reason.starts_with(prefix))
+    {
+        reason
+    } else {
+        format!("monitor_fault:无法启用键鼠监视：{reason}")
+    }
 }
 
 fn arm_and_approve<Guard>(
@@ -144,16 +166,25 @@ impl Active {
                     fault_epoch.fetch_max(current, Ordering::Release);
                 }
             });
+            if !cause.is_takeover() {
+                let stopped = notice.stopped_epoch.load(Ordering::Acquire);
+                eprintln!("[aerodesk-input] monitor_fault epoch={stopped} source={cause:?}");
+            }
         };
         let (mut guard, confirmed) = arm_and_approve(
             takeover,
-            |stamp| InputGuard::start(cancel.clone(), takeover, stamp, notify),
+            |stamp| {
+                InputGuard::start(cancel.clone(), takeover, stamp, notify)
+                    .map_err(monitor_start_failure)
+            },
             || approve(&cancel),
         )
         .map_err(|error| handoff.diagnostic("启动监视").unwrap_or(error))?;
         guard
             .watch_after_approval()
-            .map_err(|error| handoff.diagnostic("等待确认").unwrap_or(error))?;
+            .map_err(|error| {
+                handoff.diagnostic("等待确认").unwrap_or_else(|| monitor_start_failure(error))
+            })?;
         if let Some(reason) = handoff.diagnostic("启动监视") {
             return Err(reason);
         }
@@ -185,7 +216,10 @@ impl Active {
                     }
                 },
             )
-            .map_err(|error| handoff.diagnostic("等待亮边").unwrap_or(error))?;
+            .map_err(|error| {
+                handoff.diagnostic("等待亮边")
+                    .unwrap_or_else(|| format!("monitor_fault:无法启动屏幕提示：{error}"))
+            })?;
             Some(light)
         } else {
             None
@@ -247,6 +281,15 @@ impl Active {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_failure_keeps_cancellation_and_busy_separate_from_monitor_loss() {
+        for reason in ["busy:让行", "user_control:急停", "session_ended:失效", "monitor_fault:已查明"] {
+            assert_eq!(monitor_start_failure(reason.into()), reason);
+        }
+        let error = monitor_start_failure("热键注册失败".into());
+        assert!(error.starts_with("monitor_fault:") && error.contains("热键注册失败"));
+    }
 
     #[test]
     fn stop_and_fault_are_linearized_on_both_sides_of_each_soft_rebind() {

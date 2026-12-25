@@ -15,6 +15,7 @@ pub(crate) enum StopCause {
     Emergency,
     HeldInput,
     MonitorFault,
+    PumpFault(Channel, Fault),
     GlowFault,
     ReadFailure(u32),
     InvalidPacket,
@@ -24,7 +25,7 @@ impl StopCause {
     pub(crate) fn is_takeover(self) -> bool {
         !matches!(
             self,
-            Self::MonitorFault | Self::InvalidPacket | Self::ReadFailure(_) | Self::GlowFault
+            Self::MonitorFault | Self::PumpFault(..) | Self::InvalidPacket | Self::ReadFailure(_) | Self::GlowFault
         )
     }
 
@@ -44,6 +45,7 @@ impl StopCause {
             Self::Emergency => "急停热键",
             Self::HeldInput => "按键或按钮冲突",
             Self::MonitorFault => "键鼠监视异常退出",
+            Self::PumpFault(channel, fault) => return format!("{}：{}", channel.label(), fault.description()),
             Self::GlowFault => "屏幕边缘提示异常退出",
             Self::ReadFailure(code) => return format!("读取原始输入失败，Windows 错误 {code}"),
             Self::InvalidPacket => "原始输入包长度或设备类型异常",

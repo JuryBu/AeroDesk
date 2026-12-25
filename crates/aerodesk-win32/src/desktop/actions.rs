@@ -42,7 +42,7 @@ fn reject_inspection(reason: String) -> ResultStep {
     reject(inspection_error(reason))
 }
 
-fn reject_activation(reason: String) -> ResultStep {
+pub(super) fn reject_activation(reason: String) -> ResultStep {
     if reason.starts_with("user_control:") {
         return handed_off_before_input();
     }
@@ -87,8 +87,34 @@ fn stopped(handoff: &Handoff) -> ResultStep {
         ResultStep::UserTakeover {
             verified_prefix_chars: None,
         }
+    } else if let Some(reason) = handoff.diagnostic("执行中监视已停止") {
+        ResultStep::UnknownInFlight {
+            reason: format!("{reason}。请查原操作号和目标，不重复执行"),
+        }
     } else {
         uncertain()
+    }
+}
+
+fn after_interruption(outcome: ResultStep, handoff: &Handoff) -> ResultStep {
+    match outcome {
+        ResultStep::HardForbidden { .. } => outcome,
+        ResultStep::StaleRef { .. }
+        | ResultStep::PreconditionFailed { .. }
+        | ResultStep::FailedNoEffect { .. }
+        | ResultStep::Busy { .. }
+        | ResultStep::InvalidParams { .. }
+        | ResultStep::Unsupported { .. } => {
+            if handoff.detected() {
+                handed_off_before_input()
+            } else if let Some(reason) = handoff.fault_description("动作提交前") {
+                ResultStep::FailedNoEffect { reason }
+            } else {
+                outcome
+            }
+        }
+        ResultStep::UnknownInFlight { .. } if !handoff.detected() && !handoff.failed() => outcome,
+        _ => stopped(handoff),
     }
 }
 
@@ -406,14 +432,10 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
             Ok(signals) => signals,
             Err(reason) => return reject_activation(reason),
         };
-        let active =
-            || !cancel.load(Ordering::Acquire) && self.current(epoch) && !disconnect.is_triggered();
+        let permit = input::write_permit(&cancel);
+        let active = || self.current(epoch) && !disconnect.is_triggered() && permit();
         if !active() {
-            return if handoff.detected() {
-                handed_off_before_input()
-            } else {
-                stale()
-            };
+            return after_interruption(stale(), &handoff);
         }
         if let Step::Focus { window_id, expect } = step {
             if !valid_focus(expect.as_ref(), window_id) {
@@ -425,7 +447,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
             work.last_picture_window = None;
             self.pictures.forget_window();
             let result = target::focus(window_id, active);
-            return if active() { result } else { stopped(&handoff) };
+            return if active() { result } else { after_interruption(result, &handoff) };
         }
         let Work {
             snapshot, reader, ..
@@ -450,28 +472,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
             ),
         };
         if !active() {
-            if matches!(outcome, ResultStep::HardForbidden { .. }) {
-                return outcome;
-            }
-            if matches!(
-                outcome,
-                ResultStep::StaleRef { .. }
-                    | ResultStep::PreconditionFailed { .. }
-                    | ResultStep::FailedNoEffect { .. }
-                    | ResultStep::Busy { .. }
-                    | ResultStep::InvalidParams { .. }
-                    | ResultStep::Unsupported { .. }
-            ) {
-                return if handoff.detected() {
-                    handed_off_before_input()
-                } else {
-                    outcome
-                };
-            }
-            if !handoff.detected() && matches!(outcome, ResultStep::UnknownInFlight { .. }) {
-                return outcome;
-            }
-            return stopped(&handoff);
+            return after_interruption(outcome, &handoff);
         }
         if let Step::SetValue { target, .. } = step {
             if confirmed_address_focus(&outcome) && known.target.current(false) {

@@ -4,10 +4,50 @@ use super::{
     RuntimeId, WindowKey,
 };
 use aerodesk_protocol::{ElementRef, UiElementSummary};
+use std::fmt::Write;
+use windows::core::BSTR;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::Accessibility::{
     IUIAutomationElement, UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId,
 };
+use windows::Win32::System::Ole::{
+    SafeArrayGetElement, SafeArrayGetElemsize, SafeArrayGetLBound, SafeArrayGetUBound,
+    SafeArrayGetVartype,
+};
+use windows::Win32::System::Variant::VT_I4;
+use windows::Win32::UI::WindowsAndMessaging::{GetClassLongW, GCW_ATOM};
+
+fn runtime_key(runtime: &RuntimeId) -> Option<String> {
+    let mut result = String::new();
+    unsafe {
+        if SafeArrayGetElemsize(runtime.0) != std::mem::size_of::<i32>() as u32
+            || SafeArrayGetVartype(runtime.0).ok()? != VT_I4
+        {
+            return None;
+        }
+        let lower = SafeArrayGetLBound(runtime.0, 1).ok()?;
+        let upper = SafeArrayGetUBound(runtime.0, 1).ok()?;
+        for index in lower..=upper {
+            let mut part = 0_i32;
+            SafeArrayGetElement(runtime.0, &index, (&mut part as *mut i32).cast()).ok()?;
+            write!(result, "{part:08x}").ok()?;
+        }
+    }
+    Some(result)
+}
+
+fn probe_key(window: &WindowKey, root: &RuntimeId, element: &RuntimeId) -> Option<String> {
+    let root = runtime_key(root)?;
+    let element = runtime_key(element)?;
+    let class_atom = unsafe { GetClassLongW(window.hwnd, GCW_ATOM) };
+    if class_atom == 0 {
+        return None;
+    }
+    Some(format!(
+        "unbound-w{:x}-{:x}-{:x}-{:x}-{class_atom:x}/{root}/{element}",
+        window.pid, window.hwnd.0 as usize, window.thread, window.started
+    ))
+}
 
 fn passive_child(role: &str, same_process: bool, actionable: bool, aria: Option<&str>) -> bool {
     same_process
@@ -92,58 +132,45 @@ impl NativeUia {
         let (element, edit_style) = self.hit_target(point, &root, &window)?;
         let key = NodeKey::cached(&element)?;
         let runtime = RuntimeId::get(&element)?;
-        let bounds = hit_bounds(&element, point)?;
-        let role = role_name(key.role);
-        let (editable, focused) = editability(&element, role, edit_style, point.is_none())?;
-        let states = read_element_states(&element, role, edit_style)?;
-        if point.is_none() && !focused {
-            return Err(stale("当前控件未确认聚焦"));
-        }
-        window.foreground()?;
-        let name = if role == "Document" {
-            None
-        } else {
-            Some(current_name(&element)?)
-        };
+        let (mut summary, name) = probe_summary(&element, &key, edit_style, point)?;
         window.verify()?;
         let root = self.root(&window)?;
         if !self.matches_saved(&root, &root_id)? {
             return Err(stale("探测期间前台窗口 UIA 根节点已换代"));
         }
-        let (current, _) = self.hit_target(point, &root, &window)?;
+        let (current, current_style) = self.hit_target(point, &root, &window)?;
+        let current_id = RuntimeId::get(&current)?;
+        let same_runtime = unsafe { self.automation.CompareRuntimeIds(current_id.0, runtime.0) }
+            .map_err(|error| ui_error("比对 UIA 控件身份", error))?
+            .as_bool();
+        let drift = point.is_some() && !same_runtime;
         verify_probe_identity(
-            self.matches_saved(&current, &runtime)?,
+            same_runtime || drift,
             || Ok(NodeKey::cached(&current)? == key),
-            || Ok(hit_bounds(&current, point)? == bounds),
+            || Ok(hit_bounds(&current, point)? == summary.bounds),
         )?;
-        if let Some(saved_name) = name
+        if drift {
+            let (fresh, fresh_name) = probe_summary(&current, &key, current_style, point)?;
+            if !same_point_semantics(&summary, &name, &fresh, &fresh_name) {
+                return Err(stale("坐标对应控件的名称或状态已改变"));
+            }
+            summary.element_ref.snapshot_id = "probe-drift".into();
+        } else if let Some(saved_name) = name
             .as_ref()
-            .filter(|_| name_anchored(key.role) || (role == "Group" && editable))
+            .filter(|_| name_anchored(key.role) || (summary.role == "Group" && summary.editable))
         {
             window.foreground()?;
             if &current_name(&current)? != saved_name {
                 return Err(stale("坐标或焦点对应控件的名称已改变"));
             }
         }
+        if let Some(identity) = probe_key(&window, &root_id, &current_id) {
+            summary.element_ref.element_id = identity;
+        } else if drift {
+            return Err(stale("无法保存待重新核对的控件身份"));
+        }
         window.foreground()?;
-        Ok(UiElementSummary {
-            element_ref: ElementRef {
-                snapshot_id: "probe".into(),
-                element_id: "unbound".into(),
-            },
-            role: role.into(),
-            name: name.as_deref().map(label).unwrap_or_default(),
-            value_preview: None,
-            editable,
-            focused,
-            enabled: states.enabled,
-            selected: states.selected,
-            checked: states.checked,
-            expanded: states.expanded,
-            aria_role: states.aria_role,
-            invokable: states.invokable,
-            bounds,
-        })
+        Ok(summary)
     }
 
     fn hit_target(
@@ -199,6 +226,61 @@ impl NativeUia {
     }
 }
 
+fn probe_summary(
+    element: &IUIAutomationElement,
+    key: &NodeKey,
+    edit_style: Option<i32>,
+    point: Option<[i32; 2]>,
+) -> Result<(UiElementSummary, Option<BSTR>), String> {
+    let bounds = hit_bounds(element, point)?;
+    let role = role_name(key.role);
+    let (editable, focused) = editability(element, role, edit_style, point.is_none())?;
+    let states = read_element_states(element, role, edit_style)?;
+    let enabled = if point.is_some() {
+        read_cached_bool(element, UIA_IsEnabledPropertyId)?.or(states.enabled)
+    } else {
+        states.enabled
+    };
+    if point.is_none() && !focused {
+        return Err(stale("当前控件未确认聚焦"));
+    }
+    let name = if role == "Document" {
+        None
+    } else {
+        Some(current_name(element)?)
+    };
+    Ok((
+        UiElementSummary {
+            element_ref: ElementRef {
+                snapshot_id: "probe".into(),
+                element_id: "unbound".into(),
+            },
+            role: role.into(),
+            name: name.as_deref().map(label).unwrap_or_default(),
+            value_preview: None,
+            editable,
+            focused,
+            enabled,
+            selected: states.selected,
+            checked: states.checked,
+            expanded: states.expanded,
+            aria_role: states.aria_role,
+            invokable: states.invokable,
+            bounds,
+        },
+        name,
+    ))
+}
+
+fn same_point_semantics(
+    first: &UiElementSummary,
+    first_name: &Option<BSTR>,
+    next: &UiElementSummary,
+    next_name: &Option<BSTR>,
+) -> bool {
+    first == next && first_name == next_name
+}
+
 fn hit_bounds(element: &IUIAutomationElement, point: Option<[i32; 2]>) -> Result<[i32; 4], String> {
     let bounds = element_bounds(element)?;
     if unsafe { element.CachedIsOffscreen() }
@@ -220,7 +302,7 @@ fn inside([left, top, width, height]: [i32; 4], [horizontal, vertical]: [i32; 2]
 
 #[cfg(test)]
 mod tests {
-    use super::{covered_message, inside, passive_child, verify_probe_identity};
+    use super::*;
 
     #[test]
     fn probe_drift_distinguishes_identity_from_layout_and_keeps_read_errors() {
@@ -259,5 +341,38 @@ mod tests {
         assert!(inside([-20, -10, 20, 10], [-20, -10]));
         assert!(!inside([-20, -10, 20, 10], [0, -10]));
         assert!(inside([i32::MAX - 1, 0, 2, 1], [i32::MAX, 0]));
+    }
+
+    #[test]
+    fn leaf_drift_with_changed_raw_name_or_state_does_not_qualify_for_recheck() {
+        let first = UiElementSummary {
+            element_ref: ElementRef {
+                snapshot_id: "probe".into(),
+                element_id: "unbound".into(),
+            },
+            role: "Button".into(),
+            name: "说明".into(),
+            value_preview: None,
+            editable: false,
+            focused: false,
+            enabled: Some(true),
+            selected: None,
+            checked: None,
+            expanded: None,
+            aria_role: None,
+            invokable: Some(true),
+            bounds: [0, 0, 10, 10],
+        };
+        let raw_name = Some(BSTR::from("说明"));
+        assert!(same_point_semantics(&first, &raw_name, &first, &raw_name));
+        assert!(!same_point_semantics(
+            &first,
+            &raw_name,
+            &first,
+            &Some(BSTR::from("发送"))
+        ));
+        let mut disabled = first.clone();
+        disabled.enabled = Some(false);
+        assert!(!same_point_semantics(&first, &raw_name, &disabled, &raw_name));
     }
 }

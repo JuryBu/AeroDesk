@@ -52,6 +52,75 @@ fn element_check(require_focus: bool, before_press: bool) -> &'static str {
     }
 }
 
+fn editor_at(item: &UiElementSummary, [horizontal, vertical]: [i32; 2]) -> bool {
+    let [left, top, width, height] = item.bounds;
+    item.editable
+        && item.enabled != Some(false)
+        && (0..i64::from(width)).contains(&(i64::from(horizontal) - i64::from(left)))
+        && (0..i64::from(height)).contains(&(i64::from(vertical) - i64::from(top)))
+}
+
+fn same_focused_editor(
+    window: &str,
+    point: [i32; 2],
+    before: &UiElementSummary,
+    after: &UiElementSummary,
+    focused: &UiElementSummary,
+) -> bool {
+    let Some(original) = intent::probe_control_key(before, window) else {
+        return false;
+    };
+    focused.focused
+        && [before, after, focused].into_iter().all(|item| {
+            item.role == before.role
+                && editor_at(item, point)
+                && intent::probe_control_key(item, window) == Some(original)
+        })
+}
+
+fn pixel_focus_result(
+    reader: &mut impl Accessibility,
+    known: &Snapshot,
+    point: [i32; 2],
+    before: &UiElementSummary,
+    deadline: Instant,
+    active: &impl Fn() -> bool,
+) -> Option<Target> {
+    let window_id = &known.target.window.window_id;
+    if !editor_at(before, point) || intent::probe_control_key(before, window_id).is_none() {
+        return None;
+    }
+    let deadline = deadline.min(Instant::now() + Duration::from_millis(300));
+    let probe_budget = || {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        (!remaining.is_zero() && active() && known.target.hit(point))
+            .then_some(remaining.min(intent::PROBE_BUDGET))
+    };
+    loop {
+        let after = reader.probe(Some(point), probe_budget()?).ok()?;
+        if !editor_at(&after, point)
+            || intent::probe_control_key(&after, window_id) != intent::probe_control_key(before, window_id)
+        {
+            return None;
+        }
+        let focused = reader.probe(None, probe_budget()?).ok()?;
+        if same_focused_editor(window_id, point, before, &after, &focused) {
+            break;
+        }
+        if !active() || !intent::stable_point(&focused) {
+            return None;
+        }
+        std::thread::sleep(probe_budget()?.min(Duration::from_millis(15)));
+    }
+    let actual = Target::foreground().ok()?;
+    (active()
+        && Instant::now() < deadline
+        && actual.window.window_id == *window_id
+        && actual.current(true)
+        && actual.hit(point))
+    .then_some(actual)
+}
+
 fn validate(
     reader: &mut impl Accessibility,
     known: &Snapshot,
@@ -106,6 +175,7 @@ fn verify_result(
     expect: Option<&ExpectCondition>,
     step: &Step,
     active: impl Fn() -> bool,
+    checked: &intent::Inspection,
 ) -> ResultStep {
     let reference = match target {
         Some(ResolvedTarget::Element(reference)) => Some(reference),
@@ -175,6 +245,19 @@ fn verify_result(
                         evidence: evidence("edit_focused"),
                     };
                 }
+            } else if let (Some(ResolvedTarget::ScreenPoint(point)), Some(editor)) = (
+                target.filter(|_| intent::single_pixel_click(step)),
+                checked.pointed.as_ref(),
+            ) {
+                if let Some(actual) =
+                    pixel_focus_result(reader, known, [point.x, point.y], editor, deadline, &active)
+                {
+                    known.target = actual;
+                    return ResultStep::Confirmed {
+                        evidence: evidence("edit_focused"),
+                    };
+                }
+                return submitted(step.action_name());
             } else {
                 return submitted(step.action_name());
             }
@@ -448,7 +531,7 @@ pub(super) fn perform(
             let live = reader
                 .probe(point, Duration::from_millis(450))
                 .map_err(inspection_error)?;
-            if !checked.same_control(&live) {
+            if !checked.same_control(&live, !keyboard && !compare_picture) {
                 return Err("stale_ref:按下前控件已变化".into());
             }
         }
@@ -463,9 +546,19 @@ pub(super) fn perform(
         before_move,
         before_press,
     ) {
-        return explain_blocked(reject(reason), || obstruction.into_inner().filter(|_| active()));
+        return explain_blocked(reject(reason), || {
+            obstruction.into_inner().filter(|_| active())
+        });
     }
-    verify_result(reader, known, primary.as_ref(), expect, step, active)
+    verify_result(
+        reader,
+        known,
+        primary.as_ref(),
+        expect,
+        step,
+        active,
+        checked,
+    )
 }
 
 #[cfg(test)]
@@ -508,5 +601,82 @@ mod tests {
         assert_eq!(center([-500, 64, 121, 31]), Some([-440, 79]));
         assert_eq!(center([i32::MAX, 0, 3, 2]), None);
         assert_eq!(center([0, 0, 0, 10]), None);
+    }
+
+    fn editor() -> UiElementSummary {
+        UiElementSummary {
+            element_ref: ElementRef {
+                snapshot_id: "probe".into(),
+                element_id: "unbound-w500/00000001/00000002".into(),
+            },
+            role: "Edit".into(),
+            name: "搜索".into(),
+            value_preview: None,
+            editable: true,
+            focused: false,
+            enabled: Some(true),
+            selected: None,
+            checked: None,
+            expanded: None,
+            aria_role: None,
+            invokable: None,
+            bounds: [-20, 5, 40, 24],
+        }
+    }
+
+    #[test]
+    fn pixel_focus_requires_the_same_editor_under_the_point_and_actual_focus() {
+        let before = editor();
+        let point = [-18, 7];
+        let mut after = before.clone();
+        after.bounds[2] += 10;
+        let mut focused = after.clone();
+        focused.name.clear();
+        focused.focused = true;
+        assert!(same_focused_editor(
+            "w500", point, &before, &after, &focused
+        ));
+        assert!(!same_focused_editor(
+            "w501", point, &before, &after, &focused
+        ));
+        assert!(!same_focused_editor(
+            "w500",
+            [-20, 29],
+            &before,
+            &after,
+            &focused
+        ));
+
+        let mut changed_hit = after.clone();
+        changed_hit.element_ref.element_id.push('3');
+        assert!(!same_focused_editor(
+            "w500",
+            point,
+            &before,
+            &changed_hit,
+            &focused
+        ));
+        changed_hit = after.clone();
+        changed_hit.element_ref.snapshot_id = "probe-drift".into();
+        assert!(!same_focused_editor(
+            "w500",
+            point,
+            &before,
+            &changed_hit,
+            &focused
+        ));
+        let mut changed_focus = focused.clone();
+        changed_focus.element_ref.element_id = "unbound-w500/00000003/00000002".into();
+        assert!(!same_focused_editor(
+            "w500",
+            point,
+            &before,
+            &after,
+            &changed_focus
+        ));
+        focused.focused = false;
+        assert!(!same_focused_editor(
+            "w500", point, &before, &after, &focused
+        ));
     }
 }

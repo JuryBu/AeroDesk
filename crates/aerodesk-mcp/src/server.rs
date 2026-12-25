@@ -6,7 +6,9 @@ use std::thread;
 use std::time::Duration;
 
 use aerodesk_protocol::{
-    decode_jsonl_line, encode_jsonl_line, with_interrupt_guidance, ActBatchRequest, ActBatchResult,
+    decode_jsonl_line, encode_jsonl_line, is_monitor_fault_message,
+    with_approval_unavailable_guidance, with_interrupt_guidance, with_monitor_fault_guidance,
+    with_user_declined_guidance, ActBatchRequest, ActBatchResult,
     ActionEffect, ActionPhase, AuthorizationScope, CallerCard, ControlAction, ControlRequest,
     DataPaths, DisconnectSignal, ErrorCode, HelloParams, HelloResult, IpcChannelKind, IpcRequest,
     IpcResponse, LaunchAppRequest, LaunchAppResult, NextHint, ObserveRequest, ObserveResult,
@@ -2051,10 +2053,14 @@ impl McpStdioServer {
                     let summary = if ok {
                         format!("控制指令已生效，当前状态：{state}。")
                     } else {
-                        val.get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("控制指令未生效。")
-                            .to_string()
+                        let code = val
+                            .get("code")
+                            .and_then(|v| serde_json::from_value::<ErrorCode>(v.clone()).ok());
+                        let owner = val
+                            .get("owner")
+                            .and_then(|v| serde_json::from_value::<PublicOwnerSummary>(v.clone()).ok());
+                        let msg = val.get("message").and_then(Value::as_str);
+                        format_non_ok_summary(code, owner.as_ref(), msg, "控制指令未生效。")
                     };
                     return mcp_tool_reply(summary, val, None, false);
                 }
@@ -2177,10 +2183,14 @@ fn dispatch_control_fast_lane(
                 let summary = if ok {
                     format!("控制指令已生效，当前状态：{state}。")
                 } else {
-                    val.get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("控制指令未生效。")
-                        .to_string()
+                    let code = val
+                        .get("code")
+                        .and_then(|v| serde_json::from_value::<ErrorCode>(v.clone()).ok());
+                    let owner = val
+                        .get("owner")
+                        .and_then(|v| serde_json::from_value::<PublicOwnerSummary>(v.clone()).ok());
+                    let msg = val.get("message").and_then(Value::as_str);
+                    format_non_ok_summary(code, owner.as_ref(), msg, "控制指令未生效。")
                 };
                 return mcp_tool_reply(summary, val, None, false);
             }
@@ -2271,18 +2281,15 @@ fn format_non_ok_summary(
                 }
             }
         }
-        Some(ErrorCode::UserDeclined) => match msg {
-            Some(m) => format!(
-                "{m}（未启动/未执行操作；请勿催促或重复抢屏弹窗，可继续后台工作，需要时在当前对话或猫猫连线简短说明等本人回应）。"
-            ),
-            None => "本人已在确认窗口明确选择暂不开始（未启动/未执行操作；请勿催促或重复抢屏弹窗，可继续后台工作，需要时在当前对话或猫猫连线简短说明等本人回应）。".into(),
-        },
-        Some(ErrorCode::ApprovalUnavailable) => match msg {
-            Some(m) => format!(
-                "开跑确认提示未能就绪或等待超时（非真人接管亦非本人点暂不，未执行操作）：{m}。可先核查屏幕遮挡或继续后台工作，必要时在当前对话或猫猫连线向本人问一次并设回查点后重试。"
-            ),
-            None => "开跑确认提示未能就绪或等待超时（非真人接管亦非本人点暂不，未执行操作）；可先核查屏幕遮挡或继续后台工作，必要时在当前对话或猫猫连线向本人问一次并设回查点后重试。".into(),
-        },
+        Some(ErrorCode::UserDeclined) => {
+            with_user_declined_guidance(msg.unwrap_or("本人已在确认窗口明确选择暂不开始"))
+        }
+        Some(ErrorCode::ApprovalUnavailable) => {
+            with_approval_unavailable_guidance(msg.unwrap_or("开跑确认提示未能就绪或等待超时"))
+        }
+        Some(ErrorCode::InternalError) if msg.is_some_and(is_monitor_fault_message) => {
+            with_monitor_fault_guidance(msg.unwrap_or("键鼠或屏幕监视发生内部异常"))
+        }
         Some(ErrorCode::UserControl) => {
             let base = msg.unwrap_or("桌面控制已交还给真人或远控会话");
             with_interrupt_guidance(base)

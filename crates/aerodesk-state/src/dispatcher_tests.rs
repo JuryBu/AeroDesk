@@ -4642,16 +4642,42 @@ fn unknown_in_flight_rebind_requires_same_live_connection_and_fails_closed_on_re
     .unwrap();
     assert!(!res_fail.ok, "failed backend rebind must NOT auto-resume");
     assert_eq!(res_fail.code, Some(ErrorCode::InternalError));
+    assert_eq!(res_fail.next, Some(NextHint::Reobserve));
     assert!(
-        res_fail.message.as_deref().unwrap_or("").contains("非真人接管"),
-        "failed rebind must clarify monitor/visual fault instead of human takeover: {:?}",
+        res_fail.message.as_deref().unwrap_or("").contains("非真人接管")
+            && res_fail
+                .message
+                .as_deref()
+                .unwrap_or("")
+                .contains(aerodesk_protocol::MONITOR_FAULT_GUIDANCE),
+        "failed rebind must clarify monitor/visual fault with unified guidance: {:?}",
         res_fail.message
     );
     assert_eq!(
         backend2.emergency_stops.lock().unwrap().last().copied(),
         Some(res_fail.control_epoch)
     );
-    // Release and start fresh -> must pass require_approval=Some(true)
+    // Retrying resume on the invalidated slot before release MUST stay blocked
+    let res_retry_broken: ControlResult = serde_json::from_value(
+        dispatcher2
+            .handle_request_on_connection(
+                IpcRequest {
+                    id: 30,
+                    method: "desktop_control".into(),
+                    params: json!({"action": "resume"}),
+                    caller: Some(caller.clone()),
+                    channel: IpcChannelKind::Business,
+                },
+                Some(77),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!res_retry_broken.ok);
+    assert_eq!(res_retry_broken.code, Some(ErrorCode::SessionPaused));
+    // Release and start a healthy fresh session -> must NOT falsely lock out 15s auto-countdown (require_approval=None)
     let _ = dispatcher2.handle_request_on_connection(
         IpcRequest {
             id: 4,
@@ -4670,8 +4696,8 @@ fn unknown_in_flight_rebind_requires_same_live_connection_and_fails_closed_on_re
     );
     assert_eq!(
         backend2.banner_require_approvals.lock().unwrap().last().copied(),
-        Some(Some(true)),
-        "failed rebind must latch explicit human approval on next claim"
+        Some(None),
+        "internal rebind fault must sever broken slot without permanently locking unmanned 15s countdown"
     );
     let _ = std::fs::remove_file(&ledger_path2);
 
@@ -7378,4 +7404,389 @@ fn remote_hold_status_and_non_takeover_errors_preserve_clean_error_codes() {
 
     let _ = std::fs::remove_file(&ledger_path);
     let _ = std::fs::remove_file(&ledger_path2);
+}
+
+#[test]
+fn v47_daemon_guidance_sink_monitor_fault_and_countdown_latch_isolation() {
+    struct V47Backend {
+        banner_require_approvals: Mutex<Vec<Option<bool>>>,
+        next_observe_err: Mutex<Option<(ErrorCode, NextHint, String)>>,
+        next_windows_err: Mutex<Option<(ErrorCode, NextHint, String)>>,
+    }
+    impl V47Backend {
+        fn new() -> Self {
+            Self {
+                banner_require_approvals: Mutex::new(Vec::new()),
+                next_observe_err: Mutex::new(None),
+                next_windows_err: Mutex::new(None),
+            }
+        }
+    }
+    impl DesktopBackend for V47Backend {
+        fn ocr_available(&self) -> bool {
+            false
+        }
+        fn capabilities(&self) -> Vec<String> {
+            aerodesk_protocol::PHASE1B_FULL_CAPABILITIES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
+        }
+        fn list_windows(&self, _req: &WindowsRequest, control_epoch: u64) -> WindowsResult {
+            if let Some((code, next, msg)) = self.next_windows_err.lock().unwrap().take() {
+                return WindowsResult {
+                    ok: false,
+                    windows: Vec::new(),
+                    tray_items: Vec::new(),
+                    windows_omitted: 0,
+                    tray_total: 0,
+                    tray_omitted: 0,
+                    skill_hints: Vec::new(),
+                    control_epoch: Some(control_epoch),
+                    code: Some(code),
+                    message: Some(msg),
+                    next: Some(next),
+                    owner: None,
+                };
+            }
+            WindowsResult {
+                ok: true,
+                windows: Vec::new(),
+                tray_items: Vec::new(),
+                windows_omitted: 0,
+                tray_total: 0,
+                tray_omitted: 0,
+                skill_hints: Vec::new(),
+                control_epoch: Some(control_epoch),
+                code: None,
+                message: None,
+                next: None,
+                owner: None,
+            }
+        }
+        fn observe(&self, _req: &ObserveRequest, control_epoch: u64) -> ObserveResult {
+            if let Some((code, next, msg)) = self.next_observe_err.lock().unwrap().take() {
+                return ObserveResult {
+                    ok: false,
+                    snapshot_id: None,
+                    control_epoch: Some(control_epoch),
+                    window: None,
+                    page_url: None,
+                    elements: Vec::new(),
+                    image: None,
+                    copied_to_clipboard: false,
+                    skill_hints: Vec::new(),
+                    truncated: false,
+                    code: Some(code),
+                    message: Some(msg),
+                    next: Some(next),
+                    owner: None,
+                };
+            }
+            ObserveResult {
+                ok: true,
+                snapshot_id: Some(format!("s_v47_{control_epoch}")),
+                control_epoch: Some(control_epoch),
+                window: Some(WindowSummary {
+                    window_id: "w1-2-3-4-5".into(),
+                    hwnd: 1,
+                    pid: 2,
+                    app: "chrome.exe".into(),
+                    title: "Chrome".into(),
+                    focused: true,
+                    non_activating: false,
+                    bounds: [0, 0, 1280, 800],
+                }),
+                page_url: None,
+                elements: Vec::new(),
+                image: None,
+                copied_to_clipboard: false,
+                skill_hints: Vec::new(),
+                truncated: false,
+                code: None,
+                message: None,
+                next: None,
+                owner: None,
+            }
+        }
+        fn execute_type_text(
+            &self,
+            _: &ElementRef,
+            _: &str,
+            _: Option<&BeforeCondition>,
+            _: Option<&ExpectCondition>,
+            _: u64,
+            _: &DisconnectSignal,
+        ) -> TypeTextExecutionOutcome {
+            panic!("unused")
+        }
+        fn check_hard_forbidden(&self, _: &OperationTarget) -> Option<String> {
+            None
+        }
+        fn emergency_stop_and_release_keys(&self, _: u64) {}
+        fn set_glow_state(&self, _: GlowVisualState) {}
+        fn update_visual_banner(&self, update: VisualBannerUpdate) {
+            self.banner_require_approvals
+                .lock()
+                .unwrap()
+                .push(update.require_approval);
+        }
+    }
+
+    let backend = Arc::new(V47Backend::new());
+    let mutex = Arc::new(LocalTestMutexProvider::new());
+    let ledger_path = test_ledger("v47_guidance_and_countdown");
+    let dispatcher = DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        mutex.clone(),
+        OperationLedger::load_or_new(&ledger_path),
+        backend.clone(),
+    );
+    let caller = CallerCard::new("antigravity", "conv-v47-e2e", Some("AGY".into()), true);
+    let disc = DisconnectSignal::new();
+
+    // 1. Multiple Idle remote_hold -> remote_release cycles MUST NOT weld require_approval=Some(true)
+    for id in [1u64, 3, 5] {
+        let _ = dispatcher.handle_request(
+            IpcRequest {
+                id,
+                method: "desktop_control".into(),
+                params: json!({"action": "remote_hold", "reason": "空闲远控进入"}),
+                caller: None,
+                channel: IpcChannelKind::Control,
+            },
+            &disc,
+        );
+        let _ = dispatcher.handle_request(
+            IpcRequest {
+                id: id + 1,
+                method: "desktop_control".into(),
+                params: json!({"action": "remote_release"}),
+                caller: None,
+                channel: IpcChannelKind::Control,
+            },
+            &disc,
+        );
+    }
+    let w_ok: WindowsResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(7, "desktop_windows", json!({"mode": "turbo"}), Some(caller.clone())),
+                Some(101),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(w_ok.ok);
+    assert_eq!(
+        backend.banner_require_approvals.lock().unwrap().last().copied(),
+        Some(None),
+        "idle remote_hold must NOT disable 15s unmanned auto-countdown on next fresh session"
+    );
+
+    // 2. Internal monitor_fault severs active session WITHOUT welding require_explicit_regrant;
+    //    and daemon enriches monitor_fault message + overrides HandoffToUser -> Reobserve!
+    let active_ep = w_ok.control_epoch.unwrap();
+    *backend.next_observe_err.lock().unwrap() = Some((
+        ErrorCode::InternalError,
+        NextHint::HandoffToUser,
+        "monitor_fault:启动监视：键鼠监视异常退出".into(),
+    ));
+    let obs_mf: ObserveResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(8, "desktop_observe", json!({"view": "tree"}), Some(caller.clone())),
+                Some(101),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!obs_mf.ok);
+    assert_eq!(obs_mf.code, Some(ErrorCode::InternalError));
+    assert_eq!(obs_mf.next, Some(NextHint::Reobserve));
+    let mf_msg = obs_mf.message.as_deref().unwrap_or("");
+    assert!(
+        mf_msg.contains("monitor_fault:启动监视：键鼠监视异常退出")
+            && mf_msg.contains(aerodesk_protocol::MONITOR_FAULT_GUIDANCE),
+        "daemon must sink MONITOR_FAULT_GUIDANCE into message: {mf_msg}"
+    );
+    assert!(dispatcher.on_monitor_fault_if_current(active_ep));
+    assert!(!mutex.is_held());
+
+    // Immediately starting a fresh session after monitor_fault MUST still allow 15s countdown (require_approval=None)
+    let w_after_mf: WindowsResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(9, "desktop_windows", json!({"mode": "turbo"}), Some(caller.clone())),
+                Some(102),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(w_after_mf.ok);
+    assert_eq!(
+        backend.banner_require_approvals.lock().unwrap().last().copied(),
+        Some(None),
+        "monitor_fault must NOT weld require_explicit_regrant onto subsequent fresh sessions"
+    );
+
+    // 3. Real human takeover STILL welds require_approval=Some(true) even after subsequent Idle remote_hold + release
+    dispatcher.on_physical_user_takeover();
+    let _ = dispatcher.handle_request(
+        IpcRequest {
+            id: 10,
+            method: "desktop_control".into(),
+            params: json!({"action": "release"}),
+            caller: Some(caller.clone()),
+            channel: IpcChannelKind::Control,
+        },
+        &disc,
+    );
+    let _ = dispatcher.handle_request(
+        IpcRequest {
+            id: 11,
+            method: "desktop_control".into(),
+            params: json!({"action": "remote_hold", "reason": "空闲远控"}),
+            caller: None,
+            channel: IpcChannelKind::Control,
+        },
+        &disc,
+    );
+    let _ = dispatcher.handle_request(
+        IpcRequest {
+            id: 12,
+            method: "desktop_control".into(),
+            params: json!({"action": "remote_release"}),
+            caller: None,
+            channel: IpcChannelKind::Control,
+        },
+        &disc,
+    );
+    // Also verify ApprovalUnavailable & UserDeclined sink daemon-side guidance verbatim (for legacy MCP bridges!)
+    *backend.next_windows_err.lock().unwrap() = Some((
+        ErrorCode::ApprovalUnavailable,
+        NextHint::Reobserve,
+        "等待屏幕提示或本人确认超时，未开始操作".into(),
+    ));
+    let w_unavail: WindowsResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(13, "desktop_windows", json!({"mode": "turbo"}), Some(caller.clone())),
+                Some(103),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        backend.banner_require_approvals.lock().unwrap().last().copied(),
+        Some(Some(true)),
+        "real human takeover latch MUST persist across idle remote_hold"
+    );
+    assert_eq!(w_unavail.code, Some(ErrorCode::ApprovalUnavailable));
+    assert!(
+        w_unavail
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains(aerodesk_protocol::APPROVAL_UNAVAILABLE_GUIDANCE),
+        "daemon must sink APPROVAL_UNAVAILABLE_GUIDANCE into message: {:?}",
+        w_unavail.message
+    );
+
+    *backend.next_windows_err.lock().unwrap() = Some((
+        ErrorCode::UserDeclined,
+        NextHint::HandoffToUser,
+        "本人选择暂不开始".into(),
+    ));
+    let w_declined: WindowsResult = serde_json::from_value(
+        dispatcher
+            .handle_request_on_connection(
+                make_req(14, "desktop_windows", json!({}), Some(caller)),
+                Some(104),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(w_declined.code, Some(ErrorCode::UserDeclined));
+    assert!(
+        w_declined
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains(aerodesk_protocol::USER_DECLINED_GUIDANCE),
+        "daemon must sink USER_DECLINED_GUIDANCE into message: {:?}",
+        w_declined.message
+    );
+
+    // 4. Race test: RemoteGuard already published active before poller acquires `inner`,
+    //    then `on_monitor_fault_if_current(ep)` arrives first -> remote takeover MUST win
+    //    and latch `require_explicit_regrant` instead of clearing the active session as Idle.
+    let backend_race = Arc::new(V47Backend::new());
+    let mutex_race = Arc::new(LocalTestMutexProvider::new());
+    let ledger_race = test_ledger("v47_remote_race_monitor_fault");
+    let dispatcher_race = DaemonDispatcher::new(
+        DaemonConfig::default(),
+        MinimalPolicy::default(),
+        mutex_race.clone(),
+        OperationLedger::load_or_new(&ledger_race),
+        backend_race.clone(),
+    );
+    let caller_race = CallerCard::new("antigravity", "conv-v47-race", Some("AGY".into()), true);
+    let w_race: WindowsResult = serde_json::from_value(
+        dispatcher_race
+            .handle_request_on_connection(
+                make_req(1, "desktop_windows", json!({"mode": "turbo"}), Some(caller_race.clone())),
+                Some(201),
+                &disc,
+            )
+            .result
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(w_race.ok);
+    let race_ep = w_race.control_epoch.unwrap();
+    // Simulate RemoteGuard publishing active BEFORE its poller callback acquires `inner`
+    let _ = dispatcher_race
+        .remote_guard
+        .set_explicit_hold(true, Some("远控抢先发布".into()));
+    assert!(
+        !dispatcher_race.on_monitor_fault_if_current(race_ep),
+        "published RemoteGuard takeover must preempt on_monitor_fault_if_current"
+    );
+    assert!(!mutex_race.is_held());
+    // Release remote hold and start next session -> MUST require explicit human regrant (Some(true))
+    let _ = dispatcher_race.handle_request(
+        IpcRequest {
+            id: 2,
+            method: "desktop_control".into(),
+            params: json!({"action": "remote_release"}),
+            caller: None,
+            channel: IpcChannelKind::Control,
+        },
+        &disc,
+    );
+    let _ = dispatcher_race.handle_request_on_connection(
+        make_req(3, "desktop_windows", json!({"mode": "turbo"}), Some(caller_race)),
+        Some(202),
+        &disc,
+    );
+    assert_eq!(
+        backend_race.banner_require_approvals.lock().unwrap().last().copied(),
+        Some(Some(true)),
+        "active session preempted by published RemoteGuard before monitor_fault MUST weld explicit regrant"
+    );
+
+    let _ = std::fs::remove_file(&ledger_path);
+    let _ = std::fs::remove_file(&ledger_race);
 }

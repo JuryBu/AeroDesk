@@ -27,26 +27,79 @@ pub const YOGO_GLOW_FEATHER_HEX: &str = "#F5BCC4";
 pub const INTERRUPT_INTERACTION_GUIDANCE: &str = concat!(
     "先让出桌面，不要立即重试，继续能在后台做的工作。",
     "若原因不明，在当前对话或猫猫连线问本人一次「刚才是你在用电脑吗？」",
-    "按约定安排主动回查（如 5～10 分钟），不要一直等回复。",
+    "停下来前先挂主动回查定时（如 5～10 分钟），不要干等回复。",
     "本人明确叫停或远控仍占用时不要抢回。",
     "确认是意外、桌面空闲且原授权仍有效时，查 desktop_status（有 operation_id 就带上），",
     "按状态自行恢复或重新申请，先核对现场再继续，不重放原动作。"
 );
 
-/// Appends `INTERRUPT_INTERACTION_GUIDANCE` once while preserving the original reason verbatim.
-pub fn with_interrupt_guidance(reason: impl AsRef<str>) -> String {
-    let trimmed = reason.as_ref().trim();
+/// Single-source guidance for `approval_unavailable` (timeout/occlusion/explicit-regrant wait)
+/// emitted by the daemon so both current and legacy resident MCP bridges receive identical guidance.
+pub const APPROVAL_UNAVAILABLE_GUIDANCE: &str = concat!(
+    "本次非真人接管也非本人点暂不，未执行操作。",
+    "请先核查是否因屏幕遮挡或此前真接管需本人点击，同时继续能在后台做的工作；",
+    "在当前对话或猫猫连线问本人一次，停下来前先挂主动回查定时（如 5～10 分钟），",
+    "在原授权仍有效、本人未叫停且桌面空闲时再查 desktop_status 后重试，不要干等。"
+);
+
+/// Single-source guidance for internal input/glow monitor faults emitted by the daemon.
+/// Explicitly avoids claiming the session was automatically released and preserves non-replay rules.
+pub const MONITOR_FAULT_GUIDANCE: &str = concat!(
+    "这是键鼠或屏幕监视的内部异常，并非真人接管。",
+    "若上步已提交写入，须先查 desktop_status(operation_id) 核实原结果、严禁重放，也不要假定会话已自动释放；",
+    "请先查 desktop_status 核清当前状态后再按需继续。",
+    "若连续出现或原因不明，继续能在后台做的工作，在当前对话或猫猫连线问本人一次，",
+    "停下来前先挂主动回查定时（如 5～10 分钟），在原授权仍有效、本人未叫停且桌面空闲后再重试，不要干等。"
+);
+
+/// Single-source guidance when the user explicitly clicked Decline on the pre-start prompt.
+pub const USER_DECLINED_GUIDANCE: &str = concat!(
+    "未启动/未执行操作；请勿催促或立即重复抢屏弹窗，继续不占用桌面的工作，",
+    "需要时在当前对话或猫猫连线简短说明并等本人回应。"
+);
+
+fn append_guidance_once(reason: &str, guidance: &str) -> String {
+    let trimmed = reason.trim();
     if trimmed.is_empty() {
-        return INTERRUPT_INTERACTION_GUIDANCE.to_string();
+        return guidance.to_string();
     }
-    if trimmed.contains(INTERRUPT_INTERACTION_GUIDANCE) {
+    if trimmed.contains(guidance) {
         return trimmed.to_string();
     }
     if trimmed.ends_with(['。', '！', '!', '.', '；', ';']) {
-        format!("{trimmed} {INTERRUPT_INTERACTION_GUIDANCE}")
+        format!("{trimmed} {guidance}")
     } else {
-        format!("{trimmed}。{INTERRUPT_INTERACTION_GUIDANCE}")
+        format!("{trimmed}。{guidance}")
     }
+}
+
+/// Appends `INTERRUPT_INTERACTION_GUIDANCE` once while preserving the original reason verbatim.
+pub fn with_interrupt_guidance(reason: impl AsRef<str>) -> String {
+    append_guidance_once(reason.as_ref(), INTERRUPT_INTERACTION_GUIDANCE)
+}
+
+/// Appends `APPROVAL_UNAVAILABLE_GUIDANCE` once while preserving the original reason verbatim.
+pub fn with_approval_unavailable_guidance(reason: impl AsRef<str>) -> String {
+    append_guidance_once(reason.as_ref(), APPROVAL_UNAVAILABLE_GUIDANCE)
+}
+
+/// Appends `MONITOR_FAULT_GUIDANCE` once while preserving the original reason verbatim.
+pub fn with_monitor_fault_guidance(reason: impl AsRef<str>) -> String {
+    append_guidance_once(reason.as_ref(), MONITOR_FAULT_GUIDANCE)
+}
+
+/// Appends `USER_DECLINED_GUIDANCE` once while preserving the original reason verbatim.
+pub fn with_user_declined_guidance(reason: impl AsRef<str>) -> String {
+    append_guidance_once(reason.as_ref(), USER_DECLINED_GUIDANCE)
+}
+
+/// Returns true when an internal error message represents an input/overlay monitor fault
+/// rather than a generic unexpected failure.
+pub fn is_monitor_fault_message(message: &str) -> bool {
+    message.contains("monitor_fault:")
+        || message.contains("键鼠监视异常退出")
+        || message.contains("屏幕边缘提示异常退出")
+        || message.contains("原会话监视或提示已失效")
 }
 
 /// Single source of truth for minimal hard-forbidden process names (lowercase basenames).
@@ -264,5 +317,43 @@ mod tests {
         assert!(!is_hard_forbidden_process_name("codex.exe"));
         assert!(!is_hard_forbidden_process_name("claude.exe"));
         assert!(!is_hard_forbidden_process_name("notepad.exe"));
+    }
+
+    #[test]
+    fn v47_guidance_helpers_preserve_reason_dedup_once_and_detect_monitor_fault() {
+        let int1 = with_interrupt_guidance("真人按下急停热键");
+        assert!(int1.starts_with("真人按下急停热键"));
+        assert!(int1.contains("主动回查定时（如 5～10 分钟）"));
+        assert_eq!(with_interrupt_guidance(&int1), int1);
+        assert_eq!(int1.matches(INTERRUPT_INTERACTION_GUIDANCE).count(), 1);
+
+        let app1 = with_approval_unavailable_guidance("等待屏幕提示或本人确认超时");
+        assert!(app1.starts_with("等待屏幕提示或本人确认超时"));
+        assert!(app1.contains("非真人接管") && app1.contains("主动回查定时（如 5～10 分钟）"));
+        assert_eq!(with_approval_unavailable_guidance(&app1), app1);
+        assert_eq!(app1.matches(APPROVAL_UNAVAILABLE_GUIDANCE).count(), 1);
+
+        let mf1 = with_monitor_fault_guidance("monitor_fault:启动监视：键鼠监视异常退出");
+        assert!(mf1.starts_with("monitor_fault:启动监视：键鼠监视异常退出"));
+        assert!(
+            mf1.contains("非真人接管")
+                && mf1.contains("desktop_status(operation_id)")
+                && mf1.contains("严禁重放")
+                && mf1.contains("不要假定会话已自动释放")
+                && mf1.contains("主动回查定时（如 5～10 分钟）")
+        );
+        assert_eq!(with_monitor_fault_guidance(&mf1), mf1);
+        assert_eq!(mf1.matches(MONITOR_FAULT_GUIDANCE).count(), 1);
+
+        let dec1 = with_user_declined_guidance("本人点击暂不");
+        assert!(dec1.starts_with("本人点击暂不"));
+        assert!(dec1.contains("请勿催促"));
+        assert_eq!(with_user_declined_guidance(&dec1), dec1);
+        assert_eq!(dec1.matches(USER_DECLINED_GUIDANCE).count(), 1);
+
+        assert!(is_monitor_fault_message("monitor_fault:启动监视：键鼠监视异常退出"));
+        assert!(is_monitor_fault_message("屏幕边缘提示异常退出"));
+        assert!(is_monitor_fault_message("原会话监视或提示已失效"));
+        assert!(!is_monitor_fault_message("普通内部错误"));
     }
 }

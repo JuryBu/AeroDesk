@@ -3446,3 +3446,93 @@ fn hello_extended_flag_was_unresolved_protection_status_submitted_resolve_and_co
 
     let _ = std::fs::remove_dir_all(&paths.root);
 }
+
+#[test]
+fn v47_mcp_guidance_covers_monitor_fault_control_and_never_duplicates_daemon_guidance() {
+    let factory = Arc::new(MockFactory::new());
+    factory.push_hello(2);
+    // 1. Daemon already attached APPROVAL_UNAVAILABLE_GUIDANCE -> MCP keeps exact single copy
+    factory.business_responses.lock().unwrap().push(Ok(
+        serde_json::json!({"id":1,"result":{
+            "ok":false,"windows":[],"tray_items":[],"control_epoch":8,
+            "code":"approval_unavailable","next":"reobserve",
+            "message":aerodesk_protocol::with_approval_unavailable_guidance("等待屏幕提示或本人确认超时")
+        }}).to_string(),
+    ));
+    // 2. Daemon already attached MONITOR_FAULT_GUIDANCE -> MCP keeps exact single copy
+    factory.business_responses.lock().unwrap().push(Ok(
+        serde_json::json!({"id":3,"result":{
+            "ok":false,"elements":[],"truncated":false,"control_epoch":16,
+            "code":"internal_error","next":"reobserve",
+            "message":aerodesk_protocol::with_monitor_fault_guidance("monitor_fault:启动监视：键鼠监视异常退出")
+        }}).to_string(),
+    ));
+    // 3. Bare monitor_fault message without daemon guidance -> MCP still appends MONITOR_FAULT_GUIDANCE
+    factory.business_responses.lock().unwrap().push(Ok(
+        serde_json::json!({"id":4,"result":{
+            "ok":false,"elements":[],"truncated":false,"control_epoch":17,
+            "code":"internal_error","next":"reobserve",
+            "message":"monitor_fault:启动监视：键鼠监视异常退出"
+        }}).to_string(),
+    ));
+    // 4. desktop_control(resume) monitor_fault -> MCP surfaces MONITOR_FAULT_GUIDANCE cleanly once
+    factory.business_responses.lock().unwrap().push(Ok(
+        serde_json::json!({"id":5,"result":{
+            "ok":false,"action":"resume","state":"paused","control_epoch":18,
+            "code":"internal_error","next":"reobserve",
+            "message":"原会话监视或提示已失效（非真人接管）"
+        }}).to_string(),
+    ));
+
+    let paths = temp_paths("v47_guidance_mcp");
+    let mut server = McpStdioServer::new(
+        McpBridgeConfig {
+            caller: CallerCard::new("antigravity", "conv-v47-mcp", None, true),
+            data_paths: paths.clone(),
+            enforced_scope: None,
+            connect_timeout: Duration::from_secs(1),
+            rpc_timeout: Duration::from_secs(1),
+        },
+        factory,
+    );
+
+    let r1 = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"desktop_windows","arguments":{}}}"#,
+        )
+        .unwrap();
+    assert_eq!(r1["result"]["isError"], false);
+    let t1 = r1["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(t1.matches(aerodesk_protocol::APPROVAL_UNAVAILABLE_GUIDANCE).count(), 1, "{t1}");
+    assert!(t1.contains("主动回查定时（如 5～10 分钟）"), "{t1}");
+
+    let r2 = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"desktop_observe","arguments":{"view":"tree"}}}"#,
+        )
+        .unwrap();
+    assert_eq!(r2["result"]["isError"], false);
+    let t2 = r2["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(t2.matches(aerodesk_protocol::MONITOR_FAULT_GUIDANCE).count(), 1, "{t2}");
+
+    let r3 = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"desktop_observe","arguments":{"view":"tree"}}}"#,
+        )
+        .unwrap();
+    assert_eq!(r3["result"]["isError"], false);
+    let t3 = r3["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(t3.matches(aerodesk_protocol::MONITOR_FAULT_GUIDANCE).count(), 1, "{t3}");
+    assert!(t3.contains("desktop_status(operation_id)") && t3.contains("不要假定会话已自动释放"), "{t3}");
+
+    let r4 = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"desktop_control","arguments":{"action":"resume"}}}"#,
+        )
+        .unwrap();
+    assert_eq!(r4["result"]["isError"], false);
+    let t4 = r4["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(t4.matches(aerodesk_protocol::MONITOR_FAULT_GUIDANCE).count(), 1, "{t4}");
+
+    let _ = std::fs::remove_dir_all(&paths.root);
+}

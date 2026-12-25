@@ -4,8 +4,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use aerodesk_protocol::{
-    with_interrupt_guidance, ActBatchRequest, ActBatchResult, ActStep, ActionEffect, ActionPhase,
-    AuthorizationScope,
+    is_monitor_fault_message, with_approval_unavailable_guidance, with_interrupt_guidance,
+    with_monitor_fault_guidance, with_user_declined_guidance, ActBatchRequest, ActBatchResult,
+    ActStep, ActionEffect, ActionPhase, AuthorizationScope,
     BeforeCondition, CallerCard, ConfirmationPrompt, ControlAction, ControlRequest, ControlResult,
     DesktopBackend, DetailLevel, DisconnectSignal, ErrorCode, Evidence, ExpectCondition,
     GlowVisualState, HelloParams, HelloResult, IpcChannelKind, IpcRequest, IpcResponse,
@@ -331,8 +332,7 @@ impl DaemonDispatcher {
                 ),
             )
         } else if guard.session.state() == SessionState::Paused && guard.session.is_owner(caller) {
-            let can_resume_hint =
-                guard.session.pause_reason().is_some() && !guard.session.requires_explicit_regrant();
+            let can_resume_hint = guard.session.is_paused_slot_resumable();
             let (next, msg) = if !can_resume_hint {
                 (
                     NextHint::HandoffToUser,
@@ -617,11 +617,32 @@ impl DaemonDispatcher {
     }
 
     pub fn on_monitor_fault_if_current(&self, epoch: u64) -> bool {
-        let mut guard = self.inner.lock().expect("daemon state poisoned");
-        if guard.session.current_epoch() != epoch || self.apply_takeover_locked(&mut guard) {
-            return false;
+        let mut need_remote_sync = false;
+        let ended = {
+            let mut guard = self.inner.lock().expect("daemon state poisoned");
+            if self.remote_guard.is_active() {
+                if !guard.session.is_remote_held() {
+                    guard.clear_ephemeral_refs();
+                    let new_epoch = guard
+                        .session
+                        .set_remote_hold(true, self.remote_guard.active_reason());
+                    self.backend.emergency_stop_and_release_keys(new_epoch);
+                    self.backend.set_glow_state(GlowVisualState::Hidden);
+                    need_remote_sync = true;
+                }
+                false
+            } else if guard.session.current_epoch() != epoch
+                || self.apply_takeover_locked(&mut guard)
+            {
+                false
+            } else {
+                self.end_faulted_control(&mut guard, epoch)
+            }
+        };
+        if need_remote_sync {
+            self.sync_backend_remote_hold();
         }
-        self.end_faulted_control(&mut guard, epoch)
+        ended
     }
 
     fn end_faulted_control(&self, guard: &mut DaemonInner, epoch: u64) -> bool {
@@ -634,7 +655,8 @@ impl DaemonDispatcher {
             return false;
         }
         guard.clear_ephemeral_refs();
-        guard.session.mark_explicit_regrant_required();
+        // Internal monitor/glow faults sever the broken session and clear all ephemeral handles/locks,
+        // without adding or clearing machine-wide `require_explicit_regrant` (true takeover latch only).
         let next_epoch = guard.session.force_release_for_shutdown();
         self.backend.emergency_stop_and_release_keys(next_epoch);
         self.backend.set_glow_state(GlowVisualState::Hidden);
@@ -1164,6 +1186,9 @@ impl DaemonDispatcher {
             {
                 self.rollback_idle_session_if_same(&mut guard, &caller, control_epoch);
             }
+            if !listed.ok {
+                enrich_non_ok_guidance(listed.code, &mut listed.next, &mut listed.message);
+            }
         }
         IpcResponse::ok(id, serde_json::to_value(listed).unwrap())
     }
@@ -1363,6 +1388,7 @@ impl DaemonDispatcher {
             {
                 self.rollback_idle_session_if_same(&mut guard, &caller, control_epoch);
             }
+            enrich_non_ok_guidance(observed.code, &mut observed.next, &mut observed.message);
         }
         IpcResponse::ok(id, serde_json::to_value(observed).unwrap())
     }
@@ -1612,6 +1638,9 @@ impl DaemonDispatcher {
                 self.mark_takeover_if_same_session(&mut guard, &caller, control_epoch);
                 zoomed.owner = guard.session.public_owner_summary();
             }
+            if !zoomed.ok {
+                enrich_non_ok_guidance(zoomed.code, &mut zoomed.next, &mut zoomed.message);
+            }
         }
         IpcResponse::ok(id, serde_json::to_value(zoomed).unwrap())
     }
@@ -1751,7 +1780,7 @@ impl DaemonDispatcher {
                 }
             };
 
-            if let Err(err) = guard.session.try_begin_write(&oid) {
+            if let Err(err) = guard.session.try_begin_write(epoch, &oid) {
                 if was_idle {
                     self.rollback_idle_session_if_same(&mut guard, &caller, epoch);
                 }
@@ -1779,7 +1808,7 @@ impl DaemonDispatcher {
             ) {
                 Ok(BeginOperationOutcome::ProceedNew) => {}
                 Ok(other) => {
-                    guard.session.finish_write(&oid);
+                    guard.session.finish_write(epoch, &oid);
                     if was_idle {
                         self.rollback_idle_session_if_same(&mut guard, &caller, epoch);
                     }
@@ -1787,7 +1816,7 @@ impl DaemonDispatcher {
                     return IpcResponse::ok(id, serde_json::to_value(replay).unwrap());
                 }
                 Err(e) => {
-                    guard.session.finish_write(&oid);
+                    guard.session.finish_write(epoch, &oid);
                     if was_idle {
                         self.rollback_idle_session_if_same(&mut guard, &caller, epoch);
                     }
@@ -1843,7 +1872,7 @@ impl DaemonDispatcher {
         ) = {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
-            guard.session.finish_write(&oid);
+            guard.session.finish_write(control_epoch, &oid);
             let still_connected = !disconnected_after_launch && !disconnect.is_latched();
             let is_submitted_unverified = !launched.ok
                 && launched.phase == ActionPhase::Submitted
@@ -1986,6 +2015,9 @@ impl DaemonDispatcher {
                 && launched.effect == ActionEffect::None
             {
                 self.rollback_idle_session_if_same(&mut guard, &caller, control_epoch);
+            }
+            if !launched.ok {
+                enrich_non_ok_guidance(launched.code, &mut launched.next, &mut launched.message);
             }
 
             let ledger_evidence = if launched.ok {
@@ -2408,7 +2440,7 @@ impl DaemonDispatcher {
                 return IpcResponse::ok(id, serde_json::to_value(res).unwrap());
             }
 
-            if let Err(err) = guard.session.try_begin_write(&req.operation_id) {
+            if let Err(err) = guard.session.try_begin_write(control_epoch, &req.operation_id) {
                 let mut res = batch_error(
                     req.operation_id,
                     ActionPhase::Failed,
@@ -2434,11 +2466,11 @@ impl DaemonDispatcher {
                 Ok(BeginOperationOutcome::ReplayTerminal(existing))
                 | Ok(BeginOperationOutcome::InFlightOrUnknown(existing))
                 | Ok(BeginOperationOutcome::Conflict(existing)) => {
-                    guard.session.finish_write(&req.operation_id);
+                    guard.session.finish_write(control_epoch, &req.operation_id);
                     return IpcResponse::ok(id, serde_json::to_value(existing).unwrap());
                 }
                 Err(e) => {
-                    guard.session.finish_write(&req.operation_id);
+                    guard.session.finish_write(control_epoch, &req.operation_id);
                     return IpcResponse::err(
                         id,
                         ErrorCode::InternalError,
@@ -2766,6 +2798,7 @@ impl DaemonDispatcher {
                         ),
                         Some(1),
                     );
+                    enrich_non_ok_guidance(res.code, &mut res.next, &mut res.message);
                     res.owner = final_owner;
                     final_result = Some(res);
                     break;
@@ -2799,7 +2832,7 @@ impl DaemonDispatcher {
                     break;
                 }
                 StepExecutionOutcome::FailedNoEffect { reason } => {
-                    final_result = Some(batch_error(
+                    let mut res = batch_error(
                         req.operation_id.clone(),
                         ActionPhase::Failed,
                         partial_or_none(completed),
@@ -2809,7 +2842,9 @@ impl DaemonDispatcher {
                         NextHint::Reobserve,
                         sanitize_occlusion_reason_for_scope(reason, &scope),
                         Some(1),
-                    ));
+                    );
+                    enrich_non_ok_guidance(res.code, &mut res.next, &mut res.message);
+                    final_result = Some(res);
                     break;
                 }
                 StepExecutionOutcome::Unsupported { reason } => {
@@ -2853,7 +2888,7 @@ impl DaemonDispatcher {
         ) = {
             let mut guard = self.inner.lock().expect("daemon state poisoned");
             self.sync_pending_takeover_locked(&mut guard);
-            guard.session.finish_write(&req.operation_id);
+            guard.session.finish_write(control_epoch, &req.operation_id);
             if !disconnected_now
                 && !disconnect.is_latched()
                 && (result.ok
@@ -3544,8 +3579,10 @@ impl DaemonDispatcher {
                             } else if abort_epoch_opt.is_some() {
                                 (
                                     ErrorCode::InternalError,
-                                    NextHint::HandoffToUser,
-                                    "原会话监视或提示已失效（非真人接管），已安全停止并切断旧票，无法原位恢复；请先调 desktop_control(action=\"release\") 释放后再重新由本人确认开启。".into(),
+                                    NextHint::Reobserve,
+                                    with_monitor_fault_guidance(
+                                        "原会话监视或提示已失效（非真人接管），已安全停止并切断旧票，无法原位恢复；请先调 desktop_control(action=\"release\") 释放后再重新开启",
+                                    ),
                                 )
                             } else {
                                 (
@@ -5210,6 +5247,54 @@ fn validate_resolved_step_epoch(
         validate_window_focused_epoch("expect.window_focused", value, guard)?;
     }
     Ok(())
+}
+
+fn enrich_non_ok_guidance(
+    code: Option<ErrorCode>,
+    next: &mut Option<NextHint>,
+    message: &mut Option<String>,
+) {
+    match code {
+        Some(ErrorCode::ApprovalUnavailable) => {
+            let base = message
+                .as_deref()
+                .unwrap_or("开跑确认提示未能就绪或等待超时");
+            *message = Some(with_approval_unavailable_guidance(base));
+        }
+        Some(ErrorCode::UserDeclined) => {
+            let base = message
+                .as_deref()
+                .unwrap_or("本人已在确认窗口明确选择暂不开始");
+            *message = Some(with_user_declined_guidance(base));
+        }
+        Some(ErrorCode::InternalError)
+            if message.as_deref().is_some_and(is_monitor_fault_message) =>
+        {
+            if matches!(*next, None | Some(NextHint::HandoffToUser)) {
+                *next = Some(NextHint::Reobserve);
+            }
+            let base = message
+                .as_deref()
+                .unwrap_or("键鼠或屏幕监视发生内部异常");
+            *message = Some(with_monitor_fault_guidance(base));
+        }
+        Some(ErrorCode::OutcomeUnknown)
+            if message.as_deref().is_some_and(is_monitor_fault_message) =>
+        {
+            // Keep OutcomeUnknown + InspectTarget intact while clarifying non-takeover monitor fault & non-replay.
+            let base = message
+                .as_deref()
+                .unwrap_or("monitor_fault:写入提交后监视异常，结果待核");
+            *message = Some(with_monitor_fault_guidance(base));
+        }
+        Some(ErrorCode::UserControl) => {
+            let base = message
+                .as_deref()
+                .unwrap_or("桌面控制已交还给真人或远控会话");
+            *message = Some(with_interrupt_guidance(base));
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]

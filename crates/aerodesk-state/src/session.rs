@@ -127,12 +127,18 @@ struct ActiveOwnership {
     approved_connection_id: Option<u64>,
     /// True only when the backend successfully kept the live session presence across `E -> P` unknown pause.
     rebound_soft_pause: bool,
+    /// Per-slot invalidation set when an internal soft-rebind fails: blocks in-place `resume` on
+    /// this broken paused slot (requiring explicit `release` and fresh claim) WITHOUT latching
+    /// machine-wide `require_explicit_regrant` against future healthy sessions.
+    slot_invalidated: bool,
     /// Orthogonal flag indicating the owning live client lost its connection (`stale_owner`).
     connection_stale: bool,
     /// Active business connection id currently bound to this ownership, preventing late disconnect races.
     active_connection_id: Option<u64>,
-    /// Prevents concurrent writes from the same caller from interleaving keystrokes.
-    in_flight_write_op: Option<String>,
+    /// Prevents concurrent writes from the same caller from interleaving keystrokes,
+    /// bound to `(started_epoch, operation_id)` so a late `finish_write` from an earlier
+    /// owner/epoch can never clear a newer owner's write slot with the same `operation_id`.
+    in_flight_write_op: Option<(u64, String)>,
     /// Optional per-session UI display note (e.g. conversation title); never replaces CallerCard or scope,
     /// and is strictly cleared on disconnect, connection switch, takeover, stop, release, or owner change.
     request_caller_note: Option<String>,
@@ -173,9 +179,10 @@ pub struct SessionManager {
     /// Blocks new AI claims even from `Idle` and NEVER auto-resumes prior AI sessions upon release.
     remote_hold: bool,
     remote_reason: Option<String>,
-    /// Machine-level negative latch set on human takeover, remote hold, monitor fault, or failed
-    /// in-place rebind. Survives `release`/`stop`/disconnect and forces explicit human click approval
-    /// (`VisualBannerUpdate.require_approval = Some(true)`) before any new session may run.
+    /// Machine-level negative latch set ONLY on real human takeover or remote control interrupting
+    /// a live AI session. Survives `release`/`stop`/disconnect and forces explicit human click approval
+    /// (`VisualBannerUpdate.require_approval = Some(true)`) before the next session may run.
+    /// Idle remote-control sessions and internal monitor/rebind faults neither set nor clear this latch.
     require_explicit_regrant: bool,
 }
 
@@ -228,6 +235,16 @@ impl SessionManager {
         })
     }
 
+    pub fn is_paused_slot_resumable(&self) -> bool {
+        !self.remote_hold
+            && !self.require_explicit_regrant
+            && self.ownership.as_ref().is_some_and(|o| {
+                o.control_state == SessionState::Paused
+                    && o.pause_reason.is_some()
+                    && !o.slot_invalidated
+            })
+    }
+
     pub fn can_owner_resume(
         &self,
         caller: &CallerCard,
@@ -242,7 +259,9 @@ impl SessionManager {
         }
         match current.effective_state() {
             SessionState::Paused => {
-                if current.rebound_soft_pause {
+                if current.slot_invalidated || current.pause_reason.is_none() {
+                    Some(false)
+                } else if current.rebound_soft_pause {
                     Some(self.can_rebind_on_resume(caller, connection_id))
                 } else {
                     let conn_mismatch = matches!(
@@ -302,6 +321,8 @@ impl SessionManager {
     }
 
     /// Marks a failed `E -> P` soft rebind ONLY if the session still belongs to `caller` on `expected_epoch`.
+    /// When `invalidate_slot` is true, severs this broken paused slot so it cannot be silently resumed
+    /// without `release` + fresh claim, while neither adding nor clearing machine-wide `require_explicit_regrant`.
     /// When `bump_for_cleanup` is true (because the backend had already migrated its live presence to `expected_epoch`),
     /// bumps to `expected_epoch + 1` and returns `Some(cleanup_epoch)` so `emergency_stop_and_release_keys(cleanup_epoch)`
     /// strictly tears down `expected_epoch` without ever touching a newer owner/epoch.
@@ -309,7 +330,7 @@ impl SessionManager {
         &mut self,
         caller: &CallerCard,
         expected_epoch: u64,
-        force_regrant: bool,
+        invalidate_slot: bool,
         bump_for_cleanup: bool,
     ) -> Option<u64> {
         let same_slot = self.current_epoch() == expected_epoch
@@ -320,10 +341,10 @@ impl SessionManager {
         if !same_slot {
             return None;
         }
-        if force_regrant {
-            self.require_explicit_regrant = true;
-        }
         if let Some(current) = &mut self.ownership {
+            if invalidate_slot {
+                current.slot_invalidated = true;
+            }
             current.live_approved = false;
             current.approved_connection_id = None;
             current.rebound_soft_pause = false;
@@ -354,13 +375,15 @@ impl SessionManager {
                 && o.control_state == SessionState::Paused
                 && o.pause_reason == Some(PauseReason::UnknownInFlight)
                 && o.rebound_soft_pause
+                && !o.slot_invalidated
                 && o.live_approved
                 && !o.connection_stale
         })
     }
 
     /// Aborts a failed `P -> R` resume rebind ONLY if the session still belongs to `caller` on `expected_epoch`.
-    /// Never overwrites `UserTakeover` and never bumps or interrupts a newer owner/epoch.
+    /// Never overwrites `UserTakeover`, never bumps or interrupts a newer owner/epoch, and never adds or clears
+    /// machine-wide `require_explicit_regrant` (severs only this paused slot via `slot_invalidated`).
     pub fn abort_failed_resume_rebind(
         &mut self,
         caller: &CallerCard,
@@ -374,13 +397,13 @@ impl SessionManager {
         if !same_slot {
             return None;
         }
-        self.require_explicit_regrant = true;
         let new_epoch = self.bump_epoch();
         if let Some(current) = &mut self.ownership {
             if current.control_state != SessionState::UserTakeover {
                 current.control_state = SessionState::Paused;
             }
             current.pause_reason = None;
+            current.slot_invalidated = true;
             current.live_approved = false;
             current.approved_connection_id = None;
             current.rebound_soft_pause = false;
@@ -401,11 +424,16 @@ impl SessionManager {
 
     /// Engages or releases lower-level remote-control priority hold.
     /// Engaging immediately bumps `control_epoch` and drops any active AI ownership & OS mutex.
+    /// Only interrupting a live AI session (`ownership.is_some()`) latches `require_explicit_regrant`;
+    /// idle remote-control sessions neither set nor clear an existing `require_explicit_regrant`.
     /// Releasing clears the hold back to `Idle` and NEVER auto-resumes prior AI sessions.
     pub fn set_remote_hold(&mut self, active: bool, reason: Option<String>) -> u64 {
         if active {
+            let interrupted_live_session = self.ownership.is_some();
             self.remote_hold = true;
-            self.require_explicit_regrant = true;
+            if interrupted_live_session {
+                self.require_explicit_regrant = true;
+            }
             self.remote_reason = Some(
                 reason.unwrap_or_else(|| "远控会话正在接管桌面，AeroDesk 已立即让手".into()),
             );
@@ -606,6 +634,7 @@ impl SessionManager {
             live_approved: false,
             approved_connection_id: None,
             rebound_soft_pause: false,
+            slot_invalidated: false,
             connection_stale: false,
             active_connection_id: connection_id,
             in_flight_write_op: None,
@@ -619,7 +648,11 @@ impl SessionManager {
     }
 
     /// Prevents concurrent writes from the same caller from interleaving inputs.
-    pub fn try_begin_write(&mut self, operation_id: &str) -> Result<(), OwnershipError> {
+    pub fn try_begin_write(
+        &mut self,
+        started_epoch: u64,
+        operation_id: &str,
+    ) -> Result<(), OwnershipError> {
         let Some(current) = self.ownership.as_mut() else {
             return Err(OwnershipError {
                 code: ErrorCode::NotOwner,
@@ -628,7 +661,7 @@ impl SessionManager {
                 owner: None,
             });
         };
-        if let Some(active_op) = current.in_flight_write_op.as_deref() {
+        if let Some((_, active_op)) = current.in_flight_write_op.as_ref() {
             return Err(OwnershipError {
                 code: ErrorCode::Busy,
                 next: NextHint::WaitOwner,
@@ -638,13 +671,16 @@ impl SessionManager {
                 owner: self.public_owner_summary(),
             });
         }
-        current.in_flight_write_op = Some(operation_id.to_string());
+        current.in_flight_write_op = Some((started_epoch, operation_id.to_string()));
         Ok(())
     }
 
-    pub fn finish_write(&mut self, operation_id: &str) {
+    pub fn finish_write(&mut self, started_epoch: u64, operation_id: &str) {
         if let Some(current) = self.ownership.as_mut() {
-            if current.in_flight_write_op.as_deref() == Some(operation_id) {
+            if matches!(
+                current.in_flight_write_op.as_ref(),
+                Some((ep, op)) if *ep == started_epoch && op == operation_id
+            ) {
                 current.in_flight_write_op = None;
             }
         }
@@ -882,11 +918,20 @@ impl SessionManager {
         }
         self.verify_owner(caller)?;
 
-        let (control_state, rebound_soft_pause, connection_stale, active_cid) = {
+        let (
+            control_state,
+            rebound_soft_pause,
+            slot_invalidated,
+            pause_reason,
+            connection_stale,
+            active_cid,
+        ) = {
             let current = self.ownership.as_ref().expect("verified owner");
             (
                 current.control_state,
                 current.rebound_soft_pause,
+                current.slot_invalidated,
+                current.pause_reason,
                 current.connection_stale,
                 current.active_connection_id,
             )
@@ -977,11 +1022,11 @@ impl SessionManager {
                         owner: self.public_owner_summary(),
                     });
                 }
-                if self.require_explicit_regrant {
+                if self.require_explicit_regrant || slot_invalidated || pause_reason.is_none() {
                     return Err(OwnershipError {
                         code: ErrorCode::SessionPaused,
                         next: NextHint::HandoffToUser,
-                        message: "原会话已失效且需重新确认（非本次刚触发的真人接管）；请先调 desktop_control(action=\"release\") 释放后再由本人确认开启。".into(),
+                        message: "原会话已失效且无法原位恢复（非本次刚触发的真人接管）；请先调 desktop_control(action=\"release\") 释放后再重新开启确认。".into(),
                         owner: self.public_owner_summary(),
                     });
                 }
@@ -1034,6 +1079,7 @@ impl SessionManager {
             current.control_state = SessionState::Active;
             current.pause_reason = None;
             current.rebound_soft_pause = false;
+            current.slot_invalidated = false;
             current.connection_stale = false;
         }
         Ok(new_epoch)
@@ -1271,5 +1317,105 @@ mod tests {
         assert!(sm.requires_explicit_regrant());
         sm.release(&caller).unwrap();
         assert!(sm.requires_explicit_regrant());
+    }
+
+    #[test]
+    fn v47_idle_remote_hold_and_internal_fault_never_latch_or_clear_explicit_regrant() {
+        let provider = Arc::new(LocalTestMutexProvider::new());
+        let mut sm = SessionManager::new(provider);
+        let caller = CallerCard::new("antigravity", "conv-v47", None, true);
+
+        // 1. Idle remote hold -> release MUST NOT latch require_explicit_regrant
+        assert!(!sm.requires_explicit_regrant());
+        sm.set_remote_hold(true, Some("空闲远控进入".into()));
+        assert!(sm.is_remote_held());
+        assert!(!sm.requires_explicit_regrant(), "idle remote hold must not weld regrant latch");
+        sm.set_remote_hold(false, None);
+        assert!(!sm.is_remote_held());
+        assert!(!sm.requires_explicit_regrant());
+
+        // 2. Failed soft-rebind invalidates ONLY the broken slot (blocks silent resume),
+        //    without latching machine-wide require_explicit_regrant.
+        let ep1 = sm.ensure_active_for_caller(&caller, Some(11)).unwrap();
+        sm.confirm_live_approved(&caller, ep1);
+        let ep_p = sm.pause_on_unknown_in_flight();
+        assert!(sm.mark_soft_rebind_failed_for_epoch(&caller, ep_p, true, false).is_some());
+        assert!(!sm.requires_explicit_regrant(), "soft rebind failure must not weld regrant latch");
+        assert_eq!(sm.can_owner_resume(&caller, Some(11)), Some(false));
+        assert_eq!(
+            sm.resume_paused(&caller, Some(11), false).unwrap_err().code,
+            ErrorCode::SessionPaused
+        );
+        sm.release(&caller).unwrap();
+        assert!(!sm.requires_explicit_regrant());
+
+        // 3. Aborted resume rebind also invalidates only the broken slot without welding regrant latch
+        let ep2 = sm.ensure_active_for_caller(&caller, Some(12)).unwrap();
+        sm.confirm_live_approved(&caller, ep2);
+        let ep_p2 = sm.pause_on_unknown_in_flight();
+        assert!(sm.mark_soft_pause_rebound(&caller, ep_p2));
+        let ResumeOutcome::SoftRebind { new_epoch, .. } =
+            sm.resume_paused(&caller, Some(12), false).unwrap()
+        else {
+            panic!("expected SoftRebind");
+        };
+        assert!(sm.abort_failed_resume_rebind(&caller, new_epoch).is_some());
+        assert!(!sm.requires_explicit_regrant());
+        assert_eq!(sm.can_owner_resume(&caller, Some(12)), Some(false));
+        assert_eq!(
+            sm.resume_paused(&caller, Some(12), false).unwrap_err().code,
+            ErrorCode::SessionPaused
+        );
+        sm.release(&caller).unwrap();
+        assert!(!sm.requires_explicit_regrant());
+
+        // 4. Real human takeover latch is NEVER cleared by idle remote hold or failed soft-rebind
+        let _ = sm.ensure_active_for_caller(&caller, Some(13)).unwrap();
+        sm.mark_user_takeover();
+        assert!(sm.requires_explicit_regrant());
+        sm.release(&caller).unwrap();
+        sm.set_remote_hold(true, Some("空闲远控".into()));
+        sm.set_remote_hold(false, None);
+        assert!(
+            sm.requires_explicit_regrant(),
+            "idle remote hold must NEVER clear an existing real takeover latch"
+        );
+        let _ = sm.force_release_for_shutdown();
+        assert!(
+            sm.requires_explicit_regrant(),
+            "force_release_for_shutdown must NEVER clear an existing real takeover latch"
+        );
+    }
+
+    #[test]
+    fn v47_finish_write_matches_started_epoch_and_op_id_preventing_late_cross_owner_clear() {
+        let provider = Arc::new(LocalTestMutexProvider::new());
+        let mut sm = SessionManager::new(provider);
+        let caller_a = CallerCard::new("antigravity", "conv-late-a", None, true);
+        let caller_b = CallerCard::new("codex", "conv-late-b", None, true);
+
+        let ep_a = sm.ensure_active_for_caller(&caller_a, Some(1)).unwrap();
+        sm.try_begin_write(ep_a, "op-same").unwrap();
+        // Owner A releases (e.g. control pipe stop/release while an older write RPC is still winding down)
+        sm.release(&caller_a).unwrap();
+
+        // Owner B takes over on a higher epoch and starts a write with the SAME operation_id
+        let ep_b = sm.ensure_active_for_caller(&caller_b, Some(2)).unwrap();
+        assert!(ep_b > ep_a);
+        sm.try_begin_write(ep_b, "op-same").unwrap();
+
+        // Late finish_write from Owner A's earlier epoch MUST NOT clear Owner B's active write slot!
+        sm.finish_write(ep_a, "op-same");
+        assert_eq!(
+            sm.try_begin_write(ep_b, "op-other").unwrap_err().code,
+            ErrorCode::Busy,
+            "late finish_write from earlier epoch must not clear new owner's active write slot"
+        );
+
+        // Even if session's current_epoch advances independently, finishing with the slot's own
+        // started_epoch + operation_id clears it cleanly without requiring equality to current_epoch.
+        let _bumped = sm.bump_epoch();
+        sm.finish_write(ep_b, "op-same");
+        sm.try_begin_write(ep_b, "op-other").unwrap();
     }
 }

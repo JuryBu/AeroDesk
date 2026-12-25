@@ -252,7 +252,7 @@ impl Panel {
                     self.view.expanded = false;
                     self.deadline = None;
                 }
-                _ => return Err("approval_unavailable:未及时确认，这次不会使用电脑".into()),
+                _ => return Err(self.view.timeout_reason().into()),
             }
         }
         if input.closed {

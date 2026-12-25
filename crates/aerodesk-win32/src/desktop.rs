@@ -134,7 +134,7 @@ fn stopped_read(handoff: &Handoff, stage: &str) -> (ErrorCode, String) {
     }
 }
 
-fn failed_start_requires_regrant(reason: &str) -> bool {
+fn failed_start_retires_session(reason: &str) -> bool {
     matches!(activation_code(reason), ErrorCode::InternalError)
 }
 
@@ -148,10 +148,9 @@ fn clipboard_code(reason: &str) -> ErrorCode {
     }
 }
 
-fn observation_next(code: ErrorCode, note: &str) -> Option<NextHint> {
+fn observation_next(code: ErrorCode) -> Option<NextHint> {
     Some(match code {
         ErrorCode::UserDeclined => return None,
-        ErrorCode::InternalError if note.starts_with("monitor_fault:") => NextHint::HandoffToUser,
         ErrorCode::HardForbidden => NextHint::HandoffToUser,
         ErrorCode::UserControl => NextHint::ObserveAfterResume,
         ErrorCode::InvalidParams => NextHint::FixRequest,
@@ -161,7 +160,7 @@ fn observation_next(code: ErrorCode, note: &str) -> Option<NextHint> {
 
 fn failure(epoch: u64, code: ErrorCode, note: impl Into<String>) -> ObserveResult {
     let note = note.into();
-    let next = observation_next(code, &note);
+    let next = observation_next(code);
     ObserveResult {
         ok: false,
         page_url: None,
@@ -370,7 +369,7 @@ impl<Reader: Accessibility> WindowsDesktop<Reader> {
         let (session, confirmed) = match Active::start(control, epoch, takeover, state, approve) {
             Ok(session) => session,
             Err(reason) => {
-                if failed_start_requires_regrant(&reason) {
+                if failed_start_retires_session(&reason) {
                     (control.retire)(epoch);
                 }
                 return Err(reason);
@@ -439,13 +438,13 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
         disconnect: &DisconnectSignal,
         caller_host: &str,
     ) -> LaunchAppResult {
-        if !input::yield_before_action() {
+        if let Err(reason) = input::yield_before_action() {
             return LaunchAppResult {
                 ok: false,
                 phase: aerodesk_protocol::ActionPhase::Failed,
                 effect: aerodesk_protocol::ActionEffect::None,
-                code: Some(ErrorCode::Busy),
-                message: Some("手动输入中，未启动或切换窗口".into()),
+                code: Some(activation_code(&reason)),
+                message: Some(format!("{reason}。未启动或切换窗口")),
                 post_observe: None,
                 next: Some(NextHint::Reobserve),
                 control_epoch: Some(epoch),
@@ -482,10 +481,8 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
     }
 
     fn execute_step(&self, step: &Step, epoch: u64, disconnect: &DisconnectSignal) -> ResultStep {
-        if !input::yield_before_action() {
-            return ResultStep::Busy {
-                reason: "手动输入中，未执行动作，请重新观察目标".into(),
-            };
+        if let Err(reason) = input::yield_before_action() {
+            return actions::reject_activation(reason);
         }
         self.perform(step, epoch, disconnect)
     }
@@ -746,7 +743,7 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
             Some(signals) => signals,
             None => return stale(),
         };
-        let interrupted = || interrupted_write(handoff.detected(), disconnect.is_triggered());
+        let interrupted = || interrupted_input(&handoff, disconnect.is_triggered());
         let current =
             || self.current(epoch) && !disconnect.is_triggered() && !cancel.load(Ordering::Acquire);
         let before_input = || Outcome::UserTakeover {
@@ -756,7 +753,7 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
             return before_input();
         }
         if !current() || !known.target.current(true) {
-            return stale();
+            return before_text_failure(&handoff, stale());
         }
         let window_id = &known.target.window.window_id;
         if before
@@ -790,7 +787,7 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
                 if handoff.detected() {
                     return before_input();
                 }
-                return text_read_failure(reason);
+                return before_text_failure(&handoff, text_read_failure(reason));
             }
         }
         let read_started = Instant::now();
@@ -807,14 +804,14 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
         }
         let initial = match read {
             Ok(initial) => initial,
-            Err(reason) => return text_read_failure(reason),
+            Err(reason) => return before_text_failure(&handoff, text_read_failure(reason)),
         };
         let expected = match validate_write(&initial, text, before, expect) {
             Ok(expected) => expected,
             Err(outcome) => return outcome,
         };
         if !current() || !known.target.current(true) {
-            return stale();
+            return before_text_failure(&handoff, stale());
         }
         let completed = type_with_feedback(
             &initial,
@@ -836,7 +833,7 @@ impl<Reader: Accessibility> DesktopBackend for WindowsDesktop<Reader> {
         );
         if completed == TypingFeedback::Busy {
             return Outcome::Busy {
-                reason: "手动输入中，未开始输入文字，请重新观察目标".into(),
+                reason: "手动输入中或监视尚未恢复，未开始输入文字，请重新观察目标".into(),
             };
         }
         if completed == TypingFeedback::InvalidExpectation {
@@ -1056,6 +1053,22 @@ fn type_with_feedback(
     }
 }
 
+fn before_text_failure(handoff: &Handoff, other: Outcome) -> Outcome {
+    if let Some(reason) = handoff.fault_description("输入文字前") {
+        return Outcome::FailedNoEffect { reason };
+    }
+    other
+}
+
+fn interrupted_input(handoff: &Handoff, disconnected: bool) -> Outcome {
+    if let Some(reason) = handoff.fault_description("输入文字时") {
+        return Outcome::UnknownInFlight {
+            reason: format!("{reason}。写入内容未核实，请查原操作号，不要重打"),
+        };
+    }
+    interrupted_write(handoff.detected(), disconnected)
+}
+
 fn interrupted_write(handed_off: bool, disconnected: bool) -> Outcome {
     if handed_off && !disconnected {
         Outcome::UserTakeover {
@@ -1071,6 +1084,16 @@ fn interrupted_write(handed_off: bool, disconnected: bool) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lost_input_monitor_distinguishes_before_typing_from_a_possible_write() {
+        let handoff = Handoff::faulted();
+        let stale = Outcome::StaleRef { reason: "目标已变".into() };
+        assert!(matches!(before_text_failure(&handoff, stale),
+            Outcome::FailedNoEffect { reason } if reason.starts_with("monitor_fault:")));
+        assert!(matches!(interrupted_input(&handoff, false),
+            Outcome::UnknownInFlight { reason } if reason.starts_with("monitor_fault:")));
+    }
 
     #[test]
     fn a_read_before_typing_does_not_imply_a_key_was_sent() {
@@ -1089,7 +1112,7 @@ mod tests {
             (DECLINED, ErrorCode::UserDeclined, None),
             ("approval_unavailable:遮挡", ErrorCode::ApprovalUnavailable, Some(NextHint::Reobserve)),
             ("session_ended:连接中断", ErrorCode::StaleRef, Some(NextHint::Reobserve)),
-            ("monitor_fault:停止", ErrorCode::InternalError, Some(NextHint::HandoffToUser)),
+            ("monitor_fault:停止", ErrorCode::InternalError, Some(NextHint::Reobserve)),
             ("user_control:急停", ErrorCode::UserControl, Some(NextHint::ObserveAfterResume)),
             ("busy:已有请求", ErrorCode::Busy, Some(NextHint::Reobserve)),
         ] {
@@ -1100,10 +1123,10 @@ mod tests {
         assert_eq!(approval_error(DECLINED.into()), DECLINED);
         assert_eq!(activation_code(&approval_error("显示失败".into())), ErrorCode::ApprovalUnavailable);
         for reason in [DECLINED, "approval_unavailable:超时", "session_ended:等待时断线", "busy:正忙"] {
-            assert!(!failed_start_requires_regrant(reason));
+            assert!(!failed_start_retires_session(reason));
         }
-        assert!(failed_start_requires_regrant("monitor_fault:监视中断"));
-        assert!(failed_start_requires_regrant("键鼠监视启动失败"));
+        assert!(failed_start_retires_session("monitor_fault:监视中断"));
+        assert!(failed_start_retires_session("键鼠监视启动失败"));
         assert_eq!(stopped_read(&Handoff::default(), "查询").0, ErrorCode::StaleRef);
         assert_eq!(clipboard_code("busy:剪贴板被占用"), ErrorCode::Busy);
         assert_eq!(clipboard_code("格式未发布，可能已改变"), ErrorCode::InternalError);

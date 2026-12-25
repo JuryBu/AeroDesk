@@ -232,6 +232,7 @@ fn late_start_confirmation_cannot_consume_a_new_takeover() {
 
 #[test]
 fn cancellation_and_late_response_never_start_a_new_control_session() {
+    let timeout = Ticket::from_update(ticket(1), VisualOptions::default()).view.timeout_reason();
     let (sender, receiver) = mpsc::sync_channel(1);
     sender
         .send(Ok(Ready {
@@ -242,13 +243,13 @@ fn cancellation_and_late_response_never_start_a_new_control_session() {
         .unwrap();
     let called = std::cell::Cell::new(false);
     assert!(
-        wait_for(receiver, Instant::now() + Duration::from_secs(1), || {
+        wait_for(receiver, Instant::now() + Duration::from_secs(1), timeout, || {
             !called.replace(true)
         })
         .is_err()
     );
     let (reply, receiver) = mpsc::sync_channel(1);
-    assert!(wait_for(receiver, Instant::now(), || true)
+    assert!(wait_for(receiver, Instant::now(), timeout, || true)
         .unwrap_err()
         .starts_with("approval_unavailable:"));
     assert!(reply
@@ -263,6 +264,30 @@ fn cancellation_and_late_response_never_start_a_new_control_session() {
     update.disconnect.trigger();
     host.update(update);
     assert!(host.approve(1, || true).is_err());
+}
+
+#[test]
+fn deadline_preserves_a_queued_refusal_but_never_accepts_a_late_approval() {
+    let mut request = Ticket::from_update(ticket(1), VisualOptions::default()).view;
+    request.countdown = None;
+    let timeout = request.timeout_reason();
+    assert!(timeout.contains("明确点击") && timeout.contains("无自动倒计时"));
+    for reason in [DECLINED, "approval_unavailable:请求被遮挡"] {
+        let (sender, receiver) = mpsc::channel();
+        sender.send(Err(reason.into())).unwrap();
+        assert_eq!(wait_for(receiver, Instant::now(), timeout, || true).unwrap_err(), reason);
+    }
+    let (sender, receiver) = mpsc::channel();
+    sender.send(Ok(Ready {
+        expanded: false,
+        toggled: false,
+        approval: Some(Approval::ClickReleased),
+    })).unwrap();
+    assert_eq!(wait_for(receiver, Instant::now(), timeout, || true).unwrap_err(), timeout);
+    let (_sender, receiver) = mpsc::channel();
+    assert_eq!(wait_for(receiver, Instant::now(), timeout, || true).unwrap_err(), timeout);
+    request.countdown = Some(15);
+    assert!(!request.timeout_reason().contains("明确点击"));
 }
 
 #[test]

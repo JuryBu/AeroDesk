@@ -1,6 +1,29 @@
 use super::*;
 
 #[test]
+fn expired_write_permit_keeps_a_proven_no_effect_but_never_replays_a_submission() {
+    let handoff = Handoff::default();
+    let blocked = ResultStep::Busy { reason: "未提交切窗".into() };
+    assert!(matches!(
+        after_interruption(blocked, &handoff),
+        ResultStep::Busy { reason } if reason == "未提交切窗"
+    ));
+    assert!(matches!(
+        after_interruption(submitted("focus"), &handoff),
+        ResultStep::UnknownInFlight { .. }
+    ));
+    let faulted = Handoff::faulted();
+    assert!(matches!(
+        after_interruption(stale(), &faulted),
+        ResultStep::FailedNoEffect { reason } if reason.starts_with("monitor_fault:")
+    ));
+    assert!(matches!(
+        after_interruption(submitted("focus"), &faulted),
+        ResultStep::UnknownInFlight { reason } if reason.starts_with("monitor_fault:")
+    ));
+}
+
+#[test]
 fn inspection_timeout_before_dispatch_is_not_an_unknown_write() {
     assert!(matches!(
         reject_inspection("unknown:读取标题超时".into()),

@@ -66,6 +66,16 @@ struct View {
 }
 
 impl View {
+    fn timeout_reason(&self) -> &'static str {
+        match self.phase {
+            Phase::Request if self.countdown.is_none() =>
+                "approval_unavailable:等待确认超时，接管后需本人明确点击「开始」，无自动倒计时，未开始操作",
+            Phase::Settling => "approval_unavailable:等待输入释放超时，未开始操作",
+            Phase::Active => "approval_unavailable:等待运行提示就绪超时，未开始操作",
+            _ => "approval_unavailable:等待开跑提示或倒计时完成超时，未开始操作",
+        }
+    }
+
     fn visible_mode(&self) -> Option<SessionMode> {
         match self.phase {
             Phase::Request | Phase::Settling | Phase::Active => Some(self.session_mode),
@@ -216,6 +226,7 @@ type Response = Result<Ready, String>;
 fn wait_for(
     reply: mpsc::Receiver<Response>,
     deadline: Instant,
+    timeout_reason: &str,
     allowed: impl Fn() -> bool,
 ) -> Response {
     loop {
@@ -223,14 +234,16 @@ fn wait_for(
             return Err("session_ended:开跑请求已失效，本次不操作".into());
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err("approval_unavailable:等待屏幕提示或本人确认超时，未开始操作".into());
-        }
         match reply.recv_timeout(remaining.min(Duration::from_millis(20))) {
-            Ok(response) if allowed() && Instant::now() < deadline => return response,
-            Ok(_) => return Err("approval_unavailable:确认已失效，本次不操作".into()),
+            Ok(_) if !allowed() => return Err("session_ended:开跑请求已撤销，未开始操作".into()),
+            Ok(Err(reason)) => return Err(reason),
+            Ok(Ok(ready)) if Instant::now() < deadline => return Ok(ready),
+            Ok(Ok(_)) => return Err(timeout_reason.into()),
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 return Err("approval_unavailable:屏幕提示已关闭，未开始操作".into())
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) if remaining.is_zero() => {
+                return Err(timeout_reason.into());
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -428,7 +441,8 @@ impl OverlayHost {
         if !ticket.ask {
             return Ok(None);
         }
-        let deadline = Instant::now() + REQUEST_BUDGET;
+        let started = Instant::now();
+        let deadline = started + REQUEST_BUDGET;
         self.surface.ensure()?;
         let reply = {
             let current = self.current.lock().map_err(|_| "提示状态异常")?;
@@ -438,7 +452,7 @@ impl OverlayHost {
             self.surface
                 .show(ticket.view.clone(), false, None, deadline)?
         };
-        let result = wait_for(reply, deadline, allowed).map_err(|reason| {
+        let result = wait_for(reply, deadline, ticket.view.timeout_reason(), allowed).map_err(|reason| {
             if !self.allowed(epoch) || !valid() {
                 "session_ended:等待开跑期间控制已撤回，未接管电脑".to_owned()
             } else if ticket.disconnect.is_triggered() {
@@ -458,6 +472,15 @@ impl OverlayHost {
             if ticket.view.countdown.is_none() && !result.approval.is_some_and(Approval::explicit) {
                 return Err("approval_unavailable:接管后需要本人明确同意".into());
             }
+            let source = match result.approval {
+                Some(Approval::Countdown(_)) => "countdown",
+                Some(_) => "click",
+                None => return Err("approval_unavailable:未收到同意结果，未开始操作".into()),
+            };
+            eprintln!(
+                "[aerodesk-approval] epoch={epoch} source={source} elapsed_ms={}",
+                started.elapsed().as_millis()
+            );
             Ok(result.approval)
         } else {
             Err("session_ended:本次确认已经失效".into())
@@ -495,6 +518,6 @@ impl OverlayHost {
             current.live = Some(on_lost);
             reply
         };
-        wait_for(reply, deadline, allowed).map(|_| ())
+        wait_for(reply, deadline, ticket.view.timeout_reason(), allowed).map(|_| ())
     }
 }

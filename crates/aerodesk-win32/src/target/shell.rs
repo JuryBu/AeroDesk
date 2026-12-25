@@ -1274,12 +1274,12 @@ pub(super) fn resolve_tray_target(
     let (want_area, _want_index, want_hash) =
         parse_tray_item_id(id).ok_or_else(|| format!("stale_ref:无效的托盘编号 {id}"))?;
     let groups = enumerate_running_apps(allowed).map_err(|e| match e {
-        ScanError::Stopped => "user_control:桌面控制已中断".into(),
+        ScanError::Stopped => "stale_ref:桌面控制已中断".into(),
         ScanError::Windows(m) => m,
     })?;
     let (mut raw_buttons, overflow_hwnd, chevron_bounds) =
         scan_raw_shell_buttons(want_area == TrayArea::Taskbar, allowed).map_err(|e| match e {
-            ScanError::Stopped => "user_control:桌面控制已中断".into(),
+            ScanError::Stopped => "stale_ref:桌面控制已中断".into(),
             ScanError::Windows(m) => m,
         })?;
     enrich_buttons_with_verified_notify_icons(&mut raw_buttons, &groups, chevron_bounds);
@@ -2529,9 +2529,6 @@ pub(super) fn invoke_unique_taskbar_for_target(
 pub(super) fn wake_tray_for_focus(id: &str, allowed: &impl Fn() -> bool) -> StepExecutionOutcome {
     let resolved = match resolve_tray_target(id, allowed) {
         Ok(r) => r,
-        Err(reason) if reason.starts_with("user_control:") => {
-            return StepExecutionOutcome::Busy { reason };
-        }
         Err(reason) if reason.starts_with("hard_forbidden:") => {
             return StepExecutionOutcome::HardForbidden { reason }
         }
@@ -2602,9 +2599,9 @@ pub(super) fn wake_tray_for_launch(
             reused: false,
             skill_hints: Vec::new(),
             control_epoch: Some(epoch),
-            code: Some(ErrorCode::UserControl),
+            code: Some(ErrorCode::StaleRef),
             message: Some("桌面控制已撤销，未唤醒托盘应用".into()),
-            next: Some(NextHint::ObserveAfterResume),
+            next: Some(NextHint::Reobserve),
             owner: None,
             post_observe: None,
         },

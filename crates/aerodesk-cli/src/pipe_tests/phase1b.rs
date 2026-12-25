@@ -139,6 +139,15 @@ impl DesktopBackend for SimulatedDesktop {
     }
 
     fn list_windows(&self, request: &WindowsRequest, control_epoch: u64) -> WindowsResult {
+        if request.query.as_deref() == Some("unavailable") {
+            return WindowsResult {
+                code: Some(aerodesk_protocol::ErrorCode::ApprovalUnavailable),
+                message: Some("approval_unavailable:等待开跑提示超时，未开始操作".into()),
+                next: Some(aerodesk_protocol::NextHint::Reobserve),
+                control_epoch: Some(control_epoch),
+                ..Default::default()
+            };
+        }
         assert_eq!(request.query.as_deref(), Some(APP));
         assert_eq!(self.launches.lock().unwrap().len(), 1);
         WindowsResult {
@@ -158,6 +167,15 @@ impl DesktopBackend for SimulatedDesktop {
     }
 
     fn observe(&self, request: &ObserveRequest, control_epoch: u64) -> ObserveResult {
+        if request.window_id.as_deref() == Some("w98") {
+            return ObserveResult {
+                code: Some(aerodesk_protocol::ErrorCode::InternalError),
+                message: Some("monitor_fault:热键与原始输入：监视窗口已关闭".into()),
+                next: Some(aerodesk_protocol::NextHint::HandoffToUser),
+                control_epoch: Some(control_epoch),
+                ..Default::default()
+            };
+        }
         if request.window_id.is_none() {
             assert_eq!(request.view, ObserveView::Both);
             assert!(!self.clicks.lock().unwrap().is_empty());
@@ -335,6 +353,63 @@ fn with_simulated_pipe(
         *backend.editor.glow.lock().unwrap(),
         GlowVisualState::Hidden
     );
+}
+
+#[test]
+fn legacy_pipe_and_current_stdio_retain_follow_up_for_timeout_and_monitor_fault() {
+    let backend = Arc::new(SimulatedDesktop::new());
+    with_simulated_pipe(backend.clone(), |paths, client| {
+        let caller = CallerCard::new("codex", "follow-up", None, true);
+        let mut connection = client.connect_business(WAIT).unwrap();
+        let mut request = |id, method: &str, params| {
+            let frame = encode_jsonl_line(&IpcRequest {
+                id,
+                method: method.into(),
+                params,
+                caller: Some(caller.clone()),
+                channel: IpcChannelKind::Business,
+            }).unwrap();
+            connection.write_line(&frame).unwrap();
+            let reply: IpcResponse = decode_jsonl_line(&connection.read_line(WAIT).unwrap()).unwrap();
+            assert!(reply.error.is_none(), "{reply:?}");
+            reply.result.unwrap()
+        };
+        let cases = [
+            ("desktop_windows", json!({"query":"unavailable"}), "approval_unavailable", "等待开跑提示超时"),
+            ("desktop_observe", json!({"window_id":"w98","view":"tree"}), "internal_error", "监视窗口已关闭"),
+        ];
+        request(1, "hello", json!({"version":PROTOCOL_VERSION,"caller":caller}));
+        for (index, (method, args, code, reason)) in cases.iter().enumerate() {
+            let reply = request(index as u64 + 2, method, args.clone());
+            assert_eq!(reply["ok"], false, "{reply}");
+            assert_eq!(reply["next"], "reobserve", "{reply}");
+            let message = reply["message"].as_str().unwrap();
+            assert!(message.contains(reason) && message.contains("5～10"), "{message}");
+            if *code == "approval_unavailable" {
+                assert!(reply["code"].is_null() && message.starts_with(code));
+            } else {
+                assert_eq!(reply["code"], *code);
+            }
+        }
+        connection.close();
+        let mut bridge = Bridge::start(client, paths, "follow-up");
+        for (method, args, code, reason) in cases {
+            let reply = bridge.call_reply(method, args);
+            let result = &reply["structuredContent"];
+            assert_eq!(result["code"], code, "{result}");
+            assert_eq!(result["next"], "reobserve", "{result}");
+            for text in [&result["message"], &reply["content"][0]["text"]] {
+                let message = text.as_str().unwrap();
+                assert!(message.contains(reason), "{message}");
+                assert_eq!(message.matches("5～10").count(), 1, "{message}");
+                assert!(message.contains("定时") && message.contains("desktop_status"));
+            }
+            assert!(bridge.call("desktop_status", json!({}))["owner"].is_null());
+        }
+        assert!(backend.launches.lock().unwrap().is_empty());
+        assert!(backend.clicks.lock().unwrap().is_empty());
+        bridge
+    });
 }
 
 #[test]
