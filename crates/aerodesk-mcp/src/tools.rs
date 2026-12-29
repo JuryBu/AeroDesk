@@ -429,7 +429,7 @@ pub fn tools_list_for_capabilities(ocr_available: bool, capabilities: &[String])
     // Strictly expose only user/agent control actions; internal remote_hold/remote_release are never exposed in MCP.
     tools.push(json!({
         "name": "desktop_control",
-        "description": "release done; pause/resume; stop.",
+        "description": "release: close self-opened windows/tabs & restore scene (keep user/results); pause/resume/stop.",
         "inputSchema": {
             "type": "object",
             "required": ["action"],
@@ -696,6 +696,13 @@ mod tests {
         assert_eq!(
             ctrl_tool["inputSchema"]["properties"]["action"]["enum"],
             json!(["pause", "resume", "stop", "release"])
+        );
+        let ctrl_desc = ctrl_tool["description"].as_str().unwrap_or("");
+        assert!(
+            ctrl_desc.contains("close self-opened windows/tabs")
+                && ctrl_desc.contains("restore scene")
+                && ctrl_desc.contains("keep user/results"),
+            "desktop_control description must remind callers to restore scene before release: {ctrl_desc}"
         );
         for name in [
             "desktop_windows",

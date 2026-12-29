@@ -3536,3 +3536,52 @@ fn v47_mcp_guidance_covers_monitor_fault_control_and_never_duplicates_daemon_gui
 
     let _ = std::fs::remove_dir_all(&paths.root);
 }
+
+#[test]
+fn mcp_initialize_and_desktop_control_surface_restore_before_release_guidance() {
+    let factory = Arc::new(MockFactory::new());
+    factory.push_hello(2);
+    let paths = temp_paths("release_restore_hint");
+    let mut server = McpStdioServer::new(
+        McpBridgeConfig {
+            caller: CallerCard::new("antigravity", "conv-restore-hint", None, true),
+            data_paths: paths.clone(),
+            enforced_scope: None,
+            connect_timeout: Duration::from_secs(1),
+            rpc_timeout: Duration::from_secs(1),
+        },
+        factory,
+    );
+
+    let init = server
+        .handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#,
+        )
+        .unwrap();
+    let instructions = init["result"]["instructions"].as_str().unwrap_or("");
+    assert!(
+        instructions.contains("desktop_control(action=\"release\")")
+            && instructions.contains("复原现场")
+            && instructions.contains("切勿关闭交付物结果窗"),
+        "initialize must expose concise restore-before-release instructions: {instructions}"
+    );
+
+    let listed = server
+        .handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+        .unwrap();
+    let ctrl = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "desktop_control")
+        .unwrap();
+    let desc = ctrl["description"].as_str().unwrap_or("");
+    assert!(
+        desc.contains("close self-opened windows/tabs")
+            && desc.contains("restore scene")
+            && desc.contains("keep user/results"),
+        "desktop_control description must remind callers before release: {desc}"
+    );
+
+    let _ = std::fs::remove_dir_all(&paths.root);
+}

@@ -24,6 +24,13 @@ use crate::tools::tools_list_for_capabilities;
 
 const SUPPORTED_MCP_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
+const MCP_SERVER_INSTRUCTIONS: &str = concat!(
+    "任务结束调用 desktop_control(action=\"release\") 还手前，先顺手复原现场：",
+    "关闭自己新开的临时窗口或标签页（全自开浏览器可整窗关闭，借用原有浏览器仅关自开标签页）、",
+    "收起自开面板、将原后台/托盘软件收回最小化并尽量切回原窗口；",
+    "切勿关闭交付物结果窗、原有窗口/标签或归属不明的窗口。"
+);
+
 #[derive(Debug, Clone)]
 pub struct McpBridgeConfig {
     pub caller: CallerCard,
@@ -306,7 +313,8 @@ impl McpStdioServer {
                         "serverInfo": {
                             "name": MCP_SERVER_NAME,
                             "version": env!("CARGO_PKG_VERSION")
-                        }
+                        },
+                        "instructions": MCP_SERVER_INSTRUCTIONS
                     }
                 }))
             }
